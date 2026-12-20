@@ -64,7 +64,7 @@ public final class Vulkan {
     // also change the texture matrix without switching back to model view.
     private static int matrixMode = GL11.GL_MODELVIEW;
     public static void glMatrixMode(int mode) {
-        GL11.glMatrixMode(mode);
+        Matrices.glMatrixMode(mode);
         matrixMode = mode;
     }
     public static void matrixChanged() {
@@ -80,15 +80,15 @@ public final class Vulkan {
         dirty |= 2;
     }
     public static void glMultiTexCoord2f(int unit, float x, float y) {
-        org.lwjgl.opengl.GL13.glMultiTexCoord2f(unit, x, y);
+        Shadow.glMultiTexCoord2f(unit, x, y);
         lightHint(unit, x, y);
     }
     public static void glMultiTexCoord2fARB(int unit, float x, float y) {
-        org.lwjgl.opengl.ARBMultitexture.glMultiTexCoord2fARB(unit, x, y);
+        Shadow.glMultiTexCoord2fARB(unit, x, y);
         lightHint(unit, x, y);
     }
     public static void glBindTexture(int target, int id) {
-        GL11.glBindTexture(target, id);
+        Shadow.glBindTexture(target, id);
         textureChanged();
         if (target == GL11.GL_TEXTURE_2D && activeUnit == 0x84c0) bound = id;
     }
@@ -110,12 +110,16 @@ public final class Vulkan {
         if (active() && t == GL11.GL_TEXTURE_2D && t == u && p == GL11.GL_TEXTURE_MIN_FILTER
                 && q == GL11.GL_TEXTURE_MAG_FILTER && (mag == GL11.GL_NEAREST || mag == GL11.GL_LINEAR)
                 && (min == mag || min == GL11.GL_NEAREST_MIPMAP_LINEAR || min == GL11.GL_LINEAR_MIPMAP_LINEAR)) {
+            // RenderItem switches the block atlas to blurred and back for each held item.
+            if (Shadow.sameFilters(min, mag)) return;
+            Shadow.syncTextureToGL();
             filters(min, mag, AUDIT);
+            Shadow.filtersSet(min, mag);
             return;
         }
-        GL11.glTexParameteri(t, p, min);
+        Shadow.glTexParameteri(t, p, min);
         samplerChanged();
-        GL11.glTexParameteri(u, q, mag);
+        Shadow.glTexParameteri(u, q, mag);
         samplerChanged();
     }
     private static native void filters(int min, int mag, boolean audit);
@@ -142,9 +146,13 @@ public final class Vulkan {
             default: changed();
         }
     }
-    public static void glEnable(int cap) { flushText(); GL11.glEnable(cap); capability(cap); }
-    public static void glDisable(int cap) { flushText(); GL11.glDisable(cap); capability(cap); }
+    public static void glEnable(int cap) { flushText(); Shadow.glEnable(cap); capability(cap); }
+    public static void glDisable(int cap) { flushText(); Shadow.glDisable(cap); capability(cap); }
+    // Every draw passes through here just before the native renderer reads
+    // OpenGL. An audit compares the Java shadow with it at this point.
     private static int state() {
+        if (Shadow.verify) Shadow.verifyAgainstGL();
+        else if (Shadow.skip) Shadow.syncToGL();
         int changes = dirty;
         bound = light = white = 0;
         dirty = 0;
@@ -221,10 +229,14 @@ public final class Vulkan {
     private static native void target(int texture, int width, int height, boolean depth);
 
     public static void start() {
-        if (!armed || attempted) return;
+        if (!armed || attempted) {
+            if (!attempted) Shadow.idle(); // OpenGL keeps the frame, with nothing left to mirror.
+            return;
+        }
         attempted = true;
         if (!NativeBridge.loadVulkan()) {
             System.err.println("[Native Terrain] Vulkan library unavailable. Keeping OpenGL.");
+            Shadow.stop();
             return;
         }
         try {
@@ -244,10 +256,13 @@ public final class Vulkan {
             layers = !Boolean.getBoolean("nativeterrain.perPage") && supportsLayers();
             if (!AUDIT) terrainMiB = defaultTerrainMiB();
             owner = Thread.currentThread();
+            // Whatever ran before this point may have used another context.
+            Shadow.start(AUDIT);
             Events.beginFrame();
             System.out.println("[Native Terrain] Vulkan active " + device + (AUDIT ? " (audit)" : ""));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             System.err.println("[Native Terrain] Vulkan startup failed, keeping OpenGL. " + e);
+            if (owner == null) Shadow.stop();
         }
     }
 
@@ -257,6 +272,7 @@ public final class Vulkan {
             return;
         }
         try {
+            if (Shadow.verify) Shadow.verifyAgainstGL();
             lastVisual = null;
             Events.beginFrame();
             Tiles.invalidateLighting();
@@ -299,10 +315,12 @@ public final class Vulkan {
             Skulls.report();
             EntityCull.report();
         }
+        Shadow.report();
         if (active()) {
             clearItems();
             lastVisual = null;
             Tiles.invalidateLighting();
+            Shadow.stop();
             owner = null;
             close();
             System.out.println("[Native Terrain] Vulkan closed after " + frames + " frames");
@@ -312,13 +330,24 @@ public final class Vulkan {
 
     private static final boolean LATE_SKY = !Boolean.getBoolean("nativeterrain.earlySky");
     private static final boolean KEEP_TERRAIN = !Boolean.getBoolean("nativeterrain.noTerrainReuse");
-    public static void beginSky() { if (LATE_SKY && active()) sky(true, KEEP_TERRAIN); }
-    public static void endSky() { if (LATE_SKY && active()) sky(false, KEEP_TERRAIN); }
+    public static void beginSky() {
+        if (!LATE_SKY || !active()) return;
+        Shadow.syncToGL();
+        sky(true, KEEP_TERRAIN);
+    }
+    public static void endSky() {
+        if (!LATE_SKY || !active()) return;
+        Shadow.syncToGL();
+        sky(false, KEEP_TERRAIN);
+    }
     private static native void sky(boolean begin, boolean reuse);
     public static native long terrainRestores();
 
     public static void glClear(int mask) {
-        if (active()) clear(mask);
+        if (active()) {
+            Shadow.syncToGL(); // The write masks and the scissor test.
+            clear(mask);
+        }
         if (!active() || AUDIT) GL11.glClear(mask);
     }
 
@@ -567,7 +596,10 @@ public final class Vulkan {
     public static void endModel() { if (active()) ModelMeshes.finish(); }
     static void beginMesh(int id) { listBegin(id); }
     static void endMesh() { listEnd(); }
-    static void recordMesh(int mode, int first, int count) { arrays(mode, first, count, 0); }
+    static void recordMesh(int mode, int first, int count) {
+        Shadow.syncToGL();
+        arrays(mode, first, count, 0);
+    }
 
     public static void clearItems() {
         if (!active()) return;
@@ -587,6 +619,7 @@ public final class Vulkan {
     static void recordItem(int id, int mode, int count) {
         listBegin(id);
         try {
+            Shadow.syncToGL();
             arrays(mode, 0, count, 0);
         } finally {
             listEnd();
@@ -638,7 +671,10 @@ public final class Vulkan {
         else if (active() && !presenting && !referenceDraw && !Labels.reference && !Signs.reference && !Holograms.auditing
                 && !ModelMeshes.draw(mode, first, count) && !ItemMeshes.draw(mode, first, count))
             arrays(mode, first, count, state());
-        if (!active() || (AUDIT && !optimizedDraw)) GL11.glDrawArrays(mode, first, count);
+        if (!active() || (AUDIT && !optimizedDraw)) {
+            GL11.glDrawArrays(mode, first, count);
+            Shadow.drew();
+        }
     }
 
     public static boolean nameplate(FontRenderer font, String name, int half, int y) {
@@ -672,7 +708,7 @@ public final class Vulkan {
 
     public static void glColor4f(float r, float g, float b, float a) {
         if (text && active()) rgba = pack(r, g, b, a);
-        GL11.glColor4f(r, g, b, a);
+        Shadow.glColor4f(r, g, b, a);
         white = r == 1 && g == 1 && b == 1 && a == 1 ? 1 << 17 : 0;
         dirty |= 1;
     }
@@ -684,7 +720,7 @@ public final class Vulkan {
         if (!active()) return;
         flushText();
         strip.clear();
-        GL11.glGetFloat(GL11.GL_CURRENT_COLOR, initialColor);
+        Shadow.currentColor(initialColor);
         rgba = pack(initialColor.get(0), initialColor.get(1), initialColor.get(2), initialColor.get(3));
         text = true;
     }
@@ -695,8 +731,10 @@ public final class Vulkan {
         if (id == 0) id = Signs.capture();
         if (id != 0) listBegin(id);
         try {
-            if (!Labels.reference && !Signs.reference && !Holograms.auditing)
+            if (!Labels.reference && !Signs.reference && !Holograms.auditing) {
+                if (id != 0) Shadow.syncToGL();
                 immediate(GL11.GL_QUADS, strip, strip.position() / IMMEDIATE_BYTES, id != 0 ? 0 : state(), true);
+            }
         } finally {
             if (id != 0) listEnd();
             strip.clear();
@@ -749,25 +787,37 @@ public final class Vulkan {
             listBegin(id);
             gameList = true;
         }
-        if (!active() || AUDIT) GL11.glNewList(id, mode);
+        if (!active() || AUDIT) {
+            Shadow.syncToGL();
+            GL11.glNewList(id, mode);
+            Shadow.listBegin(id, mode);
+        }
     }
     public static void glEndList() {
         if (active()) {
             gameList = false;
             listEnd();
         }
-        if (!active() || AUDIT) GL11.glEndList();
+        if (!active() || AUDIT) {
+            GL11.glEndList();
+            Shadow.listEnd();
+        }
     }
     public static void glCallList(int id) {
         if (active() && !Holograms.auditing) {
             if (AUDIT && referencePart == id) referencePart = 0;
             else listPlay(id, state());
         }
-        if (!active() || AUDIT) GL11.glCallList(id);
+        if (!active() || AUDIT) {
+            Shadow.syncToGL();
+            GL11.glCallList(id);
+            Shadow.called(id);
+        }
     }
     public static void glDeleteLists(int id, int count) {
         if (active()) listDelete(id, count);
         GL11.glDeleteLists(id, count);
+        Shadow.listsDeleted(id, count);
     }
 
     public static void vboChanged() {
@@ -788,23 +838,26 @@ public final class Vulkan {
             Signs.onTextureDeleted(id);
             forget(id);
         }
-        GL11.glDeleteTextures(id);
+        Shadow.glDeleteTextures(id);
     }
 
     public static void glTexImage2D(int target, int level, int internal, int width, int height, int border,
                                     int format, int type, IntBuffer data) {
+        Shadow.syncTextureToGL();
         GL11.glTexImage2D(target, level, internal, width, height, border, format, type, data);
         if (active() && target == GL11.GL_TEXTURE_2D) invalidate();
     }
 
     public static void glTexImage2D(int target, int level, int internal, int width, int height, int border,
                                     int format, int type, ByteBuffer data) {
+        Shadow.syncTextureToGL();
         GL11.glTexImage2D(target, level, internal, width, height, border, format, type, data);
         if (active() && target == GL11.GL_TEXTURE_2D) invalidate();
     }
 
     public static void glTexSubImage2D(int target, int level, int x, int y, int width, int height,
                                        int format, int type, IntBuffer data) {
+        Shadow.syncTextureToGL();
         GL11.glTexSubImage2D(target, level, x, y, width, height, format, type, data);
         if (active() && target == GL11.GL_TEXTURE_2D)
             subImage(level, x, y, width, height, format, type, data, data.position());
@@ -812,16 +865,22 @@ public final class Vulkan {
 
     public static void glCopyTexSubImage2D(int target, int level, int xOffset, int yOffset,
                                            int x, int y, int width, int height) {
-        if (active()) copyImage(level, xOffset, yOffset, x, y, width, height);
+        if (active()) {
+            Shadow.syncTextureToGL();
+            copyImage(level, xOffset, yOffset, x, y, width, height);
+        }
         if (!active() || AUDIT) GL11.glCopyTexSubImage2D(target, level, xOffset, yOffset, x, y, width, height);
     }
 
     public static void glGetTexImage(int target, int level, int format, int type, IntBuffer out) {
         if (active() && primary != 0 && target == GL11.GL_TEXTURE_2D && level == 0
-                && GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D) == primary) {
+                && Shadow.boundTexture() == primary) {
             Framebuffer buffer = Minecraft.func_71410_x().func_147110_a();
             glReadPixels(0, 0, buffer.field_147622_a, buffer.field_147620_b, format, type, out);
-        } else GL11.glGetTexImage(target, level, format, type, out);
+        } else {
+            Shadow.syncTextureToGL();
+            GL11.glGetTexImage(target, level, format, type, out);
+        }
     }
 
     public static void glReadPixels(int x, int y, int width, int height, int format, int type, IntBuffer data) {

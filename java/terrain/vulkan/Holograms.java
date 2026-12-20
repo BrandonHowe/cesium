@@ -19,7 +19,6 @@ import net.minecraft.entity.Entity;
 import net.minecraft.entity.item.EntityArmorStand;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.AxisAlignedBB;
-import org.lwjgl.opengl.GL11;
 
 /**
  * Fast path for invisible, unequipped ArmorStand holograms whose formatted
@@ -239,7 +238,7 @@ public final class Holograms {
         GlStateManager.func_179092_a(516, 0.1F);
         GlStateManager.func_179094_E();
         GlStateManager.func_179109_b((float) x + 0.0F, (float) yAdj + stand.field_70131_O + 0.5F, (float) z);
-        GL11.glNormal3f(0.0F, 1.0F, 0.0F);
+        Shadow.glNormal3f(0.0F, 1.0F, 0.0F);
         Vulkan.normalChanged();
         GlStateManager.func_179114_b(-manager.field_78735_i, 0.0F, 1.0F, 0.0F);
         GlStateManager.func_179114_b(manager.field_78732_j, 1.0F, 0.0F, 0.0F);

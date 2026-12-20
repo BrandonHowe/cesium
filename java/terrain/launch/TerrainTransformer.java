@@ -22,16 +22,26 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
     private static final String BUFFER = "terrain/client/TerrainBuffer";
     private static final String LIST = "terrain/client/TerrainList";
 
+    /** Classes whose draws and resource calls the Vulkan hooks route. */
+    static boolean intercepts(String mappedName) {
+        return VULKAN && mappedName != null && (mappedName.startsWith("net.minecraft.client.")
+                || mappedName.equals("net.minecraft.util.ScreenShotHelper")
+                || mappedName.startsWith("net.minecraftforge.client.") || mappedName.startsWith("net.minecraftforge.fml.client.Gui"));
+    }
+
     @Override public byte[] transform(String name, String mappedName, byte[] bytes) {
+        // The state shadow follows every class that can reach OpenGL, not only the game's.
+        return ShadowHooks.apply(mappedName, game(mappedName, bytes), intercepts(mappedName));
+    }
+
+    private byte[] game(String mappedName, byte[] bytes) {
         if (bytes == null) return null;
         boolean sky = "net.minecraftforge.client.ForgeHooksClient".equals(mappedName)
                 && !Boolean.getBoolean("nativeterrain.noSkyCache") && !Boolean.getBoolean("nativeterrain.disable");
         boolean section = "net.minecraft.client.renderer.chunk.RenderChunk".equals(mappedName);
         boolean info = "net.minecraft.client.renderer.RenderGlobal$ContainerLocalRenderInformation".equals(mappedName);
         boolean global = "net.minecraft.client.renderer.RenderGlobal".equals(mappedName);
-        boolean intercept = VULKAN && mappedName != null && (mappedName.startsWith("net.minecraft.client.")
-                || mappedName.equals("net.minecraft.util.ScreenShotHelper")
-                || mappedName.startsWith("net.minecraftforge.client.") || mappedName.startsWith("net.minecraftforge.fml.client.Gui"));
+        boolean intercept = intercepts(mappedName);
         boolean occupancy = VULKAN && "net.minecraft.util.ClassInheritanceMultiMap".equals(mappedName)
                 && !Boolean.getBoolean("nativeterrain.liveEntities");
         boolean watcher = VULKAN && "net.minecraft.entity.DataWatcher".equals(mappedName)

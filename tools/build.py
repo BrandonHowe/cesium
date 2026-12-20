@@ -373,6 +373,8 @@ def main():
                                 "terrain.vulkan.HookTest"], check=True)
                 subprocess.run([JAVA, "-Dnativeterrain.vulkan=true", "-cp", classpath([tmp, test_cp]),
                                 "terrain.vulkan.TileCacheTest"], check=True)
+                subprocess.run([JAVA, "-Dnativeterrain.vulkan=true", "-cp", classpath([tmp, test_cp]),
+                                "terrain.vulkan.ShadowTest"], check=True)
                 compiler, flags = packages()
                 occlusion = Path(tmp) / "OcclusionTest"
                 subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-Wall", "-Wextra",

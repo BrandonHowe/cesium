@@ -35,6 +35,10 @@ final class VulkanHooks implements Opcodes {
             "glTexImage2D(IIIIIIIILjava/nio/IntBuffer;)V", "glTexImage2D(IIIIIIIILjava/nio/ByteBuffer;)V",
             "glGetTexImage(IIIILjava/nio/IntBuffer;)V", "glTexSubImage2D(IIIIIIIILjava/nio/IntBuffer;)V", "glReadPixels(IIIIIILjava/nio/IntBuffer;)V"));
 
+    /** The part of CALLS that only changes state. */
+    private static final Set<String> STATE_CALLS = new HashSet<>(Arrays.asList(
+            "glColor4f(FFFF)V", "glMatrixMode(I)V", "glEnable(I)V", "glDisable(I)V"));
+
     // Consecutive draws of different parts of one model typically only change
     // the model matrix. All other state can be shared until a setter runs.
     private static final Set<String> SETTERS = new HashSet<>(Arrays.asList(
@@ -391,53 +395,7 @@ final class VulkanHooks implements Opcodes {
                     changed = true;
                     continue;
                 }
-                if (("glActiveTexture".equals(call.name) || "glActiveTextureARB".equals(call.name))
-                        && "(I)V".equals(call.desc) && call.owner.startsWith("org/lwjgl/opengl/")) {
-                    method.instructions.insertBefore(call, new InsnNode(DUP));
-                    method.instructions.insert(call, new MethodInsnNode(INVOKESTATIC, TARGET,
-                            "activeTexture", "(I)V", false));
-                    changed = true;
-                }
-                if (call.owner.startsWith("org/lwjgl/opengl/") &&
-                        ("glBindTexture".equals(call.name) && "(II)V".equals(call.desc)
-                        || "glColor4f".equals(call.name) && "(FFFF)V".equals(call.desc)
-                        || ("glMultiTexCoord2f".equals(call.name) || "glMultiTexCoord2fARB".equals(call.name))
-                        && "(IFF)V".equals(call.desc))) {
-                    if ("glBindTexture".equals(call.name))
-                        method.instructions.insertBefore(call, new MethodInsnNode(INVOKESTATIC, TARGET,
-                                "flushText", "()V", false));
-                    call.owner = TARGET;
-                    changed = true;
-                    continue;
-                }
-                if (call.owner.startsWith("org/lwjgl/opengl/") && SETTERS.contains(call.name)) {
-                    // Unicode glyphs and formatting can change the atlas.
-                    if ("glColor3ub".equals(call.name))
-                        method.instructions.insertBefore(call, new MethodInsnNode(INVOKESTATIC, TARGET,
-                                "flushText", "()V", false));
-                    String signal;
-                    switch (call.name) {
-                        case "glLoadIdentity": case "glOrtho": case "glPopMatrix": case "glMultMatrix":
-                        case "glRotatef": case "glScalef": case "glTranslated": case "glTranslatef":
-                            signal = "matrixChanged"; break;
-                        case "glColor4f": case "glColor3ub": signal = "colorChanged"; break;
-                        case "glMultiTexCoord2f": case "glMultiTexCoord2fARB": signal = "lightChanged"; break;
-                        case "glNormal3f": signal = "normalChanged"; break;
-                        case "glCullFace": signal = "cullChanged"; break;
-                        case "glLight": case "glLightModel": signal = "lightingChanged"; break;
-                        case "glAlphaFunc": signal = "alphaChanged"; break;
-                        case "glDepthFunc": case "glDepthMask": signal = "depthChanged"; break;
-                        case "glBlendFunc": case "glBlendFuncSeparate": case "glBlendFuncSeparateEXT":
-                            signal = "blendChanged"; break;
-                        case "glTexParameterf": case "glTexParameteri": signal = "samplerChanged"; break;
-                        case "glBindTexture": case "glTexEnv": case "glTexEnvi": signal = "textureChanged"; break;
-                        default: signal = "changed";
-                    }
-                    method.instructions.insert(call, new MethodInsnNode(INVOKESTATIC, TARGET, signal, "()V", false));
-                    changed = true;
-                }
-                if ("org/lwjgl/opengl/GL11".equals(call.owner) && CALLS.contains(call.name + call.desc)) {
-                    call.owner = TARGET;
+                if (route(method, call, true)) {
                     changed = true;
                 } else if (minecraft && "org/lwjgl/opengl/Display".equals(call.owner)
                         && "()V".equals(call.desc) && ("update".equals(call.name) || "destroy".equals(call.name))) {
@@ -445,6 +403,66 @@ final class VulkanHooks implements Opcodes {
                     changed = true;
                 }
             }
+        }
+        return changed;
+    }
+
+    /**
+     * Route one OpenGL call: the text flush and dirty flag a state change
+     * needs, and the entry points here that track state themselves. With
+     * draws, also the calls that submit geometry, pixels or texture data.
+     * Classes outside the game and Forge take only the state part.
+     */
+    static boolean route(MethodNode method, MethodInsnNode call, boolean draws) {
+        boolean changed = false;
+        if (("glActiveTexture".equals(call.name) || "glActiveTextureARB".equals(call.name))
+                && "(I)V".equals(call.desc) && call.owner.startsWith("org/lwjgl/opengl/")) {
+            method.instructions.insertBefore(call, new InsnNode(DUP));
+            method.instructions.insert(call, new MethodInsnNode(INVOKESTATIC, TARGET,
+                    "activeTexture", "(I)V", false));
+            changed = true;
+        }
+        if (call.owner.startsWith("org/lwjgl/opengl/") &&
+                ("glBindTexture".equals(call.name) && "(II)V".equals(call.desc)
+                || "glColor4f".equals(call.name) && "(FFFF)V".equals(call.desc)
+                || ("glMultiTexCoord2f".equals(call.name) || "glMultiTexCoord2fARB".equals(call.name))
+                && "(IFF)V".equals(call.desc))) {
+            if ("glBindTexture".equals(call.name))
+                method.instructions.insertBefore(call, new MethodInsnNode(INVOKESTATIC, TARGET,
+                        "flushText", "()V", false));
+            call.owner = TARGET;
+            return true;
+        }
+        if (call.owner.startsWith("org/lwjgl/opengl/") && SETTERS.contains(call.name)) {
+            // Unicode glyphs and formatting can change the atlas.
+            if ("glColor3ub".equals(call.name))
+                method.instructions.insertBefore(call, new MethodInsnNode(INVOKESTATIC, TARGET,
+                        "flushText", "()V", false));
+            String signal;
+            switch (call.name) {
+                case "glLoadIdentity": case "glOrtho": case "glPopMatrix": case "glMultMatrix":
+                case "glRotatef": case "glScalef": case "glTranslated": case "glTranslatef":
+                    signal = "matrixChanged"; break;
+                case "glColor4f": case "glColor3ub": signal = "colorChanged"; break;
+                case "glMultiTexCoord2f": case "glMultiTexCoord2fARB": signal = "lightChanged"; break;
+                case "glNormal3f": signal = "normalChanged"; break;
+                case "glCullFace": signal = "cullChanged"; break;
+                case "glLight": case "glLightModel": signal = "lightingChanged"; break;
+                case "glAlphaFunc": signal = "alphaChanged"; break;
+                case "glDepthFunc": case "glDepthMask": signal = "depthChanged"; break;
+                case "glBlendFunc": case "glBlendFuncSeparate": case "glBlendFuncSeparateEXT":
+                    signal = "blendChanged"; break;
+                case "glTexParameterf": case "glTexParameteri": signal = "samplerChanged"; break;
+                case "glBindTexture": case "glTexEnv": case "glTexEnvi": signal = "textureChanged"; break;
+                default: signal = "changed";
+            }
+            method.instructions.insert(call, new MethodInsnNode(INVOKESTATIC, TARGET, signal, "()V", false));
+            changed = true;
+        }
+        if ("org/lwjgl/opengl/GL11".equals(call.owner)
+                && (draws ? CALLS : STATE_CALLS).contains(call.name + call.desc)) {
+            call.owner = TARGET;
+            changed = true;
         }
         return changed;
     }
