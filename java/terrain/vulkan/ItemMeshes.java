@@ -83,7 +83,7 @@ final class ItemMeshes {
         if (result == null) byType[type.ordinal()] = result = new View(model, type);
         else if (Vulkan.audit()) result.verify(model, type);
         if (result.matrix != null) {
-            GL11.glMultMatrix(result.matrix);
+            Matrices.glMultMatrix(result.matrix);
             Vulkan.matrixChanged();
         }
         return result.model;

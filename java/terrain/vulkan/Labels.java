@@ -8,7 +8,6 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.renderer.GlStateManager;
 import org.lwjgl.BufferUtils;
-import org.lwjgl.opengl.GL11;
 
 /**
  * Reuse the two text runs of a stable nameplate. Minecraft keeps deciding
@@ -269,7 +268,7 @@ final class Labels {
             misses++;
             run.x = x;
             run.y = y;
-            GL11.glGetFloat(GL11.GL_CURRENT_COLOR, color);
+            Shadow.currentColor(color);
             run.red = color.get(0);
             run.green = color.get(1);
             run.blue = color.get(2);
@@ -303,7 +302,7 @@ final class Labels {
         // page for a heart. Keep each texture binding in submission order.
         int index = recording.draws++;
         if (index >= ATLASES) return 0;
-        int texture = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        int texture = Shadow.boundTexture();
         if (texture == 0) {
             recording.draws = ATLASES + 1;
             return 0;

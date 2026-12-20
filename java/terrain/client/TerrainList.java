@@ -16,6 +16,7 @@ import org.lwjgl.opengl.GL14;
 import org.lwjgl.opengl.GL15;
 import org.lwjgl.opengl.GL40;
 import org.lwjgl.opengl.GL43;
+import terrain.vulkan.Shadow;
 import terrain.vulkan.Vulkan;
 
 /** Consume exactly the visible sections selected by RenderGlobal, one material layer at a time. */
@@ -111,13 +112,13 @@ public final class TerrainList extends VboRenderList {
         int count = staged == null ? visible.size() : staged.size();
         boolean firstPerson = Minecraft.func_71410_x().field_71474_y.field_74320_O == 0;
         boolean cull = NativeTerrain.cull && count > 0
-                && GL11.glIsEnabled(GL11.GL_CULL_FACE)
-                && GL11.glGetInteger(GL11.GL_CULL_FACE_MODE) == GL11.GL_BACK
-                && GL11.glGetInteger(GL11.GL_FRONT_FACE) == GL11.GL_CCW;
+                && Shadow.glIsEnabled(GL11.GL_CULL_FACE)
+                && Shadow.glGetInteger(GL11.GL_CULL_FACE_MODE) == GL11.GL_BACK
+                && Shadow.glGetInteger(GL11.GL_FRONT_FACE) == GL11.GL_CCW;
         double x = cameraX, y = cameraY, z = cameraZ, guard = 8;
         if (cull && EYE && Vulkan.active()) {
-            GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, view);
-            GL11.glGetFloat(GL11.GL_PROJECTION_MATRIX, lens);
+            Shadow.glGetFloat(GL11.GL_MODELVIEW_MATRIX, view);
+            Shadow.glGetFloat(GL11.GL_PROJECTION_MATRIX, lens);
             cull = Geometry.eye(view, lens, eye);
             if (cull) {
                 x += eye[0];
@@ -231,6 +232,7 @@ public final class TerrainList extends VboRenderList {
             if (drawing) {
                 GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
                 GlStateManager.func_179117_G();
+                Shadow.drew();
             }
             ordered.clear();
         }
@@ -249,6 +251,7 @@ public final class TerrainList extends VboRenderList {
         starts.flip();
         lengths.flip();
         GL14.glMultiDrawArrays(GL11.GL_QUADS, starts, lengths);
+        Shadow.drew(); // The color array leaves the current color undefined.
     }
 
     private void queuePage(RegionCache.Page page, int count) {
@@ -333,6 +336,7 @@ public final class TerrainList extends VboRenderList {
             if (elements) GL15.glBindBuffer(GL15.GL_ELEMENT_ARRAY_BUFFER, saved);
             GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
             GlStateManager.func_179117_G(); // resetColor, same postcondition as VboRenderList
+            Shadow.drew();
         }
     }
 

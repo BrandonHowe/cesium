@@ -102,6 +102,10 @@ public final class Tiles {
 
     // ---- 1A. Standard Item Lighting Dedupe ----
     private static boolean standardLighting;
+    // With the matrix shadow, the model-view matrix the lights were set under
+    // is identified by its stamp, and by its values once the stamp moves on.
+    private static int savedStamp;
+    private static final float[] savedModelView = new float[16];
     private static final FloatBuffer savedMatrix = BufferUtils.createFloatBuffer(16);
     private static final FloatBuffer checkMatrix = BufferUtils.createFloatBuffer(16);
     private static final FloatBuffer savedLight0 = BufferUtils.createFloatBuffer(16);
@@ -118,8 +122,13 @@ public final class Tiles {
             standardLighting = false;
             return;
         }
-        savedMatrix.clear();
-        GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, savedMatrix);
+        if (Shadow.live()) {
+            savedStamp = Matrices.modelViewStamp();
+            Matrices.modelView(savedModelView);
+        } else {
+            savedMatrix.clear();
+            GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, savedMatrix);
+        }
         if (Vulkan.audit()) {
             savedLight0.clear();
             GL11.glGetLight(GL11.GL_LIGHT0, GL11.GL_POSITION, savedLight0);
@@ -130,6 +139,14 @@ public final class Tiles {
     }
 
     private static boolean sameModelView() {
+        if (Shadow.live()) {
+            int stamp = Matrices.modelViewStamp();
+            if (stamp == savedStamp) return true;
+            // A matrix rebuilt from the same calls has a new stamp and the same values.
+            if (!Matrices.sameModelView(savedModelView)) return false;
+            savedStamp = stamp;
+            return true;
+        }
         checkMatrix.clear();
         GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, checkMatrix);
         for (int i = 0; i < 16; ++i) {

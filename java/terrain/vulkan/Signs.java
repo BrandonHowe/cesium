@@ -9,7 +9,6 @@ import net.minecraft.client.gui.GuiUtilRenderComponents;
 import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.tileentity.TileEntitySign;
 import net.minecraft.util.IChatComponent;
-import org.lwjgl.opengl.GL11;
 
 /**
  * Caches both sign text layout (GuiUtilRenderComponents.splitText +
@@ -316,7 +315,7 @@ public final class Signs {
         if (recording == null) return 0;
         int index = recording.draws++;
         if (index >= ATLASES) return 0;
-        int texture = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        int texture = Shadow.boundTexture();
         if (texture == 0) {
             recording.draws = ATLASES + 1;
             return 0;
