@@ -15,6 +15,16 @@ float value(GLenum name) {
     return v;
 }
 
+bool isIdentityMat4(const float *m) {
+    static constexpr float id[16] = {
+        1.f, 0.f, 0.f, 0.f,
+        0.f, 1.f, 0.f, 0.f,
+        0.f, 0.f, 1.f, 0.f,
+        0.f, 0.f, 0.f, 1.f
+    };
+    return std::memcmp(m, id, sizeof(id)) == 0;
+}
+
 VkBlendFactor blend(GLenum f) {
     switch (f) {
     case GL_ZERO: return VK_BLEND_FACTOR_ZERO;
@@ -75,7 +85,7 @@ VkPrimitiveTopology topology(GLenum mode) {
     default: throw std::runtime_error("Unknown primitive type");
     }
 }
-}
+} // namespace
 
 // The stock blur setter writes both filters together. Reuse the observed
 // wrap bits and update only bindings sourcing the affected texture.
@@ -109,12 +119,10 @@ void Renderer::resetSampler() {
     it->second.mode = -1;
 }
 
-VkDescriptorSet Renderer::binding(GLuint id, uint32_t *index) {
+VkDescriptorSet Renderer::binding(GLuint id) {
     auto it = textures.find(id);
     if (it == textures.end()) {
-        auto s = sample(texture(id), id ? samplerMode() : 0);
-        if (index) *index = s.material;
-        return s.binding;
+        return sample(texture(id), id ? samplerMode() : 0);
     }
     auto &item = it->second;
     if (item.mode < 0) item.mode = id ? samplerMode() : 0;
@@ -122,11 +130,37 @@ VkDescriptorSet Renderer::binding(GLuint id, uint32_t *index) {
     auto &slot = item.slots[frameIndex + ((item.mode & 8) ? FRAMES : 0)];
     if (!slot.binding || slot.version != frame->version || slot.filter != item.mode) {
         slot.filter = item.mode;
-        static_cast<Sample &>(slot) = sample(item.image, item.mode);
+        slot.binding = sample(item.image, item.mode);
         slot.version = frame->version;
     }
-    if (index) *index = slot.material;
     return slot.binding;
+}
+
+uint32_t Renderer::resolveMaterial(GLuint id) {
+    if (!entityReady) return INVALID_MATERIAL;
+    if (id && (id == primary || targets.count(id))) return INVALID_MATERIAL;
+    auto it = textures.find(id);
+    if (it == textures.end()) {
+        texture(id);
+        it = textures.find(id);
+        if (it == textures.end()) {
+            // 0x0 GL texture fell back to white texture(0).
+            it = textures.find(0);
+            if (it == textures.end()) return INVALID_MATERIAL;
+            id = 0;
+        }
+    }
+    auto &item = it->second;
+    if (item.mode < 0) item.mode = id ? samplerMode() : 0;
+    int bank = (item.mode & 8) ? 1 : 0;
+    if (item.materialFilter[bank] == item.mode && item.materialSlot[bank] != INVALID_MATERIAL)
+        return item.materialSlot[bank];
+    uint32_t slot = allocateMaterial(item.image, uint32_t(item.mode));
+    if (slot != INVALID_MATERIAL) {
+        item.materialFilter[bank] = item.mode;
+        item.materialSlot[bank] = slot;
+    }
+    return slot;
 }
 
 void Renderer::state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *sets, int changes) {
@@ -134,7 +168,10 @@ void Renderer::state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *
     // In particular, changes made during disabled intervals take effect
     // when the capability next becomes active.
     knownParameters = changes == All ? 0 : knownParameters & ~(changes >> 10);
-    if (changes & Projection) glGetFloatv(GL_PROJECTION_MATRIX, u.projection);
+    if (changes & Projection) {
+        glGetFloatv(GL_PROJECTION_MATRIX, u.projection);
+        passGlobalsDirty = true;
+    }
     int hints = changes == All ? 0 : modelFlags;
     bool check = hints & (1 << 18);
     if (changes & Color) {
@@ -165,6 +202,7 @@ void Renderer::state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *
         u.fog[1] = value(GL_FOG_END);
         u.fog[2] = value(GL_FOG_DENSITY);
         u.fog[3] = fogDistance && integer(GL_FOG_DISTANCE_MODE_NV) == GL_EYE_RADIAL_NV ? 1.f : 0.f;
+        passGlobalsDirty = true;
     }
     if (changes & Lighting) {
         u.flags[0] &= ~16;
@@ -176,6 +214,7 @@ void Renderer::state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *
                 lighting(GL_LIGHT0, u.light0);
                 lighting(GL_LIGHT1, u.light1);
                 knownParameters |= Lighting;
+                lightSetDirty = true;
             }
         }
     }
@@ -260,7 +299,15 @@ void Renderer::state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *
         bool rebind = changes & (unit ? LightBinding : TextureBinding);
         if (!rebind && !(changes & TextureMatrix) && !(unit && (changes & Lightmap))) continue;
         if (current != GL_TEXTURE0 + unit) glActiveTexture(current = GL_TEXTURE0 + unit);
-        if (changes & TextureMatrix) glGetFloatv(GL_TEXTURE_MATRIX, unit ? u.lightMatrix : u.tex);
+        if (changes & TextureMatrix) {
+            glGetFloatv(GL_TEXTURE_MATRIX, unit ? u.lightMatrix : u.tex);
+            if (!unit) {
+                texMatrixIdentity = isIdentityMat4(u.tex);
+                texMatDirty = true;
+            } else {
+                passGlobalsDirty = true;
+            }
+        }
         if (changes == All && !unit && glIsEnabled(GL_TEXTURE_GEN_S)) {
             // The End portal generates S/T/R in object space and Q from
             // an eye plane captured under a different model-view transform.
@@ -295,7 +342,17 @@ void Renderer::state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *
             }
         }
         sourceID[unit] = id;
-        sets[unit] = binding(id, unit ? nullptr : &sourceMaterial);
+        if (!unit) {
+            if (entityReady) {
+                sourceMaterial = (u.flags[0] & 1) ? resolveMaterial(id) : INVALID_MATERIAL;
+                sets[0] = VK_NULL_HANDLE;
+            } else {
+                sourceMaterial = INVALID_MATERIAL;
+                sets[0] = binding(id);
+            }
+        } else {
+            sets[1] = binding(id);
+        }
     }
     if (active != current) glActiveTexture(active);
 }
@@ -326,28 +383,6 @@ void Renderer::effectState(Uniform &u, VkDescriptorSet *sets) {
     glActiveTexture(saved);
 }
 
-// Color and light coordinates travel with each individual model matrix.
-// Any other material change ends the current batch before another draw.
-bool Renderer::refreshObject() {
-    if (!validState || !dirty) return validState;
-    if (program) {
-        validState = false;
-        return false;
-    }
-    int changes = dirty;
-    dirty = 0;
-    auto old = cachedDyn.cull;
-    state(cachedData, cachedKey, cachedDyn, cachedSets, changes);
-    if (!validState || old != cachedDyn.cull) return false;
-    int allowed = Color | Lightmap | Normal | Cull;
-    if (partCount && sharedParts) {
-        if (!sourceMaterial || !(cachedData.flags[0] & 1) || cachedData.constantLight[2] != 0) return false;
-        allowed |= TextureBinding;
-        textureJoins += (changes & TextureBinding) && !(changes & ~allowed);
-    }
-    return !(changes & ~allowed);
-}
-
 VkRect2D Renderer::scissor() const {
     const auto extent = size();
     VkRect2D clip{{0, 0}, extent};
@@ -363,19 +398,29 @@ VkRect2D Renderer::scissor() const {
 }
 
 void Renderer::loadState() {
-    refreshObject();
+    if (validState && dirty) {
+        if (program) {
+            validState = false;
+        } else {
+            int c = dirty;
+            dirty = 0;
+            state(cachedData, cachedKey, cachedDyn, cachedSets, c);
+        }
+    }
     if (!validState) {
         dirty = 0;
         dynamicReady = false;
+        passGlobalsDirty = lightSetDirty = texMatDirty = true;
         cachedData = {};
         cachedKey = {};
         cachedDyn = {};
+        cachedSets[0] = cachedSets[1] = VK_NULL_HANDLE;
         state(cachedData, cachedKey, cachedDyn, cachedSets, All);
         validState = true;
     }
 }
 
-void Renderer::applyDynamic(const DynamicState &next) {
+void Renderer::applyDynamic(const DynamicState &next, DrawCall &dst) {
     uint8_t mask = 0;
     if (!boundDynamicValid) {
         mask = DYN_ALL;
@@ -389,18 +434,402 @@ void Renderer::applyDynamic(const DynamicState &next) {
         if (boundDynamic.depthBias != next.depthBias) mask |= DYN_DEPTH_BIAS;
     }
     if (mask) {
-        packet.dynamic = next;
-        packet.dynamicMask |= mask;
+        dst.dynamic = next;
+        dst.dynamicMask |= mask;
         boundDynamic = next;
     }
 }
 
-void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDeviceSize offset, bool batch, const float *model, uint32_t layerCommands, bool label) {
+uint32_t Renderer::writePassGlobals() {
+    passGlobalsDirty = false;
+    PassGlobals pg{};
+    std::memcpy(pg.projection, cachedData.projection, sizeof(pg.projection));
+    std::memcpy(pg.lightMatrix, cachedData.lightMatrix, sizeof(pg.lightMatrix));
+    std::memcpy(pg.fogColor, cachedData.fogColor, sizeof(pg.fogColor));
+    std::memcpy(pg.fog, cachedData.fog, sizeof(pg.fog));
+    if (frame->hasLastPass && std::memcmp(&pg, &frame->lastPass, sizeof(pg)) == 0)
+        return frame->lastPassIdx;
+    uint32_t idx = frame->passCount++;
+    auto *dst = reinterpret_cast<PassGlobals *>(frame->entityBuffer.data + frame->passOffset) + idx;
+    *dst = pg;
+    frame->lastPass = pg;
+    frame->lastPassIdx = idx;
+    frame->hasLastPass = true;
+    return idx;
+}
+
+uint32_t Renderer::writeLightSet() {
+    lightSetDirty = false;
+    LightSet ls{};
+    std::memcpy(ls.light0, cachedData.light0, sizeof(ls.light0));
+    std::memcpy(ls.light1, cachedData.light1, sizeof(ls.light1));
+    std::memcpy(ls.ambient, cachedData.ambient, sizeof(ls.ambient));
+    if (frame->hasLastLight && std::memcmp(&ls, &frame->lastLight, sizeof(ls)) == 0)
+        return frame->lastLightIdx;
+    uint32_t idx = frame->lightCount++;
+    auto *dst = reinterpret_cast<LightSet *>(frame->entityBuffer.data + frame->lightOffset) + idx;
+    *dst = ls;
+    frame->lastLight = ls;
+    frame->lastLightIdx = idx;
+    frame->hasLastLight = true;
+    return idx;
+}
+
+uint32_t Renderer::writeTexMatrix() {
+    texMatDirty = false;
+    if (frame->hasLastTexMat && std::memcmp(cachedData.tex, frame->lastTexMat, sizeof(frame->lastTexMat)) == 0)
+        return frame->lastTexMatIdx;
+    uint32_t idx = frame->texMatCount++;
+    auto *dst = reinterpret_cast<float *>(frame->entityBuffer.data + frame->texMatOffset) + size_t(idx) * 16;
+    std::memcpy(dst, cachedData.tex, 16 * sizeof(float));
+    std::memcpy(frame->lastTexMat, cachedData.tex, sizeof(frame->lastTexMat));
+    frame->lastTexMatIdx = idx;
+    frame->hasLastTexMat = true;
+    return idx;
+}
+
+void Renderer::flushEntityBatch() {
+    if (!entityBatch.active) return;
+    entityBatch.active = false;
+    uint32_t count = entityBatch.count;
+    if (!count) return;
+    DrawCall call = entityBatch.header;
+    const auto *info = frame->multi.data() + entityBatch.multiStart;
+    uint32_t baseSlot = entityBatch.baseSlot;
+
+    if (count == 1) {
+        call.indexed = true;
+        call.count = info[0].indexCount;
+        call.base = info[0].vertexOffset;
+        call.firstInstance = baseSlot;
+        recorder.push(call);
+        ++draws;
+        ++entityMultiDraws;
+    } else if (multiCommand) {
+        uint32_t done = 0;
+        while (done < count) {
+            uint32_t chunk = std::min(count - done, maxMultiDrawCount);
+            call.multi = multiCommand;
+            call.host = info + done;
+            call.count = chunk;
+            call.base = int32_t(baseSlot + done);
+            recorder.push(call);
+            ++draws;
+            ++entityMultiDraws;
+            done += chunk;
+            call = {};
+            call.cmd = frame->cmd;
+            call.layout = entityPipelineLayout;
+        }
+    } else if (multiDraw && drawLayers) {
+        uint32_t limit = std::min(properties.limits.maxDrawIndirectCount, 8192u);
+        uint32_t done = 0;
+        while (done < count) {
+            uint32_t chunk = std::min(count - done, limit);
+            size_t bytes = size_t(chunk) * sizeof(VkDrawIndexedIndirectCommand);
+            if (frame->cursor + bytes > frame->stream.bytes) {
+                for (uint32_t i = done; i < count; ++i) {
+                    call.indexed = true;
+                    call.count = info[i].indexCount;
+                    call.base = info[i].vertexOffset;
+                    call.firstInstance = baseSlot + i;
+                    recorder.push(call);
+                    ++draws;
+                    ++entityMultiDraws;
+                    call = {};
+                    call.cmd = frame->cmd;
+                    call.layout = entityPipelineLayout;
+                }
+                break;
+            }
+            size_t offset = reserve(bytes, 4);
+            auto *cmds = reinterpret_cast<VkDrawIndexedIndirectCommand *>(frame->stream.data + offset);
+            for (uint32_t i = 0; i < chunk; ++i)
+                cmds[i] = {info[done + i].indexCount, 1, 0, info[done + i].vertexOffset, baseSlot + done};
+            call.indirect = frame->stream.handle;
+            call.indirectOffset = offset;
+            call.count = chunk;
+            recorder.push(call);
+            ++draws;
+            ++entityMultiDraws;
+            done += chunk;
+            call = {};
+            call.cmd = frame->cmd;
+            call.layout = entityPipelineLayout;
+        }
+    } else {
+        for (uint32_t i = 0; i < count; ++i) {
+            call.indexed = true;
+            call.count = info[i].indexCount;
+            call.base = info[i].vertexOffset;
+            call.firstInstance = baseSlot + i;
+            recorder.push(call);
+            ++draws;
+            ++entityMultiDraws;
+            call = {};
+            call.cmd = frame->cmd;
+            call.layout = entityPipelineLayout;
+        }
+    }
+}
+
+bool Renderer::drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t vertexCount,
+                          GLenum mode, bool vColor, bool vLight, bool vNormal,
+                          bool isLabelPlate, const float *model) {
+    if (!entityReady || program || skyPass() || !vertexBuf || !vertexCount) return false;
+    const bool indexed = (mode == GL_QUADS);
+    if (indexed && vertexCount < 4) return true;
+    loadState();
+    if (cachedKey.program || (cachedData.flags[0] & 128)) return false;
+    bool hasTex0 = (cachedData.flags[0] & 1) != 0;
+    if (hasTex0 && sourceMaterial == INVALID_MATERIAL) return false;
+    bool hasLightmap = (cachedData.flags[0] & 2) != 0;
+    if (hasLightmap && !vLight && (cachedData.constantLight[2] != 0.f || cachedData.constantLight[3] != 1.f))
+        return false;
+
+    float localModel[16];
+    if (!model) {
+        glGetFloatv(GL_MODELVIEW_MATRIX, localModel);
+        model = localModel;
+    }
+
+    const uint32_t chunks = indexed ? uint32_t((vertexCount + 65535u) / 65536u) : 1u;
+    if (frame->passCount + 1 > MAX_PASS_GLOBALS ||
+        frame->instanceCount + chunks > MAX_INSTANCES ||
+        frame->lightCount + 1 > MAX_LIGHT_SETS ||
+        frame->texMatCount + 1 > MAX_TEX_MATRICES ||
+        frame->multiUsed + chunks > frame->multi.size()) {
+        // Callers passing transient frame->stream vertices ensure capacity before reserving.
+        if (vertexBuf == frame->stream.handle) return false;
+        flushEntityBatch();
+        flush(true);
+        loadState();
+        if (cachedKey.program || (cachedData.flags[0] & 128)) return false;
+        hasTex0 = (cachedData.flags[0] & 1) != 0;
+        if (hasTex0 && sourceMaterial == INVALID_MATERIAL) return false;
+        hasLightmap = (cachedData.flags[0] & 2) != 0;
+    }
+
+    // Resolve lightmap descriptor BEFORE opening the render pass in case texture(0)
+    // needs to be imported on the very first draw.
+    VkDescriptorSet lightSet = cachedSets[1] ? cachedSets[1] : binding(sourceID[1]);
+
+    ++phase;
+    pass();
+    if (!background.empty()) emitSky();
+
+    Pipeline key = cachedKey;
+    key.topology = topology(mode);
+    key.terrain = 0;
+    key.entity = 1;
+    key.clear = 0;
+    key.features = 0;
+    key.alphaMode = 0;
+    key.fogMode = uint32_t(cachedData.flags[2]);
+    key.program = 0;
+
+    DynamicState dyn = cachedDyn;
+    dyn.frontFace = target ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    if (target && !target->depthEnabled) dyn.depthWrite = dyn.depthTest = 0;
+
+    bool vpChanged = false;
+    VkViewport vp{};
+    VkRect2D clip{};
+    float width = boundWidth, units = boundUnits, factor = boundFactor;
+    if (!dynamicReady) {
+        dynamicReady = true;
+        const auto ext = size();
+        GLint view[4]{};
+        glGetIntegerv(GL_VIEWPORT, view);
+        vp = {float(view[0]), float(int(ext.height) - view[1] - view[3]),
+              float(std::max(1, view[2])), float(std::max(1, view[3])), 0, 1};
+        if (target) {
+            vp.y = float(view[1] + view[3]);
+            vp.height = -vp.height;
+        }
+        clip = scissor();
+        fullView = vp.x == 0 && vp.y == 0 && vp.width == ext.width && vp.height == ext.height &&
+                vp.minDepth == 0 && vp.maxDepth == 1 &&
+                !clip.offset.x && !clip.offset.y &&
+                clip.extent.width == ext.width && clip.extent.height == ext.height;
+        width = wideLines ? std::clamp(value(GL_LINE_WIDTH), properties.limits.lineWidthRange[0],
+                                       properties.limits.lineWidthRange[1]) : 1.f;
+        if (dyn.depthBias) {
+            units = value(GL_POLYGON_OFFSET_UNITS);
+            factor = value(GL_POLYGON_OFFSET_FACTOR);
+        }
+        vpChanged = !viewportBound
+                || std::memcmp(&vp, &boundViewport, sizeof(vp)) != 0
+                || std::memcmp(&clip, &boundScissor, sizeof(clip)) != 0
+                || width != boundWidth
+                || (dyn.depthBias && (units != boundUnits || factor != boundFactor));
+    } else if (!viewportBound) {
+        vpChanged = true;
+        vp = boundViewport;
+        clip = boundScissor;
+    }
+
+    uint32_t passIdx = (!passGlobalsDirty && frame->hasLastPass) ? frame->lastPassIdx : writePassGlobals();
+    bool hasLighting = (cachedData.flags[0] & 16) != 0;
+    uint32_t lightIdx = hasLighting
+            ? ((!lightSetDirty && frame->hasLastLight) ? frame->lastLightIdx : writeLightSet()) : 0u;
+    bool hasTexMat = hasTex0 && !texMatrixIdentity;
+    uint32_t texMatIdx = hasTexMat
+            ? ((!texMatDirty && frame->hasLastTexMat) ? frame->lastTexMatIdx : writeTexMatrix()) : 0u;
+
+    uint16_t instFlags = 0;
+    if (hasTex0) instFlags |= INST_TEX0;
+    if (hasLightmap) instFlags |= INST_LIGHTMAP;
+    if (vLight) instFlags |= INST_VLIGHT;
+    if (vNormal) instFlags |= INST_VNORMAL;
+    if (hasLighting) instFlags |= INST_LIGHTING;
+    if (cachedData.flags[0] & 32) instFlags |= INST_HURT_TINT;
+    if (vColor) instFlags |= INST_VCOLOR;
+    if (isLabelPlate) instFlags |= INST_LABEL_PLATE;
+    if (hasTexMat) instFlags |= INST_TEX_MATRIX;
+    if (cachedData.flags[1]) {
+        instFlags |= INST_ALPHA_TEST;
+        uint16_t func = uint16_t((cachedData.flags[1] - GL_NEVER) & 7);
+        instFlags |= uint16_t(func << 10);
+    }
+
+    uint16_t normX = 0, normY = 0, normZ = 0;
+    if (hasLighting && !vNormal) {
+        float nx = cachedData.normal[0], ny = cachedData.normal[1], nz = cachedData.normal[2];
+        float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (len > 0.f) { nx /= len; ny /= len; nz /= len; }
+        auto pack16 = [](float v) -> uint16_t {
+            return uint16_t(int16_t(std::lround(std::clamp(v, -1.f, 1.f) * 32767.f)));
+        };
+        normX = pack16(nx);
+        normY = pack16(ny);
+        normZ = pack16(nz);
+    }
+
+    InstanceData inst{};
+    std::memcpy(inst.model, model, sizeof(inst.model));
+    std::memcpy(inst.color, cachedData.color, sizeof(inst.color));
+    std::memcpy(inst.tint, cachedData.tint, sizeof(inst.tint));
+    inst.meta[0] = uint32_t(instFlags) | (uint32_t(hasTex0 ? sourceMaterial : 0u) << 16);
+    inst.meta[1] = passIdx | (lightIdx << 16);
+    inst.meta[2] = texMatIdx | (uint32_t(normZ) << 16);
+    inst.meta[3] = uint32_t(normX) | (uint32_t(normY) << 16);
+    inst.params[0] = cachedData.constantLight[0];
+    inst.params[1] = cachedData.constantLight[1];
+    inst.params[2] = cachedData.normal[3];
+    inst.params[3] = 0.f;
+
+    const uint32_t maxBatch = multiCommand
+        ? std::min(maxMultiDrawCount, 8192u)
+        : (multiDraw && drawLayers ? std::min(properties.limits.maxDrawIndirectCount, 8192u) : 1024u);
+
+    bool canJoin = indexed && entityBatch.active && !vpChanged
+        && !(dyn.depthTest && pendingDepth)
+        && key == entityBatch.key
+        && dyn == entityBatch.dyn
+        && vertexBuf == entityBatch.vertex
+        && (!hasLightmap || lightSet == entityBatch.lightmap)
+        && (entityBatch.count + chunks <= maxBatch);
+
+    if (!canJoin) {
+        flushEntityBatch();
+        if (dyn.depthTest && pendingDepth) ensureDepth();
+
+        DrawCall hdr{};
+        hdr.cmd = frame->cmd;
+        hdr.layout = entityPipelineLayout;
+        hdr.staticSet0 = true;
+
+        if (boundLayout != entityPipelineLayout) {
+            boundLayout = entityPipelineLayout;
+            boundSet0 = VK_NULL_HANDLE;
+            boundTextures[0] = boundTextures[1] = VK_NULL_HANDLE;
+            tableBound = false;
+        }
+        VkPipeline drawPipeline = pipeline(key);
+        if (bound != drawPipeline) {
+            hdr.pipeline = bound = drawPipeline;
+        }
+        applyDynamic(dyn, hdr);
+        if (vpChanged) {
+            hdr.viewport = boundViewport = vp;
+            hdr.scissor = boundScissor = clip;
+            hdr.width = boundWidth = width;
+            hdr.units = boundUnits = units;
+            hdr.factor = boundFactor = factor;
+            viewportBound = true;
+        }
+        if (boundSet0 != frame->entitySet) {
+            hdr.sets[0] = boundSet0 = frame->entitySet;
+            ++entityDescBinds;
+        }
+        VkDescriptorSet wantLight = hasLightmap ? lightSet : (boundTextures[1] ? boundTextures[1] : lightSet);
+        if (boundTextures[1] != wantLight) {
+            hdr.sets[2] = boundTextures[1] = wantLight;
+            ++entityDescBinds;
+        }
+        if (!tableBound) {
+            hdr.sets[3] = materialSet;
+            tableBound = true;
+            ++entityDescBinds;
+        }
+        if (boundBuffer != vertexBuf || boundOffset != 0) {
+            hdr.vertex = boundBuffer = vertexBuf;
+            hdr.vertexOffset = boundOffset = 0;
+        }
+        if (indexed && !boundIndices) {
+            hdr.indices = indices.handle;
+            boundIndices = true;
+        }
+
+        if (!indexed) {
+            uint32_t slot = frame->instanceCount++;
+            auto *dst = reinterpret_cast<InstanceData *>(frame->entityBuffer.data + frame->instanceOffset) + slot;
+            *dst = inst;
+            hdr.indexed = false;
+            hdr.count = vertexCount;
+            hdr.firstVertex = firstVertex;
+            hdr.firstInstance = slot;
+            recorder.push(hdr);
+            ++draws;
+            ++entityInstances;
+            ++entityMultiDraws;
+            return true;
+        }
+
+        entityBatch.active = true;
+        entityBatch.key = key;
+        entityBatch.dyn = dyn;
+        entityBatch.vertex = vertexBuf;
+        entityBatch.lightmap = boundTextures[1];
+        entityBatch.baseSlot = frame->instanceCount;
+        entityBatch.multiStart = frame->multiUsed;
+        entityBatch.count = 0;
+        entityBatch.header = hdr;
+    }
+
+    auto *instDst = reinterpret_cast<InstanceData *>(frame->entityBuffer.data + frame->instanceOffset);
+    for (uint32_t i = 0; i < vertexCount; i += 65536u) {
+        uint32_t q = std::min(65536u, vertexCount - i) / 4u;
+        if (!q) break;
+        uint32_t slot = frame->instanceCount++;
+        instDst[slot] = inst;
+        frame->multi[frame->multiUsed++] = {0, q * 6u, int32_t(firstVertex + i)};
+        ++entityBatch.count;
+        ++entityInstances;
+    }
+    return true;
+}
+
+void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDeviceSize offset, const float *model, uint32_t layerCommands) {
+    flushEntityBatch();
     loadState();
     Uniform data = cachedData;
     Pipeline key = cachedKey;
     DynamicState dyn = cachedDyn;
     auto *sets = cachedSets;
+    if (!key.program && !sets[0]) sets[0] = binding(sourceID[0]);
+    if (!key.program && !sets[1]) sets[1] = binding(sourceID[1]);
     if (!key.program) {
         if (model) std::memcpy(data.model, model, sizeof(data.model));
         else glGetFloatv(GL_MODELVIEW_MATRIX, data.model);
@@ -408,7 +837,7 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
     key.topology = topology(mesh.mode);
     if (!layerCommands) ++phase;
     key.terrain = isTerrain;
-    key.batch = batch;
+    key.entity = 0;
     dyn.frontFace = target ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
     if (target && !target->depthEnabled) dyn.depthWrite = dyn.depthTest = 0;
     if (!key.program) {
@@ -420,43 +849,39 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
     }
     // A draw must never straddle the point at which the stream wraps.
     size_t bytes = vertices ? 0 : mesh.raw ? mesh.length : mesh.vertices.size() * sizeof(Vertex);
-    size_t space = (batch ? PARTS : 1) * bytes + properties.limits.minUniformBufferOffsetAlignment
+    size_t space = bytes + properties.limits.minUniformBufferOffsetAlignment
             + UNIFORM_RANGE + 32768 + sizeof(VkDrawIndexedIndirectCommand) * layerCommands;
     require(space <= frame->stream.bytes, "Oversized vertex array");
     if (frame->cursor + space > frame->stream.bytes) {
         flush(true);
         frame->cursor = 0;
     }
-    uint32_t at = uint32_t(reserve(batch || layerCommands ? UNIFORM_RANGE : sizeof(data),
+    uint32_t at = uint32_t(reserve(layerCommands ? UNIFORM_RANGE : sizeof(data),
                                    properties.limits.minUniformBufferOffsetAlignment));
     std::memcpy(frame->stream.data + at, &data, sizeof(data));
     if (!vertices) {
-        // An assembly's length is only known after the last matching part.
-        // Reserve enough space to avoid a split, then trim it at finishParts.
-        offset = reserve(batch ? bytes * PARTS : bytes);
+        offset = reserve(bytes);
         vertices = frame->stream.handle;
         if (mesh.raw) std::memcpy(frame->stream.data + offset, mesh.raw, bytes);
-        else if (!batch) std::memcpy(frame->stream.data + offset, mesh.vertices.data(), bytes);
-    }
-    if (batch) {
-        sharedParts = sourceMaterial && (data.flags[0] & 1) && data.constantLight[2] == 0;
-        if (sharedParts) key.features |= MATERIAL_TABLE;
-        partVertices = offset;
-        partData = at + sizeof(data);
-        recordPart(data.model);
+        else std::memcpy(frame->stream.data + offset, mesh.vertices.data(), bytes);
     }
     pass();
     if (dyn.depthTest) ensureDepth();
     if (skyPass()) {
         if (key.program || dyn.depthBias || dyn.depthWrite || !dyn.depthTest || dyn.depthOp != VK_COMPARE_OP_LESS_OR_EQUAL
-                || key.mask != 15 || batch || background.size() >= 64) emitSky();
+                || key.mask != 15 || background.size() >= 64) emitSky();
         else dyn.depthOp = VK_COMPARE_OP_EQUAL;
     } else if (!background.empty()) {
         if (!layerCommands || !dyn.depthWrite || key.blend || key.mask != 15 || key.program || dyn.depthBias)
             emitSky();
         else ++skyLayers;
     }
-    if (label) key.features |= 512;
+    if (boundLayout != pipelineLayout) {
+        boundLayout = pipelineLayout;
+        boundSet0 = VK_NULL_HANDLE;
+        boundTextures[0] = boundTextures[1] = VK_NULL_HANDLE;
+        tableBound = false;
+    }
     VkPipeline drawPipeline = pipeline(key);
     if (bound != drawPipeline) {
         packet.pipeline = drawPipeline;
@@ -476,31 +901,25 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
         }
         // Clip normally, then test the clear depth without writing it.
         if (skyPass()) vp.minDepth = vp.maxDepth = 1.f;
-        packet.viewport = vp;
-        packet.scissor = scissor();
+        packet.viewport = boundViewport = vp;
+        packet.scissor = boundScissor = scissor();
         fullView = vp.x == 0 && vp.y == 0 && vp.width == extent.width && vp.height == extent.height &&
                 vp.minDepth == 0 && vp.maxDepth == 1 &&
                 !packet.scissor.offset.x && !packet.scissor.offset.y &&
                 packet.scissor.extent.width == extent.width && packet.scissor.extent.height == extent.height;
-        packet.width = wideLines ? std::clamp(value(GL_LINE_WIDTH), properties.limits.lineWidthRange[0],
+        packet.width = boundWidth = wideLines ? std::clamp(value(GL_LINE_WIDTH), properties.limits.lineWidthRange[0],
                                                properties.limits.lineWidthRange[1]) : 1;
         if (dyn.depthBias) {
-            packet.units = value(GL_POLYGON_OFFSET_UNITS);
-            packet.factor = value(GL_POLYGON_OFFSET_FACTOR);
+            packet.units = boundUnits = value(GL_POLYGON_OFFSET_UNITS);
+            packet.factor = boundFactor = value(GL_POLYGON_OFFSET_FACTOR);
         }
+        viewportBound = true;
     }
     packet.uniform = at;
+    packet.staticSet0 = false;
     packet.sets[0] = frame->parameters;
-    // Set 3 survives ordinary texture and material changes. A table draw
-    // reads its first texture from there, so neither it nor a new skin
-    // invalidates the individual texture in set 1. Bind set 1 and set 2
-    // independently so diffuse changes do not rebind the lightmap.
-    const bool indexedMaterial = batch && sharedParts;
-    if (indexedMaterial && !tableBound) {
-        packet.sets[3] = frame->materials;
-        tableBound = true;
-    }
-    if (!indexedMaterial && boundTextures[0] != sets[0]) {
+    boundSet0 = frame->parameters;
+    if (boundTextures[0] != sets[0]) {
         packet.sets[1] = boundTextures[0] = sets[0];
     }
     if (boundTextures[1] != sets[1]) {

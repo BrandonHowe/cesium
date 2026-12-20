@@ -52,8 +52,9 @@ void DrawCall::record() const {
         }
         uint32_t end = first + 1;
         while (end < 4 && sets[end]) ++end;
+        uint32_t dynCount = (first == 0 && !staticSet0) ? 1u : 0u;
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, first, end - first,
-                                sets + first, first == 0 ? 1u : 0u, first == 0 ? &uniform : nullptr);
+                                sets + first, dynCount, dynCount ? &uniform : nullptr);
         first = end;
     }
     if (vertex) vkCmdBindVertexBuffers(cmd, 0, 1, &vertex, &vertexOffset);
@@ -65,9 +66,9 @@ void DrawCall::record() const {
     else if (indirect)
         vkCmdDrawIndexedIndirect(cmd, indirect, indirectOffset, count, sizeof(VkDrawIndexedIndirectCommand));
     else if (indexed)
-        vkCmdDrawIndexed(cmd, count, 1, 0, base, 0);
+        vkCmdDrawIndexed(cmd, count, 1, 0, base, firstInstance);
     else
-        vkCmdDraw(cmd, count, 1, 0, 0);
+        vkCmdDraw(cmd, count, 1, firstVertex, firstInstance);
 }
 
 void Submission::run() {

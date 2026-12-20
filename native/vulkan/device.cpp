@@ -97,7 +97,7 @@ void Renderer::destroy(Buffer b) {
 }
 
 void Renderer::destroy(Image img) {
-    // A later texture can reuse the same handle. Retire each pool lazily,
+    // A later texture can reuse the same handle. Retire each per-frame pool lazily,
     // only once its own fence has signaled.
     if (img.view) for (auto &f : frames) f.version = 0;
     vkDestroyImageView(device, img.view, nullptr);
@@ -172,94 +172,144 @@ std::string Renderer::init(Display *display, Window window, bool synchronized, b
     }
     require(physical, "No Vulkan 1.3 GPU with X11 presentation and dynamic rendering");
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
+
+    // Query Vulkan 1.1 / 1.2 / 1.3 features via Vulkan11/12/13 structs (never mix
+    // legacy DescriptorIndexingFeatures with Vulkan12Features).
+    VkPhysicalDeviceVulkan11Features sup11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan12Features sup12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features sup13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceFeatures2 sup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    sup.pNext = &sup11;
+    sup11.pNext = &sup12;
+    sup12.pNext = &sup13;
+    vkGetPhysicalDeviceFeatures2(physical, &sup);
+
+    VkPhysicalDeviceDescriptorIndexingProperties indexingProps{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
+    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props2.pNext = &indexingProps;
+    vkGetPhysicalDeviceProperties2(physical, &props2);
+
     float priority = 1;
     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     q.queueFamilyIndex = family;
     q.queueCount = 1;
     q.pQueuePriorities = &priority;
+
     VkPhysicalDeviceFeatures features{};
     features.multiDrawIndirect = multiDraw;
     features.drawIndirectFirstInstance = drawLayers;
     features.wideLines = wideLines;
     features.logicOp = haveLogic;
-    VkPhysicalDeviceVulkan13Features modern{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    modern.dynamicRendering = VK_TRUE;
-    // Some drivers execute a host list much more cheaply than thousands
-    // of small indirect GPU commands. Keep indirect draws as the fallback.
+
+    // Optional VK_EXT_multi_draw for host-driven batched draws.
     const char *deviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_EXT_MULTI_DRAW_EXTENSION_NAME};
     VkPhysicalDeviceMultiDrawFeaturesEXT hostDraws{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT};
+    bool useHostMulti = false;
     uint32_t extensionsCount = 0;
     VK(vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionsCount, nullptr));
     std::vector<VkExtensionProperties> exts(extensionsCount);
     VK(vkEnumerateDeviceExtensionProperties(physical, nullptr, &extensionsCount, exts.data()));
     for (auto &ext : exts) {
         if (!hostMulti || !drawLayers || std::strcmp(ext.extensionName, VK_EXT_MULTI_DRAW_EXTENSION_NAME) != 0) continue;
-        VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-        supported.pNext = &hostDraws;
-        vkGetPhysicalDeviceFeatures2(physical, &supported);
-        VkPhysicalDeviceMultiDrawPropertiesEXT limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT};
-        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-        props.pNext = &limits;
-        vkGetPhysicalDeviceProperties2(physical, &props);
-        if (hostDraws.multiDraw && limits.maxMultiDrawCount >= 1024)
-            modern.pNext = &hostDraws;
+        VkPhysicalDeviceFeatures2 mdSup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        mdSup.pNext = &hostDraws;
+        vkGetPhysicalDeviceFeatures2(physical, &mdSup);
+        VkPhysicalDeviceMultiDrawPropertiesEXT mdProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 mdProps2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        mdProps2.pNext = &mdProps;
+        vkGetPhysicalDeviceProperties2(physical, &mdProps2);
+        if (hostDraws.multiDraw && mdProps.maxMultiDrawCount >= 1024) {
+            useHostMulti = true;
+            maxMultiDrawCount = mdProps.maxMultiDrawCount;
+        }
     }
-    // Optional, per-frame texture table for consecutive model boxes.
-    VkPhysicalDeviceDescriptorIndexingFeatures indexing{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
-    VkPhysicalDeviceFeatures2 core{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &indexing};
-    vkGetPhysicalDeviceFeatures2(physical, &core);
-    VkPhysicalDeviceDescriptorIndexingProperties limits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
-    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &limits};
-    vkGetPhysicalDeviceProperties2(physical, &props);
-    materialTable = materials && core.features.shaderSampledImageArrayDynamicIndexing
-            && indexing.descriptorBindingPartiallyBound
-            && indexing.descriptorBindingSampledImageUpdateAfterBind
-            && indexing.shaderSampledImageArrayNonUniformIndexing
-            && properties.limits.maxBoundDescriptorSets >= 4
-            && limits.maxPerStageDescriptorUpdateAfterBindSamplers >= MATERIALS + 2
-            && limits.maxPerStageDescriptorUpdateAfterBindSampledImages >= MATERIALS + 2
-            && limits.maxDescriptorSetUpdateAfterBindSamplers >= MATERIALS + 2
-            && limits.maxDescriptorSetUpdateAfterBindSampledImages >= MATERIALS + 2
-            && limits.maxPerStageUpdateAfterBindResources >= MATERIALS + 4
-            && limits.maxUpdateAfterBindDescriptorsInAllPools >= MATERIALS * FRAMES;
-    VkPhysicalDeviceDescriptorIndexingFeatures enabled{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES};
+
+    // Persistent bindless material table (up to 4096 slots, graceful fallback to 512).
+    uint32_t maxSupported = std::min({
+        indexingProps.maxPerStageDescriptorUpdateAfterBindSamplers,
+        indexingProps.maxPerStageDescriptorUpdateAfterBindSampledImages,
+        indexingProps.maxDescriptorSetUpdateAfterBindSamplers,
+        indexingProps.maxDescriptorSetUpdateAfterBindSampledImages,
+        indexingProps.maxPerStageUpdateAfterBindResources,
+        indexingProps.maxUpdateAfterBindDescriptorsInAllPools
+    });
+    bool baseIndexing = materials
+            && sup.features.shaderSampledImageArrayDynamicIndexing
+            && sup12.descriptorBindingPartiallyBound
+            && sup12.descriptorBindingSampledImageUpdateAfterBind
+            && sup12.shaderSampledImageArrayNonUniformIndexing
+            && properties.limits.maxBoundDescriptorSets >= 4;
+    if (baseIndexing && sup12.runtimeDescriptorArray && sup12.descriptorBindingVariableDescriptorCount
+            && maxSupported >= 64) {
+        materialTable = true;
+        runtimeMaterialArray = true;
+        variableMaterialCount = true;
+        materialCapacity = std::min(4096u, maxSupported - 16u);
+    } else if (baseIndexing && maxSupported >= 512u + 16u) {
+        materialTable = true;
+        runtimeMaterialArray = sup12.runtimeDescriptorArray != 0;
+        variableMaterialCount = false;
+        materialCapacity = 512u;
+    }
+    shaderDrawParameters = sup11.shaderDrawParameters != 0;
+    entityReady = materialTable && shaderDrawParameters;
+
+    VkPhysicalDeviceVulkan11Features feat11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    feat11.shaderDrawParameters = shaderDrawParameters ? VK_TRUE : VK_FALSE;
+
+    VkPhysicalDeviceVulkan12Features feat12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     if (materialTable) {
-        std::fprintf(stderr, "[TerrainVK] indexed model textures enabled\n");
-        enabled.pNext = &modern;
-        enabled.descriptorBindingPartiallyBound = VK_TRUE;
-        enabled.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
-        enabled.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+        feat12.runtimeDescriptorArray = runtimeMaterialArray ? VK_TRUE : VK_FALSE;
+        feat12.descriptorBindingVariableDescriptorCount = variableMaterialCount ? VK_TRUE : VK_FALSE;
+        feat12.descriptorBindingPartiallyBound = VK_TRUE;
+        feat12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+        feat12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     }
+
+    VkPhysicalDeviceVulkan13Features feat13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    feat13.dynamicRendering = VK_TRUE;
+
+    feat11.pNext = &feat12;
+    feat12.pNext = &feat13;
+    feat13.pNext = useHostMulti ? static_cast<void *>(&hostDraws) : nullptr;
+
     VkDeviceCreateInfo spec{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    spec.pNext = materialTable ? static_cast<void *>(&enabled) : &modern;
+    spec.pNext = &feat11;
     spec.queueCreateInfoCount = 1;
     spec.pQueueCreateInfos = &q;
-    spec.enabledExtensionCount = modern.pNext ? 2 : 1;
+    spec.enabledExtensionCount = useHostMulti ? 2 : 1;
     spec.ppEnabledExtensionNames = deviceExtensions;
     spec.pEnabledFeatures = &features;
     VK(vkCreateDevice(physical, &spec, nullptr, &device));
     vkGetDeviceQueue(device, family, 0, &queue);
-    if (modern.pNext) {
-        multiCommand = reinterpret_cast<PFN_vkCmdDrawMultiIndexedEXT>(vkGetDeviceProcAddr(device, "vkCmdDrawMultiIndexedEXT"));
-        if (multiCommand) std::fprintf(stderr, "[TerrainVK] VK_EXT_multi_draw enabled\n");
+    if (useHostMulti) {
+        multiCommand = reinterpret_cast<PFN_vkCmdDrawMultiIndexedEXT>(
+                vkGetDeviceProcAddr(device, "vkCmdDrawMultiIndexedEXT"));
+        if (multiCommand)
+            std::fprintf(stderr, "[TerrainVK] VK_EXT_multi_draw enabled (maxMultiDrawCount=%u)\n", maxMultiDrawCount);
+    }
+    if (entityReady) {
+        std::fprintf(stderr, "[TerrainVK] bindless entity pipeline enabled (materials=%u variable=%d runtime=%d)\n",
+                     materialCapacity, int(variableMaterialCount), int(runtimeMaterialArray));
     }
     if (compact) {
         vocabulary = std::make_unique<Vocabulary>();
         dictionary = buffer(4 * Vocabulary::CAPACITY, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     }
     createPipelines();
+    initMeshPool();
     clipTerrain = cull && multiCommand;
     if (clipTerrain) std::fprintf(stderr, "[TerrainVK] terrain clipping enabled\n");
     for (auto &f : frames) {
         createFrame(f);
-        if (multiCommand) f.multi.resize(32768);
+        f.multi.resize(65536);
         if (clipTerrain) {
             f.views.resize(128);
             f.jobs.resize(2048);
         }
     }
-    modelCache = buffer(4 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true);
     indices = buffer(16384 * 6 * sizeof(uint16_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, true);
     auto *out = reinterpret_cast<uint16_t *>(indices.data);
     for (unsigned base = 0; base < 65536; base += 4)
@@ -299,13 +349,42 @@ void Renderer::createFrame(Frame &f) {
     desc.pPoolSizes = sizes;
     desc.maxSets = 4097;
     VK(vkCreateDescriptorPool(device, &desc, nullptr, &f.descriptors));
-    if (materialTable) {
-        VkDescriptorPoolSize storage{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MATERIALS};
-        desc.pPoolSizes = &storage;
-        desc.poolSizeCount = 1;
-        desc.maxSets = 1;
-        desc.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
-        VK(vkCreateDescriptorPool(device, &desc, nullptr, &f.materialPool));
+    if (entityReady) {
+        VkDeviceSize align = std::max<VkDeviceSize>(256, properties.limits.minStorageBufferOffsetAlignment);
+        auto alignUp = [align](VkDeviceSize v) { return (v + align - 1) & ~(align - 1); };
+        VkDeviceSize passBytes = VkDeviceSize(MAX_PASS_GLOBALS) * sizeof(PassGlobals);
+        VkDeviceSize instBytes = VkDeviceSize(MAX_INSTANCES) * sizeof(InstanceData);
+        VkDeviceSize lightBytes = VkDeviceSize(MAX_LIGHT_SETS) * sizeof(LightSet);
+        VkDeviceSize texMatBytes = VkDeviceSize(MAX_TEX_MATRICES) * (16 * sizeof(float));
+        VkDeviceSize extrasBytes = lightBytes + texMatBytes;
+        f.passOffset = 0;
+        f.instanceOffset = alignUp(passBytes);
+        f.lightOffset = alignUp(f.instanceOffset + instBytes);
+        f.texMatOffset = f.lightOffset + lightBytes;
+        VkDeviceSize total = f.lightOffset + extrasBytes;
+        f.entityBuffer = buffer(total, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+
+        VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        alloc.descriptorPool = entityPool;
+        alloc.descriptorSetCount = 1;
+        alloc.pSetLayouts = &entityLayout;
+        VK(vkAllocateDescriptorSets(device, &alloc, &f.entitySet));
+
+        VkDescriptorBufferInfo infos[3] = {
+            {f.entityBuffer.handle, f.passOffset, passBytes},
+            {f.entityBuffer.handle, f.instanceOffset, instBytes},
+            {f.entityBuffer.handle, f.lightOffset, extrasBytes}
+        };
+        VkWriteDescriptorSet writes[3]{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = f.entitySet;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &infos[i];
+        }
+        vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
     }
     f.stream = createStream(false);
 }
@@ -328,6 +407,7 @@ void Renderer::dropSwapchain() {
     still.saved.clear();
     still.prior.clear();
     for (auto &f : frames) {
+        if (f.snapshot.view) retireMaterialView(f.snapshot.view, true);
         destroy(f.offscreen);
         destroy(f.depth);
         destroy(f.snapshot);
@@ -432,31 +512,27 @@ void Renderer::cleanup() {
         dropSwapchain();
         for (auto &f : frames) {
             release(f);
-            vkDestroyDescriptorPool(device, f.materialPool, nullptr);
             vkDestroyDescriptorPool(device, f.descriptors, nullptr);
             vkDestroyCommandPool(device, f.pool, nullptr);
             vkDestroyQueryPool(device, f.queries, nullptr);
             vkDestroyFence(device, f.fence, nullptr);
             vkDestroySemaphore(device, f.acquired, nullptr);
+            destroy(f.entityBuffer);
             destroy(f.stream);
             destroy(f.alternate);
         }
-        for (auto &entry : staticMeshes) destroy(entry.second.resident);
-        for (auto &entry : lists)
-            for (auto &mesh : entry.second) destroy(mesh.resident);
         if (skyLayers) std::fprintf(stderr, "[TerrainVK] deferred sky layers=%llu\n", (unsigned long long)skyLayers);
         if (switches) std::fprintf(stderr, "[TerrainVK] cached streams frames=%llu switches=%llu\n",
                 (unsigned long long)hostFrames, (unsigned long long)switches);
         destroy(terrainHeap);
         destroy(dictionary);
+        destroy(meshPool.buffer);
         for (auto &p : targets) {
             destroy(p.second.color);
             destroy(p.second.depth);
         }
         for (auto &p : textures) destroy(p.second.image);
         destroy(indices);
-        destroy(modelCache);
-        destroy(labelBuffer);
         if (sweep.builds || sweep.panels) std::fprintf(stderr, "[TerrainVK] occlusion builds=%llu panels=%llu tested=%llu skipped=%llu total=%llu runs=%llu\n", (unsigned long long)sweep.builds, (unsigned long long)sweep.panels,
                 (unsigned long long)sweep.checked,(unsigned long long)sweep.rejected,(unsigned long long)sweep.quads,(unsigned long long)sweep.splits);
         if (colorHints || lightHints || textureHints)
@@ -464,19 +540,26 @@ void Renderer::cleanup() {
         if (filterChecks) std::fprintf(stderr, "[TerrainVK] sampler checks=%llu\n", (unsigned long long)filterChecks);
         if (labelBuilds) std::fprintf(stderr, "[TerrainVK] label hits=%llu builds=%llu releases=%llu\n",
                 (unsigned long long) labelHits, (unsigned long long) labelBuilds, (unsigned long long) labelReleases);
-        if (modelBytes) std::fprintf(stderr, "[TerrainVK] model bytes=%u hits=%llu builds=%llu\n", modelBytes,
-                                    (unsigned long long)modelHits, (unsigned long long)modelMisses);
+        if (entityReady)
+            std::fprintf(stderr, "[TerrainVK] entity instances=%llu multiDraws=%llu descBinds=%llu materials=%u/%u meshPool=%zuKiB allocs=%llu frees=%llu resizes=%llu\n",
+                         (unsigned long long)entityInstances, (unsigned long long)entityMultiDraws,
+                         (unsigned long long)entityDescBinds, materialHighWater, materialCapacity,
+                         size_t(meshPool.buffer.bytes >> 10), (unsigned long long)meshPool.allocs,
+                         (unsigned long long)meshPool.frees, (unsigned long long)meshPool.resizes);
         for (auto &p : samplers) vkDestroySampler(device, p.second, nullptr);
         for (auto &p : pipelines) vkDestroyPipeline(device, p.second, nullptr);
         closeCompiler();
+        vkDestroyDescriptorPool(device, entityPool, nullptr);
+        vkDestroyDescriptorPool(device, materialPool, nullptr);
         vkDestroyPipelineCache(device, pipelineCache, nullptr);
         vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+        vkDestroyPipelineLayout(device, entityPipelineLayout, nullptr);
         vkDestroyDescriptorSetLayout(device, uniformLayout, nullptr);
         vkDestroyDescriptorSetLayout(device, textureLayout, nullptr);
+        vkDestroyDescriptorSetLayout(device, entityLayout, nullptr);
         vkDestroyDescriptorSetLayout(device, materialLayout, nullptr);
-        vkDestroyShaderModule(device, modelVertex, nullptr);
-        vkDestroyShaderModule(device, modelFragment, nullptr);
-        if (materialTable) std::fprintf(stderr, "[TerrainVK] texture joins=%llu\n", (unsigned long long)textureJoins);
+        vkDestroyShaderModule(device, entityVertex, nullptr);
+        vkDestroyShaderModule(device, entityFragment, nullptr);
         vkDestroyShaderModule(device, vertex, nullptr);
         vkDestroyShaderModule(device, packedVertex, nullptr);
         vkDestroyShaderModule(device, fragment, nullptr);

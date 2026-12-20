@@ -58,20 +58,29 @@ struct Vertex {
     int8_t normal[4];
 };
 static_assert(sizeof(Vertex) == 32);
+
+struct MeshSlice {
+    uint32_t firstVertex{};
+    uint32_t allocVertices{};
+    uint32_t vertexCount{};
+    bool valid() const { return allocVertices != 0; }
+};
+
 struct Mesh {
     GLenum mode{};
     std::vector<Vertex> vertices;
     bool color{}, light{}, normal{};
-    Buffer resident;
+    MeshSlice slice{};
     const uint8_t *raw{};
     uint32_t length{};
     uint64_t generation{};
     struct Label {
         uint64_t bright{};
         int half{}, y{};
-        uint32_t slot{};
+        MeshSlice slice{};
     } label;
 };
+
 struct alignas(16) Uniform {
     float projection[16], model[16], tex[16], lightMatrix[16];
     float color[4], fogColor[4], fog[4], constantLight[4];
@@ -80,11 +89,50 @@ struct alignas(16) Uniform {
     float texgen[4][4];
 };
 static_assert(sizeof(Uniform) == 480);
+
+struct alignas(16) PassGlobals {
+    float projection[16];
+    float lightMatrix[16];
+    float fogColor[4];
+    float fog[4];
+};
+static_assert(sizeof(PassGlobals) == 160);
+
+struct alignas(16) InstanceData {
+    float model[16];
+    float color[4];
+    float tint[4];
+    uint32_t meta[4];
+    float params[4];
+};
+static_assert(sizeof(InstanceData) == 128);
+
+struct alignas(16) LightSet {
+    float light0[4];
+    float light1[4];
+    float ambient[4];
+    float pad[4];
+};
+static_assert(sizeof(LightSet) == 64);
+
+enum InstanceFlag : uint16_t {
+    INST_TEX0        = 1u << 0,
+    INST_LIGHTMAP    = 1u << 1,
+    INST_VLIGHT      = 1u << 2,
+    INST_VNORMAL     = 1u << 3,
+    INST_LIGHTING    = 1u << 4,
+    INST_HURT_TINT   = 1u << 5,
+    INST_VCOLOR      = 1u << 6,
+    INST_LABEL_PLATE = 1u << 7,
+    INST_TEX_MATRIX  = 1u << 8,
+    INST_ALPHA_TEST  = 1u << 9,
+};
+
 struct Pipeline {
     // Small, translated Vk enum values and toggles. Keep the GL comparison
     // code, fog mode and user shader id wide enough for their original values.
     uint8_t topology{}, blend{}, src{}, dst{}, srcA{}, dstA{}, mask{}, terrain{};
-    uint8_t batch{}, clear{};
+    uint8_t entity{}, clear{};
     uint16_t features{}, alphaMode{}, pad{};
     uint32_t fogMode{}, program{};
     bool operator==(const Pipeline &rhs) const { return std::memcmp(this, &rhs, sizeof(*this)) == 0; }
@@ -95,7 +143,7 @@ struct PipelineHash {
         // Mix small enum values in disjoint ranges; equality checks the full state.
         uint32_t mode = k.topology | k.blend << 4 | k.src << 6 | k.dst << 11 | k.mask << 16
                 | k.srcA << 20 | k.dstA << 25;
-        uint32_t flags = k.terrain | k.batch << 1 | k.clear << 2
+        uint32_t flags = k.terrain | k.entity << 1 | k.clear << 2
                 | uint32_t(k.features) << 4 | uint32_t(k.alphaMode) << 16;
         flags ^= k.fogMode * 0x27d4eb2du;
         return (uint64_t(mode) * 0x9E3779B1ull) ^ (uint64_t(flags) * 0x85EBCA77ull)
@@ -107,21 +155,25 @@ struct Program {
     GLint uniforms[26]{}, samplers[2]{};
 };
 constexpr uint32_t FRAMES = 2;
-constexpr uint32_t MATERIALS = 512;
-constexpr uint16_t MATERIAL_TABLE = 2048;
-struct Sample {
-    VkDescriptorSet binding{};
-    uint32_t material{}; // one-based. Zero selects the individual texture path.
-};
+constexpr uint32_t INVALID_MATERIAL = ~0u;
+constexpr uint32_t MAX_PASS_GLOBALS = 4096;
+constexpr uint32_t MAX_INSTANCES    = 65536;
+constexpr uint32_t MAX_LIGHT_SETS   = 2048;
+constexpr uint32_t MAX_TEX_MATRICES = 2048;
+
 struct Texture {
     uint64_t writeID{};
     Image image{};
     int mode{-1};
-    struct Slot : Sample {
+    struct Slot {
+        VkDescriptorSet binding{};
         uint64_t version{};
         int filter{-1};
     };
     std::array<Slot, FRAMES * 2> slots{};
+    // Persistent bindless material slots (bank 0 = non-mip, bank 1 = mipmapped).
+    std::array<uint32_t, 2> materialSlot{INVALID_MATERIAL, INVALID_MATERIAL};
+    std::array<int, 2> materialFilter{-1, -1};
 };
 struct Target {
     Image color, depth;
@@ -139,9 +191,17 @@ struct Frame {
     VkDescriptorPool descriptors{};
     uint64_t version{};
     VkDescriptorSet parameters{};
-    std::map<std::pair<VkImageView, VkSampler>, Sample> bindings;
-    VkDescriptorPool materialPool{};
-    VkDescriptorSet materials{};
+    std::map<std::pair<VkImageView, VkSampler>, VkDescriptorSet> bindings;
+    // Persistent per-frame entity SSBO (PassGlobals + InstanceData + PassExtras).
+    Buffer entityBuffer;
+    VkDescriptorSet entitySet{};
+    VkDeviceSize passOffset{}, instanceOffset{}, lightOffset{}, texMatOffset{};
+    uint32_t passCount{}, instanceCount{}, lightCount{}, texMatCount{};
+    PassGlobals lastPass{};
+    LightSet lastLight{};
+    float lastTexMat[16]{};
+    uint32_t lastPassIdx{}, lastLightIdx{}, lastTexMatIdx{};
+    bool hasLastPass{}, hasLastLight{}, hasLastTexMat{};
     std::vector<std::function<void()>> garbage;
     Buffer stream, alternate;
     bool hostStream{};
@@ -179,6 +239,7 @@ class Renderer {
     uint32_t family{};
     VkSwapchainKHR swapchain{};
     PFN_vkCmdDrawMultiIndexedEXT multiCommand{};
+    uint32_t maxMultiDrawCount{};
     VkExtent2D extent{};
     bool vsync{}, resize{}, multiDraw{}, drawLayers{}, wideLines{}, haveLogic{}, fogDistance{};
     bool wantDirect{}, directSwap{};
@@ -188,14 +249,22 @@ class Renderer {
     void waitForImage(VkSubmitInfo &info);
     std::vector<VkSemaphore> finished;
     VkShaderModule vertex{}, packedVertex{}, fragment{}, clearVertex{}, clearFragment{};
+    VkShaderModule entityVertex{}, entityFragment{};
     VkDescriptorSetLayout uniformLayout{}, textureLayout{};
-    VkDescriptorSetLayout materialLayout{};
-    VkShaderModule modelVertex{}, modelFragment{};
-    uint32_t sourceMaterial{};
-    bool materialTable{}, sharedParts{}, tableBound{};
-    uint64_t textureJoins{};
-    VkPipelineLayout pipelineLayout{};
+    VkDescriptorSetLayout entityLayout{}, materialLayout{};
+    VkPipelineLayout pipelineLayout{}, entityPipelineLayout{};
     VkPipelineCache pipelineCache{};
+    // Persistent bindless material table (up to 4096 slots, fallback 512).
+    uint32_t materialCapacity{}, materialSetSize{}, materialAllocated{}, materialHighWater{};
+    bool materialTable{}, runtimeMaterialArray{}, variableMaterialCount{}, shaderDrawParameters{}, entityReady{};
+    VkDescriptorPool entityPool{}, materialPool{};
+    VkDescriptorSet materialSet{};
+    void allocMaterialSet(uint32_t count);
+    bool growMaterialSet();
+    std::vector<uint32_t> materialFreeList;
+    std::map<std::pair<VkImageView, VkSampler>, uint32_t> materialSlots;
+    uint32_t sourceMaterial{INVALID_MATERIAL};
+    bool tableBound{};
     GLuint program{};
     void *compilerLibrary{};
     std::unordered_map<GLuint, Program> programs;
@@ -230,6 +299,23 @@ class Renderer {
     std::unordered_map<int, Page> pages;
     bool placePage(int id, uint32_t capacity, uint32_t budget);
     std::unordered_map<int, Mesh> staticMeshes;
+    // Persistent resizable mega vertex buffer for display lists, labels, and static meshes.
+    struct MeshPool {
+        Buffer buffer;
+        uint32_t capacity{};   // vertices
+        uint32_t used{};       // allocated vertices (including pending-free)
+        uint32_t highWater{};  // highest allocated vertex index
+        std::map<uint32_t, uint32_t> freeBlocks; // firstVertex -> vertexCount
+        bool growthFailed{};
+        uint64_t allocs{}, frees{}, resizes{};
+        void release(uint32_t first, uint32_t count);
+    } meshPool;
+    std::vector<VkBufferCopy> pendingMeshCopies;
+    void initMeshPool();
+    MeshSlice allocMeshSlice(uint32_t vertexCount);
+    MeshSlice uploadMeshSlice(const Vertex *data, uint32_t count);
+    void retireMeshSlice(MeshSlice slice);
+    void flushMeshCopies();
     Buffer indices;
     Frame frames[FRAMES]{};
     uint32_t frameIndex{};
@@ -284,19 +370,46 @@ class Renderer {
     bool insideFarPlane(const int32_t *commands, const int32_t *end, const float *model) const;
     void issue(uint32_t count, int base = 0, bool indexed = true);
     VkPipeline bound{};
+    VkPipelineLayout boundLayout{};
+    VkDescriptorSet boundSet0{};
     VkBuffer boundBuffer{};
     VkDeviceSize boundOffset{};
     VkDescriptorSet boundTextures[2]{};
     DynamicState boundDynamic{};
     bool boundDynamicValid{};
-    void applyDynamic(const DynamicState &next);
+    VkViewport boundViewport{};
+    VkRect2D boundScissor{};
+    float boundWidth{}, boundUnits{}, boundFactor{};
+    bool viewportBound{};
+    void applyDynamic(const DynamicState &next, DrawCall &dst);
+    void applyDynamic(const DynamicState &next) { applyDynamic(next, packet); }
+    // Unified entity multi-draw coalescing batch.
+    struct EntityBatch {
+        bool active{};
+        Pipeline key{};
+        DynamicState dyn{};
+        VkBuffer vertex{};
+        VkDescriptorSet lightmap{};
+        uint32_t baseSlot{};
+        uint32_t multiStart{};
+        uint32_t count{};
+        DrawCall header{};
+    } entityBatch;
+    uint64_t entityInstances{}, entityMultiDraws{}, entityDescBinds{};
+    void flushEntityBatch();
+    uint32_t writePassGlobals();
+    uint32_t writeLightSet();
+    uint32_t writeTexMatrix();
+    bool drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t vertexCount,
+                    GLenum mode, bool vColor, bool vLight, bool vNormal,
+                    bool isLabelPlate, const float *model);
     std::unordered_map<int, std::vector<Mesh>> lists;
+    // Fast direct-mapped cache for single-mesh compiled display lists.
     // The vector stays immutable after listEnd. A map rehash preserves
     // references, and releaseList evicts before deletion or recompilation.
-    struct Box { int id{}; const Mesh *mesh{}; };
-    Box boxes[1024]{};
-    Box &box(int id) { return boxes[unsigned(id) % std::size(boxes)]; }
-    static bool modelBox(const Mesh &mesh);
+    struct ListEntry { int id{}; const Mesh *mesh{}; };
+    ListEntry listCache[1024]{};
+    ListEntry &cachedList(int id) { return listCache[unsigned(id) & 1023u]; }
     int compiling{};
     uint64_t draws{}, submitted{}, stateReads{}, descriptorVersion{};
     Uniform cachedData{};
@@ -307,6 +420,7 @@ class Renderer {
     // Values selected by the GL enable flags survive a temporary disable.
     int knownParameters{}, alphaFunction{};
     int modelTexture{}, modelFlags{};
+    bool texMatrixIdentity{true}, passGlobalsDirty{true}, lightSetDirty{true}, texMatDirty{true};
     uint64_t colorHints{}, lightHints{}, textureHints{};
     Pipeline fixed{};
     DynamicState fixedDyn{};
@@ -314,34 +428,14 @@ class Renderer {
     static constexpr int ModelMatrix = 2048;
     float parentModel[16]{};
     bool parentKnown{};
-    bool refreshObject();
     void loadState();
-    // One slot per Java label, allocated on demand. A full pool or
-    // excessive text length falls back to ordinary font rendering.
-    static constexpr uint32_t LABEL_BYTES = 16384;
-    Buffer labelBuffer;
-    std::array<bool, 512> labelSlots{};
-    bool noLabelBuffer{};
     uint64_t labelHits{}, labelBuilds{}, labelReleases{};
+    uint64_t generation{};
     bool validState{}, boundIndices{}, dynamicReady{};
-    static constexpr size_t PARTS = 64, PART_VERTICES = 24;
+    // Terrain layer uniform extension (per-page translation slots).
+    static constexpr size_t PARTS = 64;
     static constexpr size_t PART_BYTES = 24 * sizeof(float);
     static constexpr size_t UNIFORM_RANGE = sizeof(Uniform) + PARTS * PART_BYTES;
-    uint32_t partCount{};
-    size_t partData{}, partVertices{};
-    struct Assembly {
-        uint64_t ids[PARTS]{};
-        uint32_t count{}, offset{};
-    };
-    // Small, immutable sequences such as a player body or one armor layer.
-    // Entries point into append-only storage, never reused by a frame in flight.
-    std::array<Assembly, 1024> assemblies{};
-    Buffer modelCache;
-    uint32_t modelBytes{};
-    uint64_t generation{}, modelHits{}, modelMisses{};
-    const Mesh *partMeshes[PARTS]{};
-    void recordPart(const float *model);
-    void finishParts();
     uint32_t memoryType(uint32_t mask, VkMemoryPropertyFlags flags);
     Buffer buffer(VkDeviceSize size, VkBufferUsageFlags use, bool host, bool cached = false);
     Image image(uint32_t width, uint32_t height, uint32_t levels, VkFormat format, VkImageUsageFlags usage);
@@ -369,15 +463,18 @@ class Renderer {
     void barrier(VkPipelineStageFlags before, VkAccessFlags src, VkPipelineStageFlags after, VkAccessFlags dst);
     size_t reserve(size_t bytes, size_t alignment = 4);
     VkDescriptorSet descriptor(VkDescriptorSetLayout layout);
-    Sample sample(const Image &img, uint32_t mode);
-    VkDescriptorSet binding(GLuint id, uint32_t *index = nullptr);
+    VkSampler getSampler(uint32_t mode);
+    VkDescriptorSet sample(const Image &img, uint32_t mode);
+    VkDescriptorSet binding(GLuint id);
+    uint32_t allocateMaterial(const Image &img, uint32_t mode);
+    uint32_t resolveMaterial(GLuint id);
+    void retireMaterialView(VkImageView view, bool immediate = false);
     Image &texture(GLuint id);
     void state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *bindings, int changes);
-    void bind(const Mesh &mesh, bool terrain, VkBuffer vertices, VkDeviceSize offset, bool batch = false,
-              const float *model = nullptr, uint32_t layerCommands = 0, bool label = false);
+    void bind(const Mesh &mesh, bool terrain, VkBuffer vertices, VkDeviceSize offset,
+              const float *model = nullptr, uint32_t layerCommands = 0);
     void draw(const Mesh &mesh, const float *model = nullptr);
     void releaseList(int id);
-    void makeResident(Mesh &mesh);
     void dispatch(Mesh mesh);
     void cleanup();
 public:

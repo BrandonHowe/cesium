@@ -64,9 +64,12 @@ void Renderer::beginCommands() {
 }
 
 void Renderer::resetBindings() {
-    tableBound = boundIndices = dynamicReady = boundDynamicValid = false;
+    tableBound = boundIndices = dynamicReady = boundDynamicValid = viewportBound = false;
     bound = VK_NULL_HANDLE;
+    boundLayout = VK_NULL_HANDLE;
+    boundSet0 = VK_NULL_HANDLE;
     boundBuffer = VK_NULL_HANDLE;
+    boundOffset = 0;
     boundTextures[0] = boundTextures[1] = VK_NULL_HANDLE;
 }
 
@@ -115,6 +118,8 @@ void Renderer::begin() {
     }
     release(*frame);
     frame->multiUsed = frame->jobCount = frame->viewCount = 0;
+    frame->passCount = frame->instanceCount = frame->lightCount = frame->texMatCount = 0;
+    frame->hasLastPass = frame->hasLastLight = frame->hasLastTexMat = false;
     frame->cursor = 0;
     // Image bindings survive a stream change. Only the parameter buffer
     // needs a fresh descriptor when the CPU and GPU trade bottlenecks.
@@ -124,14 +129,6 @@ void Renderer::begin() {
         frame->version = ++descriptorVersion;
         VK(vkResetDescriptorPool(device, frame->descriptors, 0));
         frame->parameters = descriptor(uniformLayout);
-        if (materialTable) {
-            VK(vkResetDescriptorPool(device, frame->materialPool, 0));
-            VkDescriptorSetAllocateInfo table{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            table.descriptorPool = frame->materialPool;
-            table.descriptorSetCount = 1;
-            table.pSetLayouts = &materialLayout;
-            VK(vkAllocateDescriptorSets(device, &table, &frame->materials));
-        }
     }
     if (rebound || reset) {
         VkDescriptorBufferInfo data{frame->stream.handle, 0, UNIFORM_RANGE};
@@ -239,6 +236,7 @@ void Renderer::pass() {
     if (rendering) return;
     begin();
     flushCopies();
+    flushMeshCopies();
     // Let the producer process player and terrain draws without waiting
     // on the window system. All direct command-buffer access rejoins via
     // flushDraws before a masked clear, timestamp, transfer or end of pass.
@@ -307,7 +305,7 @@ void Renderer::copyTerrain(bool restore) {
 void Renderer::endPass() {
     ++phase;
     if (!rendering) return;
-    finishParts();
+    flushEntityBatch();
     emitSky();
     flushDraws();
     vkCmdEndRendering(frame->cmd);
@@ -326,6 +324,7 @@ void Renderer::flush(bool resume) {
     frame->split = true;
     endPass();
     flushCopies();
+    flushMeshCopies();
     finishSubmit();
     VK(vkEndCommandBuffer(frame->cmd));
     VkSubmitInfo work{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -336,8 +335,13 @@ void Renderer::flush(bool resume) {
     VK(vkQueueSubmit(queue, 1, &work, frame->fence));
     frame->waitStage = 0;
     VK(vkWaitForFences(device, 1, &frame->fence, VK_TRUE, UINT64_MAX));
-    if (resume) beginCommands();
-    else frame = nullptr;
+    if (resume) {
+        frame->cursor = 0;
+        frame->multiUsed = frame->jobCount = frame->viewCount = 0;
+        frame->passCount = frame->instanceCount = frame->lightCount = frame->texMatCount = 0;
+        frame->hasLastPass = frame->hasLastLight = frame->hasLastTexMat = false;
+        beginCommands();
+    } else frame = nullptr;
 }
 
 // vkCmdClearAttachments ignores the color write mask. The second eye in
@@ -367,6 +371,9 @@ void Renderer::clearChannels(const float *color, uint32_t mask, const VkRect2D &
     draws++;
     dynamicReady = false;
     boundDynamicValid = false;
+    boundLayout = VK_NULL_HANDLE;
+    boundSet0 = VK_NULL_HANDLE;
+    viewportBound = false;
 }
 
 // Late HUD and achievement passes often clear the main depth attachment
@@ -377,6 +384,7 @@ void Renderer::ensureDepth() {
     if (target || !pendingDepth) return;
     pass();
     if (!pendingDepth) return;
+    flushEntityBatch();
     // This clear is ordered between the world and hand or HUD draws.
     // It does not require the producer to take back the command buffer.
     DrawCall clear;
@@ -414,13 +422,13 @@ void Renderer::clear(int mask) {
         GLboolean write = GL_FALSE;
         glGetBooleanv(GL_DEPTH_WRITEMASK, &write);
         if (write) {
-            finishParts();
+            flushEntityBatch();
             glGetFloatv(GL_DEPTH_CLEAR_VALUE, &nextDepth);
             pendingDepth = true;
         }
         return;
     }
-    finishParts();
+    flushEntityBatch();
     if (mask & GL_DEPTH_BUFFER_BIT) ensureDepth();
     pass();
     flushDraws();
@@ -456,7 +464,7 @@ void Renderer::clear(int mask) {
 void Renderer::mark(unsigned stage) {
     if (!frame || !frame->queries || !stage || stage > Timings::MARKERS) return;
     if (frame->marks && frame->markers[frame->marks - 1] >= stage) return;
-    finishParts();
+    flushEntityBatch();
     flushDraws();
     vkCmdWriteTimestamp(frame->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, frame->queries, 3 + frame->marks);
     frame->markers[frame->marks++] = uint8_t(stage);
@@ -507,6 +515,7 @@ void Renderer::present(bool retain) {
     if (!frame || firstPass) pass();
     endPass();
     flushCopies();
+    flushMeshCopies();
     if (!frame->onscreen && !acquire(false)) {
         flush(false);
         return;

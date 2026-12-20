@@ -6,6 +6,164 @@ namespace {
 constexpr auto sampled = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 constexpr auto writing = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 constexpr auto imageFlags = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+constexpr VkDeviceSize MESH_POOL_INITIAL = 16u << 20; // 16 MiB (524,288 vertices)
+constexpr VkDeviceSize MESH_POOL_MAX     = 256u << 20; // 256 MiB max
+}
+
+void Renderer::MeshPool::release(uint32_t first, uint32_t count) {
+    if (!count) return;
+    used -= count;
+    ++frees;
+    auto next = freeBlocks.lower_bound(first);
+    // Coalesce with following block.
+    if (next != freeBlocks.end() && first + count == next->first) {
+        count += next->second;
+        next = freeBlocks.erase(next);
+    }
+    // Coalesce with preceding block.
+    if (next != freeBlocks.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == first) {
+            prev->second += count;
+            return;
+        }
+    }
+    freeBlocks.emplace(first, count);
+}
+
+void Renderer::initMeshPool() {
+    meshPool = {};
+    try {
+        meshPool.buffer = buffer(MESH_POOL_INITIAL,
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                false);
+        meshPool.capacity = uint32_t(MESH_POOL_INITIAL / sizeof(Vertex));
+        meshPool.freeBlocks.emplace(0u, meshPool.capacity);
+    } catch (const DeviceMemoryError &) {
+        meshPool.growthFailed = true;
+        std::fprintf(stderr, "[TerrainVK] initial MeshPool allocation failed\n");
+    }
+}
+
+MeshSlice Renderer::allocMeshSlice(uint32_t vertexCount) {
+    if (!vertexCount || !meshPool.buffer.handle) return {};
+    uint32_t alloc = (vertexCount + 3u) & ~3u;
+    if (alloc > (8u << 20) / sizeof(Vertex)) return {};
+
+    auto findBlock = [&]() -> MeshSlice {
+        for (auto it = meshPool.freeBlocks.begin(); it != meshPool.freeBlocks.end(); ++it) {
+            if (it->second < alloc) continue;
+            uint32_t first = it->first;
+            uint32_t rem = it->second - alloc;
+            meshPool.freeBlocks.erase(it);
+            if (rem) meshPool.freeBlocks.emplace(first + alloc, rem);
+            meshPool.used += alloc;
+            meshPool.highWater = std::max(meshPool.highWater, first + alloc);
+            ++meshPool.allocs;
+            return {first, alloc, vertexCount};
+        }
+        return {};
+    };
+
+    if (MeshSlice hit = findBlock(); hit.valid()) return hit;
+    if (meshPool.growthFailed) return {};
+
+    // Grow meshPool (preserving all existing offsets so handles stay valid).
+    uint32_t maxVerts = uint32_t(MESH_POOL_MAX / sizeof(Vertex));
+    uint32_t newCap = meshPool.capacity;
+    uint32_t tailFree = 0;
+    if (!meshPool.freeBlocks.empty()) {
+        auto last = std::prev(meshPool.freeBlocks.end());
+        if (last->first + last->second == meshPool.capacity) tailFree = last->second;
+    }
+    while (newCap < maxVerts && (newCap - meshPool.capacity + tailFree) < alloc) {
+        newCap = std::min(maxVerts, newCap * 2u);
+    }
+    if ((newCap - meshPool.capacity + tailFree) < alloc) {
+        meshPool.growthFailed = true;
+        return {};
+    }
+
+    flushMeshCopies();
+    Buffer old = meshPool.buffer;
+    Buffer grown{};
+    try {
+        grown = buffer(VkDeviceSize(newCap) * sizeof(Vertex),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                false);
+    } catch (const DeviceMemoryError &) {
+        meshPool.growthFailed = true;
+        std::fprintf(stderr, "[TerrainVK] MeshPool growth failed at %u vertices\n", newCap);
+        return {};
+    }
+
+    if (meshPool.highWater > 0) {
+        VkBufferCopy copy{0, 0, VkDeviceSize(meshPool.highWater) * sizeof(Vertex)};
+        barrier(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        vkCmdCopyBuffer(frame->cmd, old.handle, grown.handle, 1, &copy);
+        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    }
+    frame->garbage.push_back([this, old] { destroy(old); });
+    if (boundBuffer == old.handle) {
+        boundBuffer = VK_NULL_HANDLE;
+        boundOffset = 0;
+    }
+
+    uint32_t oldCap = meshPool.capacity;
+    uint32_t added = newCap - oldCap;
+    if (!meshPool.freeBlocks.empty()) {
+        auto last = std::prev(meshPool.freeBlocks.end());
+        if (last->first + last->second == oldCap) {
+            last->second += added;
+        } else {
+            meshPool.freeBlocks.emplace(oldCap, added);
+        }
+    } else {
+        meshPool.freeBlocks.emplace(oldCap, added);
+    }
+    meshPool.buffer = grown;
+    meshPool.capacity = newCap;
+    ++meshPool.resizes;
+    return findBlock();
+}
+
+MeshSlice Renderer::uploadMeshSlice(const Vertex *data, uint32_t count) {
+    if (!count || !meshPool.buffer.handle) return {};
+    begin();
+    endPass();
+    MeshSlice slice = allocMeshSlice(count);
+    if (!slice.valid()) return {};
+    size_t bytes = size_t(count) * sizeof(Vertex);
+    size_t srcOffset = reserve(bytes, 16);
+    std::memcpy(frame->stream.data + srcOffset, data, bytes);
+    pendingMeshCopies.push_back({srcOffset, VkDeviceSize(slice.firstVertex) * sizeof(Vertex), bytes});
+    if (pendingMeshCopies.size() >= 256) flushMeshCopies();
+    return slice;
+}
+
+void Renderer::retireMeshSlice(MeshSlice slice) {
+    if (!slice.valid()) return;
+    begin();
+    frame->garbage.push_back([this, first = slice.firstVertex, count = slice.allocVertices] {
+        meshPool.release(first, count);
+    });
+}
+
+void Renderer::flushMeshCopies() {
+    if (pendingMeshCopies.empty()) return;
+    barrier(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    vkCmdCopyBuffer(frame->cmd, frame->stream.handle, meshPool.buffer.handle,
+                    uint32_t(pendingMeshCopies.size()), pendingMeshCopies.data());
+    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT);
+    pendingMeshCopies.clear();
 }
 
 // Texture resources can be installed by Forge before the Vulkan device exists.
@@ -82,6 +240,7 @@ void Renderer::forget(GLuint id) {
     begin();
     Image old = it->second.image;
     if (pendingImage == old.handle) flushCopies();
+    retireMaterialView(old.view, false);
     frame->garbage.push_back([this, old] { destroy(old); });
     textures.erase(it);
 }

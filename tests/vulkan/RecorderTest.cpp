@@ -15,7 +15,7 @@
 // replacing only the device entry points. Counters are verified after join/flush.
 namespace {
 uint32_t draws, clears, submissions, presented, acquired;
-uint32_t bindCalls, set0Binds, set1Binds, set2Binds, set3Binds;
+uint32_t bindCalls, set0Binds, set1Binds, set2Binds, set3Binds, staticSet0Binds, multiDrawCalls;
 uint32_t dynCullCalls, dynFrontCalls, dynDepthTestCalls, dynDepthWriteCalls, dynDepthOpCalls, dynDepthBiasCalls;
 uint8_t lastCull, lastFront, lastDepthTest, lastDepthWrite, lastDepthOp, lastDepthBias;
 bool expectWorkerName = false;
@@ -23,6 +23,7 @@ bool sawWorkerName = false;
 bool failNextDraw = false;
 bool failNextPassStart = false;
 bool failNextSubmit = false;
+bool entityMode = false;
 uint32_t failSubmitAt = 128;
 
 const auto handle0 = reinterpret_cast<VkDescriptorSet>(uintptr_t{1});
@@ -86,7 +87,12 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
     assert(point == VK_PIPELINE_BIND_POINT_GRAPHICS);
     assert(first < 4 && count >= 1 && first + count <= 4);
     if (first == 0) {
-        assert(n == 1 && *offset == draws);
+        if (entityMode) {
+            assert(n == 0 && offset == nullptr);
+            ++staticSet0Binds;
+        } else {
+            assert(n == 1 && *offset == draws);
+        }
     } else {
         assert(n == 0 && offset == nullptr);
     }
@@ -109,6 +115,11 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer, uint32_t vertices, uint32_
         failNextDraw = false;
         throw std::runtime_error("injected draw failure");
     }
+    if (entityMode) {
+        assert(vertices == 12 && instances == 1 && first == 400 && base == 77);
+        ++draws;
+        return;
+    }
     assert(!(draws & 1) && vertices == draws + 1 && instances == 1 && first == 0 && base == 0);
     ++draws;
 }
@@ -120,8 +131,25 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer, uint32_t indices, u
         failNextDraw = false;
         throw std::runtime_error("injected indexed draw failure");
     }
+    if (entityMode) {
+        assert(indices == 36 && instances == 1 && first == 0 && offset == 512 && base == 88);
+        ++draws;
+        return;
+    }
     assert((draws & 1) && indices == draws + 1 && instances == 1 && first == 0 && base == 0);
     assert(offset == -int32_t(draws));
+    ++draws;
+}
+
+static VKAPI_ATTR void VKAPI_CALL fakeMultiDrawIndexed(
+        VkCommandBuffer, uint32_t drawCount, const VkMultiDrawIndexedInfoEXT *info,
+        uint32_t instanceCount, uint32_t firstInstance, uint32_t stride, const int32_t *vertexOffset) {
+    assert(entityMode && drawCount == 3 && instanceCount == 1 && firstInstance == 99);
+    assert(stride == sizeof(VkMultiDrawIndexedInfoEXT) && vertexOffset == nullptr);
+    assert(info[0].indexCount == 36 && info[0].vertexOffset == 100);
+    assert(info[1].indexCount == 72 && info[1].vertexOffset == 200);
+    assert(info[2].indexCount == 6  && info[2].vertexOffset == 300);
+    ++multiDrawCalls;
     ++draws;
 }
 
@@ -317,5 +345,41 @@ int main() {
     verifyCounters();
     assert(clears == (sent + 16) / 17);
     assert(lastCull < 4 && lastFront < 2 && lastDepthTest < 2 && lastDepthWrite < 2 && lastDepthOp < 8 && lastDepthBias < 2);
-    std::printf("PASS %u ordered draws, dynamic states, fine-grained binds, wraparound, exceptions and shutdown\n", draws);
+
+    // 6. Entity bindless staticSet0 + firstVertex/firstInstance + vkCmdDrawMultiIndexedEXT
+    entityMode = true;
+    recorder.start();
+    {
+        VkMultiDrawIndexedInfoEXT infos[3] = {
+            {0, 36, 100}, {0, 72, 200}, {0, 6, 300}
+        };
+        terrain::DrawCall multiCall{};
+        multiCall.staticSet0 = true;
+        multiCall.sets[0] = handle0;
+        multiCall.sets[2] = handle2;
+        multiCall.sets[3] = handle3;
+        multiCall.multi = fakeMultiDrawIndexed;
+        multiCall.host = infos;
+        multiCall.count = 3;
+        multiCall.base = 99;
+        recorder.push(multiCall);
+
+        terrain::DrawCall idxCall{};
+        idxCall.indexed = true;
+        idxCall.count = 36;
+        idxCall.base = 512;
+        idxCall.firstInstance = 88;
+        recorder.push(idxCall);
+
+        terrain::DrawCall nonIdxCall{};
+        nonIdxCall.indexed = false;
+        nonIdxCall.count = 12;
+        nonIdxCall.firstVertex = 400;
+        nonIdxCall.firstInstance = 77;
+        recorder.push(nonIdxCall);
+    }
+    recorder.stop();
+    entityMode = false;
+    assert(staticSet0Binds == 1 && multiDrawCalls == 1 && draws == sent + 3);
+    std::printf("PASS %u ordered draws, dynamic states, fine-grained binds, staticSet0 multi-draw, wraparound, exceptions and shutdown\n", draws);
 }
