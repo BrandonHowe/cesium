@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -339,6 +340,161 @@ struct Check {
     }
 };
 
+// Flag bits for bulk cullBoxes().
+static constexpr uint8_t CULL_ALLOW_WALL     = 1u << 0;
+static constexpr uint8_t CULL_IGNORE_FRUSTUM = 1u << 1;
+
+// Visibility results written by cullBoxes().
+static constexpr uint8_t VIS_FRUSTUM_CULLED  = 0;
+static constexpr uint8_t VIS_WALL_OCCLUDED   = 1;
+static constexpr uint8_t VIS_VISIBLE         = 2;
+
+struct alignas(64) SnapshotData {
+    uint64_t phase{};
+    uint64_t worldSerial{};
+    float clip[4][4]{};
+    Check frustum{};
+    int count{};
+    Check walls[Shadows::LIMIT]{};
+};
+
+// Wait-free triple-buffered snapshot published by the Recorder after solid
+// terrain builds wall shadows, and acquired by the Client thread for bulk
+// entity and block-entity culling without ever stalling.
+struct OcclusionSnapshot {
+    SnapshotData slots[3]{};
+    std::atomic<uint8_t> state{2}; // bits 0..1 = shared index, bit 2 = fresh flag
+    uint8_t writerIdx{0};
+    uint8_t readerIdx{1};
+
+    void publish(uint64_t phase, uint64_t worldSerial, const float clip[4][4],
+                 const Check &frustum, int count, const Check *walls) {
+        SnapshotData &dst = slots[writerIdx];
+        dst.phase = phase;
+        dst.worldSerial = worldSerial;
+        std::memcpy(dst.clip, clip, sizeof(dst.clip));
+        dst.frustum = frustum;
+        int n = std::max(0, std::min(count, Shadows::LIMIT));
+        dst.count = n;
+        for (int i = 0; i < n; ++i) dst.walls[i] = walls[i];
+        uint8_t prev = state.exchange(uint8_t(writerIdx | 4u), std::memory_order_acq_rel);
+        writerIdx = uint8_t(prev & 3u);
+    }
+
+    void publishEmpty(uint64_t phase, uint64_t worldSerial) {
+        SnapshotData &dst = slots[writerIdx];
+        dst.phase = phase;
+        dst.worldSerial = worldSerial;
+        std::memset(dst.clip, 0, sizeof(dst.clip));
+        dst.count = 0;
+        uint8_t prev = state.exchange(uint8_t(writerIdx | 4u), std::memory_order_acq_rel);
+        writerIdx = uint8_t(prev & 3u);
+    }
+
+    const SnapshotData &acquire() {
+        uint8_t cur = state.load(std::memory_order_acquire);
+        if (cur & 4u) {
+            uint8_t prev = state.exchange(readerIdx, std::memory_order_acq_rel);
+            readerIdx = uint8_t(prev & 3u);
+        }
+        return slots[readerIdx];
+    }
+};
+
+inline void buildFrustum6(const float clip[4][4], Check &sides, Check &nf) {
+    Shadows::Region s{};
+    for (int j = 0; j < 4; ++j) {
+        float sign = (j & 1) ? 1.f : -1.f;
+        int row = j / 2;
+        for (int k = 0; k < 4; ++k) s.planes[j][k] = clip[3][k] + sign * clip[row][k];
+        float len = std::sqrt(s.planes[j][0] * s.planes[j][0] + s.planes[j][1] * s.planes[j][1]
+                            + s.planes[j][2] * s.planes[j][2]);
+        s.planes[j][3] += 0.02f * len;
+    }
+    sides.build(s);
+
+    Shadows::Region d{};
+    for (int j = 0; j < 2; ++j) {
+        float sign = j == 0 ? 1.f : -1.f; // 0 = near (w + z), 1 = far (w - z)
+        float p[4];
+        for (int k = 0; k < 4; ++k) p[k] = clip[3][k] + sign * clip[2][k];
+        float len = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+        p[3] += 0.02f * len;
+        std::memcpy(d.planes[j], p, sizeof(p));
+        std::memcpy(d.planes[j + 2], p, sizeof(p));
+    }
+    nf.build(d);
+}
+
+inline bool clipMatches(const float a[4][4], const float b[4][4], float eps = 1e-3f) {
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            if (std::abs(a[r][c] - b[r][c]) > eps) return false;
+    return true;
+}
+
+// Bulk SSE2 6-plane frustum + analytical wall-shadow box culling.
+// boxes: count * 6 floats [cx, cy, cz, ex, ey, ez] relative to camera.
+// flags: count bytes (CULL_ALLOW_WALL, CULL_IGNORE_FRUSTUM).
+// outVis: count bytes (VIS_FRUSTUM_CULLED, VIS_WALL_OCCLUDED, VIS_VISIBLE).
+// viewProj16: OpenGL column-major P * M matrix (ClippingHelper.clippingMatrix).
+inline void cullBoxes(const float *boxes, const uint8_t *flags, uint8_t *outVis, int count,
+                      const float *viewProj16, const SnapshotData *snapshot, bool allowWalls) {
+    if (count <= 0) return;
+    float clip[4][4];
+    float maxAbs = 0.f;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            float v = viewProj16[4 * c + r];
+            if (!std::isfinite(v)) {
+                std::memset(outVis, VIS_VISIBLE, size_t(count));
+                return;
+            }
+            clip[r][c] = v;
+            maxAbs = std::max(maxAbs, std::abs(v));
+        }
+    }
+    if (maxAbs < 1e-6f) {
+        std::memset(outVis, VIS_VISIBLE, size_t(count));
+        return;
+    }
+
+    Check sides, nf;
+    buildFrustum6(clip, sides, nf);
+
+    const int wallCount = (allowWalls && snapshot && snapshot->count > 0 && clipMatches(snapshot->clip, clip))
+            ? std::min(snapshot->count, Shadows::LIMIT) : 0;
+    const Check *walls = wallCount > 0 ? snapshot->walls : nullptr;
+
+    for (int i = 0; i < count; ++i) {
+        const float *src = boxes + size_t(i) * 6;
+        Box b{{src[0], src[1], src[2]}, {src[3], src[4], src[5]}};
+        if (!std::isfinite(b.center[0]) || !std::isfinite(b.center[1]) || !std::isfinite(b.center[2]) ||
+            !(b.extent[0] >= 0.f && b.extent[1] >= 0.f && b.extent[2] >= 0.f) ||
+            !std::isfinite(b.extent[0]) || !std::isfinite(b.extent[1]) || !std::isfinite(b.extent[2])) {
+            outVis[i] = VIS_VISIBLE;
+            continue;
+        }
+        uint8_t flag = flags[i];
+        if (!(flag & CULL_IGNORE_FRUSTUM)) {
+            if (sides.classify(b) < 0 || nf.classify(b) < 0) {
+                outVis[i] = VIS_FRUSTUM_CULLED;
+                continue;
+            }
+        }
+        uint8_t vis = VIS_VISIBLE;
+        if (wallCount > 0 && (flag & CULL_ALLOW_WALL)) {
+            for (int w = 0; w < wallCount; ++w) {
+                if (walls[w].test<true>(b) > 0) {
+                    vis = VIS_WALL_OCCLUDED;
+                    break;
+                }
+            }
+        }
+        outVis[i] = vis;
+    }
+}
+
 // The command thread alone reads and writes the sweep. Pages remain
 // immutable until the render thread drains the recorder on update.
 struct Sweep {
@@ -354,6 +510,8 @@ struct View {
     float model[16], projection[16];
     int width, height;
     bool write, back;
+    OcclusionSnapshot *snapshot{};
+    uint64_t worldSerial{};
 };
 
 struct Job {
@@ -368,11 +526,15 @@ struct Job {
         };
         Sweep &s = *view->sweep;
         Shadows &sh = s.shadows;
+        bool updated = false;
         if (s.serial != view->serial) {
             s.serial = view->serial;
             sh.clear();
+            updated = true;
         }
         if (!sh.setup(view->model, view->projection, view->width, view->height)) {
+            if (view->snapshot && view->write && updated)
+                view->snapshot->publishEmpty(view->serial, view->worldSerial);
             issue(input, count);
             return;
         }
@@ -399,7 +561,10 @@ struct Job {
             ++s.builds;
             for (int i = 0; i < sh.n; ++i) s.tests[i].build(sh.regions[i]);
             s.stale = false;
+            updated = true;
         }
+        if (view->snapshot && view->write && updated)
+            view->snapshot->publish(view->serial, view->worldSerial, sh.clip, s.frustum, sh.n, s.tests);
         // No dynamic allocation on the recorder. If splitting exceeds
         // the driver's minimum supported limit, keep the original ranges.
         VkMultiDrawIndexedInfoEXT tmp[1024];

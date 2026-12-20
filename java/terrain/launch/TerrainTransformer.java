@@ -82,6 +82,7 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
                 else VisibilityHooks.search(method, VULKAN);
                 VisibilityHooks.filter(method);
                 VisibilityHooks.camera(method);
+                if (VULKAN) CullHooks.patch(method);
                 if ("func_72712_a".equals(method.name)) {
                     for (AbstractInsnNode n : method.instructions.toArray()) {
                         if (n.getOpcode() != INVOKEVIRTUAL) continue;

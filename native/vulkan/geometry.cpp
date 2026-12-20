@@ -556,8 +556,19 @@ void Renderer::layer(const int32_t *stream, int words) {
             view->height = int(extent.height);
             view->back = cachedDyn.cull == VK_CULL_MODE_BACK_BIT;
             view->write = !cachedData.flags[1];
+            view->snapshot = &occlusionSnapshot;
+            view->worldSerial = worldSerial;
             std::memcpy(view->projection, cachedData.projection, sizeof(view->projection));
             std::memcpy(view->model, model, sizeof(view->model));
+            if (view->write) {
+                if (still.writes != seenStillWrites) {
+                    stillSavedPhase = solidPhase;
+                    seenStillWrites = still.writes;
+                }
+                solidPhase = phase;
+                solidFrame = submitted;
+                stillReadsAtSolid = still.reads;
+            }
         } else ++phase;
         size_t offset = host ? 0 : reserve(size_t(count) * sizeof(VkDrawIndexedIndirectCommand));
         auto *commands = reinterpret_cast<VkDrawIndexedIndirectCommand *>(frame->stream.data + offset);
@@ -603,5 +614,21 @@ void Renderer::layer(const int32_t *stream, int words) {
             issue(count);
         }
     }
+}
+
+void Renderer::cullBoxes(const float *boxes, const uint8_t *flags, uint8_t *outVis, int count, const float *viewProj16) {
+    const auto &snap = occlusionSnapshot.acquire();
+    bool allowWalls = false;
+    if (clipTerrain && !target && !program && solidFrame == submitted && snap.count > 0
+            && snap.worldSerial == worldSerial) {
+        if (snap.phase == solidPhase) {
+            allowWalls = true;
+        } else if (stillSavedPhase && snap.phase == stillSavedPhase && !still.saved.empty()
+                && (deferred == &still.draws || still.reads != stillReadsAtSolid)
+                && still.current == still.saved) {
+            allowWalls = true;
+        }
+    }
+    occlusion::cullBoxes(boxes, flags, outVis, count, viewProj16, &snap, allowWalls);
 }
 } // namespace terrain

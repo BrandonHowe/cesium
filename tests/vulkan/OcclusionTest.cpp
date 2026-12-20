@@ -214,6 +214,179 @@ int main() {
         }
     }
     assert(hidden>5000 && visible>5000 && partial>5000 && outside>5000);
+
+    // ---- Bulk SSE2 cullBoxes & OcclusionSnapshot tests ----
+    auto mulColMajor = [](const float *p, const float *m, float *out) {
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r) {
+                float v = 0.f;
+                for (int k = 0; k < 4; ++k) v += p[4 * k + r] * m[4 * c + k];
+                out[4 * c + r] = v;
+            }
+    };
+
+    OcclusionSnapshot snap{};
+    // Initial empty acquire must be safe with 0 walls.
+    assert(snap.acquire().phase == 0 && snap.acquire().count == 0);
+
+    // Publish via Job::draw() for a solid 16x16 wall at z = -10 spanning [-8..+8, -8..+8].
+    Coverage wallCov;
+    wallCov.add(101, 256, solid.data());
+    Sweep bulkSweep{};
+    View bulkView{&bulkSweep, 42, {}, {}, 1920, 1080, true, true, &snap, 7};
+    std::memcpy(bulkView.model, model, sizeof(model));
+    std::memcpy(bulkView.projection, proj, sizeof(proj));
+    Job bulkJob{&bulkView, &wallCov, 8, {-8, -8, -10}};
+    VkMultiDrawIndexedInfoEXT wallPanel{0, 6 * 256, 8 + 4 * 101};
+    emitted.clear();
+    bulkJob.draw({}, multi, &wallPanel, 1, 23);
+
+    const SnapshotData &pub = snap.acquire();
+    assert(pub.phase == 42 && pub.worldSerial == 7 && pub.count == 1);
+    // Repeated acquire without new publish returns the exact same snapshot.
+    assert(snap.acquire().phase == 42 && snap.acquire().count == 1);
+
+    float vp[16];
+    mulColMajor(proj, model, vp);
+
+    // 10 test boxes covering all cases:
+    // 0: inside frustum, in front of wall (z=-5) -> VIS_VISIBLE
+    // 1: inside frustum, strictly behind wall (z=-20), allowWall=1 -> VIS_WALL_OCCLUDED
+    // 2: inside frustum, strictly behind wall (z=-20), allowWall=0 (nameplate protection!) -> VIS_VISIBLE
+    // 3: inside frustum, peeking past right edge of wall (x=+16, z=-20) -> VIS_VISIBLE
+    // 4: outside frustum (left, x=-40, z=-10), allowWall=1 -> VIS_FRUSTUM_CULLED
+    // 5: outside frustum (behind camera, z=+5), allowWall=1 -> VIS_FRUSTUM_CULLED
+    // 6: outside frustum (beyond far plane, z=-600), allowWall=1 -> VIS_FRUSTUM_CULLED
+    // 7: outside frustum (left, x=-40, z=-10), ignoreFrustum=1, allowWall=0 -> VIS_VISIBLE
+    // 8: straddling frustum right edge (x=+10, z=-10, ex=2) -> VIS_VISIBLE
+    // 9: NaN/Inf box -> VIS_VISIBLE
+    const float testBoxes[10 * 6] = {
+         0.f,  0.f,   -5.f, 0.5f, 0.5f, 0.5f, // 0: in front of wall
+         0.f,  0.f,  -20.f, 1.0f, 1.0f, 1.0f, // 1: behind wall, allowWall=1
+         0.f,  0.f,  -20.f, 1.0f, 1.0f, 1.0f, // 2: behind wall, allowWall=0
+        16.f,  0.f,  -20.f, 1.0f, 1.0f, 1.0f, // 3: peeking past wall edge
+       -40.f,  0.f,  -10.f, 0.5f, 0.5f, 0.5f, // 4: outside left
+         0.f,  0.f,    5.f, 0.5f, 0.5f, 0.5f, // 5: behind camera
+         0.f,  0.f, -600.f, 0.5f, 0.5f, 0.5f, // 6: beyond far plane
+       -40.f,  0.f,  -10.f, 0.5f, 0.5f, 0.5f, // 7: outside left, ignoreFrustum=1
+        10.f,  0.f,  -10.f, 2.0f, 1.0f, 1.0f, // 8: straddling right frustum edge
+         0.f,  0.f,  -10.f, INFINITY, 1.f, 1.f // 9: infinite extent -> never culled
+    };
+    const uint8_t testFlags[10] = {
+        CULL_ALLOW_WALL,
+        CULL_ALLOW_WALL,
+        0,
+        CULL_ALLOW_WALL,
+        CULL_ALLOW_WALL,
+        CULL_ALLOW_WALL,
+        CULL_ALLOW_WALL,
+        CULL_IGNORE_FRUSTUM,
+        CULL_ALLOW_WALL,
+        CULL_ALLOW_WALL
+    };
+    uint8_t out[10]{};
+    cullBoxes(testBoxes, testFlags, out, 10, vp, &pub, true);
+    assert(out[0] == VIS_VISIBLE);
+    assert(out[1] == VIS_WALL_OCCLUDED);
+    assert(out[2] == VIS_VISIBLE);
+    assert(out[3] == VIS_VISIBLE);
+    assert(out[4] == VIS_FRUSTUM_CULLED);
+    assert(out[5] == VIS_FRUSTUM_CULLED);
+    assert(out[6] == VIS_FRUSTUM_CULLED);
+    assert(out[7] == VIS_VISIBLE);
+    assert(out[8] == VIS_VISIBLE);
+    assert(out[9] == VIS_VISIBLE);
+
+    // allowWalls=false skips wall occlusion while keeping 6-plane frustum culling.
+    cullBoxes(testBoxes, testFlags, out, 10, vp, &pub, false);
+    assert(out[1] == VIS_VISIBLE);
+    assert(out[4] == VIS_FRUSTUM_CULLED);
+    assert(out[5] == VIS_FRUSTUM_CULLED);
+    assert(out[6] == VIS_FRUSTUM_CULLED);
+    assert(out[7] == VIS_VISIBLE);
+
+    // Camera rotation staleness rejection: slightly rotated viewProj must reject stale wall snapshot!
+    float rotatedModel[16];
+    std::memcpy(rotatedModel, model, sizeof(rotatedModel));
+    float a = 0.05f;
+    rotatedModel[0] = rotatedModel[10] = std::cos(a);
+    rotatedModel[2] = std::sin(a);
+    rotatedModel[8] = -rotatedModel[2];
+    float rotatedVp[16];
+    mulColMajor(proj, rotatedModel, rotatedVp);
+    cullBoxes(testBoxes, testFlags, out, 10, rotatedVp, &pub, true);
+    assert(out[1] == VIS_VISIBLE); // stale wall snapshot rejected!
+    assert(out[4] == VIS_FRUSTUM_CULLED); // frustum check still active for rotated camera!
+
+    // Randomized 6-plane frustum conservatism proof vs exact double-precision vanilla ClippingHelper:
+    // Whenever buildFrustum6 rejects a box, ALL 8 corners MUST lie strictly outside at least one exact plane.
+    uint32_t bulkFrustumCulled = 0, bulkWallCulled = 0;
+    for (int i = 0; i < 128; ++i) {
+        float vm[16];
+        std::memcpy(vm, model, sizeof(vm));
+        float ang = sample(1.2f);
+        vm[0] = vm[10] = std::cos(ang);
+        vm[2] = std::sin(ang);
+        vm[8] = -vm[2];
+        float pm[16];
+        std::memcpy(pm, proj, sizeof(pm));
+        pm[0] = 0.7f + sample(0.25f);
+        pm[5] = 1.0f + sample(0.35f);
+        float vpMat[16];
+        mulColMajor(pm, vm, vpMat);
+        double rows[4][4];
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                rows[r][c] = double(vpMat[4 * c + r]);
+        double exactPlanes[6][4];
+        for (int c = 0; c < 4; ++c) {
+            exactPlanes[0][c] = rows[3][c] - rows[0][c];
+            exactPlanes[1][c] = rows[3][c] + rows[0][c];
+            exactPlanes[2][c] = rows[3][c] - rows[1][c];
+            exactPlanes[3][c] = rows[3][c] + rows[1][c];
+            exactPlanes[4][c] = rows[3][c] + rows[2][c];
+            exactPlanes[5][c] = rows[3][c] - rows[2][c];
+        }
+        float rndBoxes[256 * 6];
+        uint8_t rndFlags[256];
+        uint8_t rndVis[256];
+        for (int k = 0; k < 256; ++k) {
+            rndBoxes[k * 6 + 0] = sample(80.f);
+            rndBoxes[k * 6 + 1] = sample(80.f);
+            rndBoxes[k * 6 + 2] = sample(650.f);
+            rndBoxes[k * 6 + 3] = 0.05f + std::abs(sample(4.f));
+            rndBoxes[k * 6 + 4] = 0.05f + std::abs(sample(4.f));
+            rndBoxes[k * 6 + 5] = 0.05f + std::abs(sample(4.f));
+            rndFlags[k] = CULL_ALLOW_WALL;
+        }
+        cullBoxes(rndBoxes, rndFlags, rndVis, 256, vpMat, nullptr, false);
+        for (int k = 0; k < 256; ++k) {
+            if (rndVis[k] == VIS_FRUSTUM_CULLED) {
+                ++bulkFrustumCulled;
+                bool rejectedByExact = false;
+                for (int p = 0; p < 6 && !rejectedByExact; ++p) {
+                    bool allNeg = true;
+                    for (int corner = 0; corner < 8; ++corner) {
+                        double x = double(rndBoxes[k * 6 + 0]) + (corner & 1 ? 1. : -1.) * double(rndBoxes[k * 6 + 3]);
+                        double y = double(rndBoxes[k * 6 + 1]) + (corner & 2 ? 1. : -1.) * double(rndBoxes[k * 6 + 4]);
+                        double z = double(rndBoxes[k * 6 + 2]) + (corner & 4 ? 1. : -1.) * double(rndBoxes[k * 6 + 5]);
+                        if (exactPlanes[p][0] * x + exactPlanes[p][1] * y + exactPlanes[p][2] * z + exactPlanes[p][3] > 0.0) {
+                            allNeg = false;
+                            break;
+                        }
+                    }
+                    if (allNeg) rejectedByExact = true;
+                }
+                assert(rejectedByExact);
+            } else if (rndVis[k] == VIS_WALL_OCCLUDED) {
+                ++bulkWallCulled;
+            }
+        }
+    }
+    assert(bulkFrustumCulled > 10000 && bulkWallCulled == 0);
+
     std::printf("PASS 5000 perforated surfaces, 131072 view tests (%u hidden, %u outside), "
-                "splits, page replacement and capacity fallback\n",hidden,outside);
+                "32768 bulk 6-plane frustum tests (%u culled), OcclusionSnapshot, "
+                "splits, page replacement and capacity fallback\n",
+                hidden, outside, bulkFrustumCulled);
 }

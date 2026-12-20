@@ -297,6 +297,7 @@ public final class Vulkan {
             Tiles.report();
             Signs.report();
             Skulls.report();
+            EntityCull.report();
         }
         if (active()) {
             clearItems();
@@ -581,6 +582,7 @@ public final class Vulkan {
         Signs.clear();
         Skulls.clear();
         Tiles.clear();
+        EntityCull.clear();
     }
     static void recordItem(int id, int mode, int count) {
         listBegin(id);
@@ -887,4 +889,6 @@ public final class Vulkan {
     public static native void discard(int id);
     public static void draw(int id, int[] ranges, int count) { drawPage(id, ranges, count, state()); }
     private static native void drawPage(int id, int[] ranges, int count, int changes);
+    public static native void cullBoxes(FloatBuffer boxes, ByteBuffer flags, ByteBuffer outVis,
+                                        int count, float[] viewProj16);
 }

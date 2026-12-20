@@ -239,3 +239,17 @@ JNIEXPORT void JNICALL JAVA(drawPage)(JNIEnv *env, jclass, jint id, jintArray da
         if (!env->ExceptionCheck()) gpu().terrain(id, ranges.data(), count);
     });
 }
+JNIEXPORT void JNICALL JAVA(cullBoxes)(JNIEnv *env, jclass, jobject boxesBuf, jobject flagsBuf, jobject outVisBuf,
+                                       jint count, jfloatArray viewProj16) {
+    call(env, [&] {
+        if (count == 0) return;
+        require(count > 0 && viewProj16 && env->GetArrayLength(viewProj16) >= 16,
+                "Invalid box cull arguments");
+        const auto *boxes = static_cast<const float *>(direct(env, boxesBuf, int64_t(count) * 6));
+        const auto *flags = static_cast<const uint8_t *>(direct(env, flagsBuf, int64_t(count)));
+        auto *outVis = static_cast<uint8_t *>(direct(env, outVisBuf, int64_t(count)));
+        float vp[16];
+        env->GetFloatArrayRegion(viewProj16, 0, 16, vp);
+        if (!env->ExceptionCheck()) gpu().cullBoxes(boxes, flags, outVis, count, vp);
+    });
+}

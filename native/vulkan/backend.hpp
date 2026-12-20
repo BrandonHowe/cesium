@@ -290,7 +290,9 @@ class Renderer {
     Buffer terrainHeap, dictionary;
     bool terrainGrowthFailed{};
     occlusion::Sweep sweep{};
-    uint64_t phase{1};
+    occlusion::OcclusionSnapshot occlusionSnapshot{};
+    uint64_t phase{1}, solidPhase{}, solidFrame{~uint64_t(0)};
+    uint64_t stillSavedPhase{}, seenStillWrites{}, stillReadsAtSolid{};
     bool fullView{}, clipTerrain{};
     std::unique_ptr<Vocabulary> vocabulary;
     uint32_t terrainStride() const { return vocabulary ? 16u : 28u; }
@@ -540,5 +542,6 @@ public:
     void layer(const int32_t *stream, int words);
     void discard(int id);
     void terrain(int id, const int32_t *ranges, int count);
+    void cullBoxes(const float *boxes, const uint8_t *flags, uint8_t *outVis, int count, const float *viewProj16);
 };
 } // namespace terrain
