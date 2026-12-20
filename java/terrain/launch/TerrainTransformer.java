@@ -37,10 +37,11 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
         boolean world = VULKAN && "net.minecraft.world.World".equals(mappedName);
         boolean centers = world && !Boolean.getBoolean("nativeterrain.noCenters");
         boolean light = world && !Boolean.getBoolean("nativeterrain.noLightPath");
+        boolean tile = VULKAN && TileHooks.targets(mappedName);
         // Independent of the renderer in use. Skipped entirely on request.
         boolean memory = "net.minecraft.client.Minecraft".equals(mappedName)
                 && !Boolean.getBoolean("nativeterrain.keepWorldGc");
-        if (!section && !info && !global && !intercept && !sky && !occupancy && !centers && !light && !memory)
+        if (!section && !info && !global && !intercept && !sky && !occupancy && !centers && !light && !memory && !tile)
             return bytes;
         if (OptiFineSupport.installed() && !OptiFineSupport.compatible()) return bytes;
 
@@ -53,6 +54,7 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
         }
         if (occupancy) return VisibilityHooks.occupancy(type) ? write(type) : bytes;
         boolean vulkan = intercept && VulkanHooks.patch(type);
+        if (tile && TileHooks.patch(type)) vulkan = true;
         if (intercept && OptiFineSupport.installed() && !Boolean.getBoolean("nativeterrain.noDirectCalls")
                 && DirectCalls.patch(type)) vulkan = true;
         if (memory && MemoryHooks.patch(type)) vulkan = true;
