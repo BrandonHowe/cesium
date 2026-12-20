@@ -3,7 +3,6 @@ package terrain.vulkan;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
@@ -13,9 +12,6 @@ import net.minecraft.entity.Entity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraftforge.client.ForgeHooksClient;
-import net.minecraftforge.client.event.RenderLivingEvent;
-import net.minecraftforge.common.MinecraftForge;
-import net.minecraftforge.fml.common.eventhandler.Event;
 
 /**
  * OptiFine reaches Forge's per-object render hooks through reflection, with an
@@ -39,9 +35,6 @@ public final class ForgeCalls {
     private static final MethodHandle[] DIRECT = new MethodHandle[6];
     private static final MethodHandle ENTITY_PASS_CALL, TILE_PASS_CALL, TILE_BOX_CALL, TILE_FAST_CALL, PRE_DRAW_CALL,
             POST_DRAW_CALL, ARMOR_CALL;
-    private static final Event[] EVENTS = new Event[4];
-    private static final int BUS;
-    private static final boolean EVENTS_READY;
     private static long direct, original, skipped, posted;
 
     static {
@@ -99,26 +92,6 @@ public final class ForgeCalls {
         ARMOR_CALL = enabled ? find(lookup, ARMOR, ForgeHooksClient.class, "getArmorTexture",
                 MethodType.methodType(String.class, Entity.class, ItemStack.class, String.class, int.class,
                         String.class), Entity.class, ItemStack.class, String.class, int.class, String.class) : null;
-
-        int bus = -1;
-        boolean events = false;
-        if (enabled && post != null && !Boolean.getBoolean("nativeterrain.noEventSkip")) {
-            try {
-                Field id = MinecraftForge.EVENT_BUS.getClass().getDeclaredField("busID");
-                id.setAccessible(true);
-                bus = id.getInt(MinecraftForge.EVENT_BUS);
-                EVENTS[0] = new RenderLivingEvent.Pre<>(null, null, 0, 0, 0);
-                EVENTS[1] = new RenderLivingEvent.Post<>(null, null, 0, 0, 0);
-                EVENTS[2] = new RenderLivingEvent.Specials.Pre<>(null, null, 0, 0, 0);
-                EVENTS[3] = new RenderLivingEvent.Specials.Post<>(null, null, 0, 0, 0);
-                for (Event event : EVENTS) event.getListenerList().getListeners(bus);
-                events = true;
-            } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
-                events = false;
-            }
-        }
-        BUS = bus;
-        EVENTS_READY = events;
     }
 
     private static MethodHandle find(MethodHandles.Lookup lookup, int kind, Class<?> owner, String name,
@@ -381,9 +354,9 @@ public final class ForgeCalls {
     }
 
     // Posting an event that has no listener on the Forge bus only builds it.
-    // The listener array is the one the bus itself would walk.
+    // Delegate idle detection to the per-frame Events latch.
     private static boolean post(int kind, Object constructor, Object[] args) {
-        if (EVENTS_READY && EVENTS[kind].getListenerList().getListeners(BUS).length == 0) {
+        if (Events.idle(kind)) {
             ++skipped;
             return false;
         }
@@ -395,14 +368,14 @@ public final class ForgeCalls {
         }
     }
 
-    public static boolean livingPre(Object constructor, Object[] args) { return post(0, constructor, args); }
-    public static boolean livingPost(Object constructor, Object[] args) { return post(1, constructor, args); }
-    public static boolean specialsPre(Object constructor, Object[] args) { return post(2, constructor, args); }
-    public static boolean specialsPost(Object constructor, Object[] args) { return post(3, constructor, args); }
+    public static boolean livingPre(Object constructor, Object[] args) { return post(Events.LIVING_PRE, constructor, args); }
+    public static boolean livingPost(Object constructor, Object[] args) { return post(Events.LIVING_POST, constructor, args); }
+    public static boolean specialsPre(Object constructor, Object[] args) { return post(Events.SPECIALS_PRE, constructor, args); }
+    public static boolean specialsPost(Object constructor, Object[] args) { return post(Events.SPECIALS_POST, constructor, args); }
 
     private static boolean post(int kind, Object constructor, Object entity, Object renderer, double x, double y,
                                 double z) {
-        if (EVENTS_READY && EVENTS[kind].getListenerList().getListeners(BUS).length == 0) {
+        if (Events.idle(kind)) {
             ++skipped;
             return false;
         }
@@ -410,21 +383,21 @@ public final class ForgeCalls {
     }
 
     public static boolean livingPre(Object constructor, Object entity, Object renderer, double x, double y, double z) {
-        return post(0, constructor, entity, renderer, x, y, z);
+        return post(Events.LIVING_PRE, constructor, entity, renderer, x, y, z);
     }
 
     public static boolean livingPost(Object constructor, Object entity, Object renderer, double x, double y, double z) {
-        return post(1, constructor, entity, renderer, x, y, z);
+        return post(Events.LIVING_POST, constructor, entity, renderer, x, y, z);
     }
 
     public static boolean specialsPre(Object constructor, Object entity, Object renderer, double x, double y,
                                       double z) {
-        return post(2, constructor, entity, renderer, x, y, z);
+        return post(Events.SPECIALS_PRE, constructor, entity, renderer, x, y, z);
     }
 
     public static boolean specialsPost(Object constructor, Object entity, Object renderer, double x, double y,
                                        double z) {
-        return post(3, constructor, entity, renderer, x, y, z);
+        return post(Events.SPECIALS_POST, constructor, entity, renderer, x, y, z);
     }
 
     static void report() {

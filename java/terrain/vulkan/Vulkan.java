@@ -8,6 +8,7 @@ import java.util.Set;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.entity.EntityOtherPlayerMP;
 import net.minecraft.client.gui.FontRenderer;
+import net.minecraft.client.model.ModelBiped;
 import net.minecraft.client.model.ModelRenderer;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.renderer.OpenGlHelper;
@@ -15,6 +16,7 @@ import net.minecraft.client.renderer.WorldRenderer;
 import net.minecraft.client.renderer.block.model.ItemCameraTransforms.TransformType;
 import net.minecraft.client.renderer.entity.RenderPlayer;
 import net.minecraft.client.renderer.entity.RendererLivingEntity;
+import net.minecraft.client.renderer.entity.layers.LayerArmorBase;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.renderer.vertex.VertexFormat;
 import net.minecraft.client.resources.model.IBakedModel;
@@ -23,8 +25,10 @@ import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EnumPlayerModelParts;
+import net.minecraft.item.ItemArmor;
 import net.minecraft.item.ItemStack;
 import net.minecraft.util.BlockPos;
+import net.minecraft.util.ResourceLocation;
 import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraft.world.EnumSkyBlock;
 import net.minecraft.world.World;
@@ -239,6 +243,7 @@ public final class Vulkan {
             layers = !Boolean.getBoolean("nativeterrain.perPage") && supportsLayers();
             if (!AUDIT) terrainMiB = defaultTerrainMiB();
             owner = Thread.currentThread();
+            Events.beginFrame();
             System.out.println("[Native Terrain] Vulkan active " + device + (AUDIT ? " (audit)" : ""));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             System.err.println("[Native Terrain] Vulkan startup failed, keeping OpenGL. " + e);
@@ -252,6 +257,7 @@ public final class Vulkan {
         }
         try {
             lastVisual = null;
+            Events.beginFrame();
             long nextWindow = display.handle();
             boolean vsync = Minecraft.func_71410_x().field_71474_y.field_74352_v;
             if (nextWindow != window || synchronizedDisplay != vsync) {
@@ -279,7 +285,14 @@ public final class Vulkan {
                     + neighborLightChecks);
         if (AUDIT && plainUploads + litUploads != 0)
             System.out.println("[Native Terrain] direct quad uploads=" + plainUploads + " lit=" + litUploads);
-        if (TRACE_CACHES || AUDIT) ForgeCalls.report();
+        if (AUDIT && watcherAuditChecks != 0)
+            System.out.println("[Native Terrain] watcher mirror checks=" + watcherAuditChecks);
+        if (TRACE_CACHES || AUDIT) {
+            ForgeCalls.report();
+            Events.report();
+            Holograms.report();
+            Armor.report();
+        }
         if (active()) {
             clearItems();
             lastVisual = null;
@@ -365,6 +378,39 @@ public final class Vulkan {
 
     public static String armorName(String pattern, Object[] args) {
         return active() ? ArmorNames.consume(pattern, args) : String.format(pattern, args);
+    }
+
+    public static ResourceLocation armorResource(LayerArmorBase<?> layer, Entity entity, ItemStack stack, int slot,
+                                                 String type) {
+        return Armor.resource(layer, entity, stack, slot, type);
+    }
+
+    public static int armorColor(ItemArmor item, ItemStack stack) {
+        return Armor.color(item, stack);
+    }
+
+    public static void beginArmorLayer(LayerArmorBase<?> layer, Entity entity,
+                                       float limbSwing, float limbSwingAmount, float ageInTicks,
+                                       float netHeadYaw, float headPitch, float scale) {
+        Armor.beginLayer(layer, entity, limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale);
+    }
+
+    public static void endArmorLayer() {
+        Armor.endLayer();
+    }
+
+    public static boolean skipArmorAngles(ModelBiped model, float limbSwing, float limbSwingAmount, float ageInTicks,
+                                          float netHeadYaw, float headPitch, float scale, Entity entity) {
+        return Armor.skipAngles(model, limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale, entity);
+    }
+
+    private static long watcherAuditChecks;
+
+    public static void auditWatcher(Object mirrored, Object locked, int id) {
+        if (mirrored != locked)
+            throw new AssertionError("DataWatcher mirror diverged for id " + id
+                    + " (mirror=" + mirrored + ", locked=" + locked + ")");
+        ++watcherAuditChecks;
     }
 
     // In the stock player renderer, only the constant-zero color multiplier
@@ -507,7 +553,7 @@ public final class Vulkan {
     private static boolean gameList;
 
     public static boolean beginModel(IBakedModel model, float brightness, float red, float green, float blue) {
-        return active() && !gameList && !presenting && !referenceDraw && !Labels.reference
+        return active() && !gameList && !presenting && !referenceDraw && !Labels.reference && !Holograms.auditing
                 && !ItemMeshes.recording() && ModelMeshes.begin(model, brightness, red, green, blue);
     }
 
@@ -524,6 +570,8 @@ public final class Vulkan {
         Names.clear();
         Labels.clear();
         PlayerNames.clear();
+        Holograms.clear();
+        Armor.clear();
     }
     static void recordItem(int id, int mode, int count) {
         listBegin(id);
@@ -541,7 +589,8 @@ public final class Vulkan {
     private static long plainUploads, litUploads;
 
     public static boolean uploadDraw(WorldRenderer w) {
-        if (!active() || presenting || referenceDraw || Labels.reference || ItemMeshes.recording() || ModelMeshes.busy()
+        if (!active() || presenting || referenceDraw || Labels.reference || Holograms.auditing
+                || ItemMeshes.recording() || ModelMeshes.busy()
                 || w.getClass() != WorldRenderer.class || w.func_178979_i() != GL11.GL_QUADS) return false;
         VertexFormat f = w.func_178973_g();
         boolean lit = f == DefaultVertexFormats.field_181704_d;
@@ -575,14 +624,14 @@ public final class Vulkan {
     private static native boolean quads(ByteBuffer src, int stride, int count, int mask);
     public static void glDrawArrays(int mode, int first, int count) {
         if (referenceUpload) referenceUpload = false;
-        else if (active() && !presenting && !referenceDraw && !Labels.reference
+        else if (active() && !presenting && !referenceDraw && !Labels.reference && !Holograms.auditing
                 && !ModelMeshes.draw(mode, first, count) && !ItemMeshes.draw(mode, first, count))
             arrays(mode, first, count, state());
         if (!active() || (AUDIT && !optimizedDraw)) GL11.glDrawArrays(mode, first, count);
     }
 
     public static boolean nameplate(FontRenderer font, String name, int half, int y) {
-        return active() && Labels.nameplate(font, name, half, y);
+        return active() && !Holograms.auditing && Labels.nameplate(font, name, half, y);
     }
 
     public static void endNameplate() { Labels.reference = false; }
@@ -634,7 +683,7 @@ public final class Vulkan {
         int id = Labels.capture();
         if (id != 0) listBegin(id);
         try {
-            if (!Labels.reference)
+            if (!Labels.reference && !Holograms.auditing)
                 immediate(GL11.GL_QUADS, strip, strip.position() / IMMEDIATE_BYTES, id != 0 ? 0 : state(), true);
         } finally {
             if (id != 0) listEnd();
@@ -677,8 +726,9 @@ public final class Vulkan {
     public static void glEnd() {
         if (!active() || AUDIT) GL11.glEnd();
         if (!active()) return;
-        if (!text) immediate(primitive, strip, strip.position() / IMMEDIATE_BYTES, state(), false);
-        else if (primitive != GL11.GL_TRIANGLE_STRIP || strip.position() - glyphStart != GLYPH_BYTES)
+        if (!text) {
+            if (!Holograms.auditing) immediate(primitive, strip, strip.position() / IMMEDIATE_BYTES, state(), false);
+        } else if (primitive != GL11.GL_TRIANGLE_STRIP || strip.position() - glyphStart != GLYPH_BYTES)
             throw new IllegalStateException("Unexpected FontRenderer geometry");
     }
 
@@ -697,7 +747,7 @@ public final class Vulkan {
         if (!active() || AUDIT) GL11.glEndList();
     }
     public static void glCallList(int id) {
-        if (active()) {
+        if (active() && !Holograms.auditing) {
             if (AUDIT && referencePart == id) referencePart = 0;
             else listPlay(id, state());
         }

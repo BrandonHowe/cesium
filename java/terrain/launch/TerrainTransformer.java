@@ -34,13 +34,15 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
                 || mappedName.startsWith("net.minecraftforge.client.") || mappedName.startsWith("net.minecraftforge.fml.client.Gui"));
         boolean occupancy = VULKAN && "net.minecraft.util.ClassInheritanceMultiMap".equals(mappedName)
                 && !Boolean.getBoolean("nativeterrain.liveEntities");
+        boolean watcher = VULKAN && "net.minecraft.entity.DataWatcher".equals(mappedName)
+                && !Boolean.getBoolean("nativeterrain.noWatcherMirror");
         boolean world = VULKAN && "net.minecraft.world.World".equals(mappedName);
         boolean centers = world && !Boolean.getBoolean("nativeterrain.noCenters");
         boolean light = world && !Boolean.getBoolean("nativeterrain.noLightPath");
         // Independent of the renderer in use. Skipped entirely on request.
         boolean memory = "net.minecraft.client.Minecraft".equals(mappedName)
                 && !Boolean.getBoolean("nativeterrain.keepWorldGc");
-        if (!section && !info && !global && !intercept && !sky && !occupancy && !centers && !light && !memory)
+        if (!section && !info && !global && !intercept && !sky && !occupancy && !watcher && !centers && !light && !memory)
             return bytes;
         if (OptiFineSupport.installed() && !OptiFineSupport.compatible()) return bytes;
 
@@ -52,7 +54,9 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
             return changed ? write(type) : bytes;
         }
         if (occupancy) return VisibilityHooks.occupancy(type) ? write(type) : bytes;
+        if (watcher) return WatcherHooks.patch(type) ? write(type) : bytes;
         boolean vulkan = intercept && VulkanHooks.patch(type);
+        if (intercept && EntityHooks.patch(type)) vulkan = true;
         if (intercept && OptiFineSupport.installed() && !Boolean.getBoolean("nativeterrain.noDirectCalls")
                 && DirectCalls.patch(type)) vulkan = true;
         if (memory && MemoryHooks.patch(type)) vulkan = true;

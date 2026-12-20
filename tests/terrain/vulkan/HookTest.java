@@ -26,7 +26,7 @@ public final class HookTest {
     private final Set<String> api = new HashSet<>();
     private final Set<String> covered = new HashSet<>();
     private int classes, calls, occupancyHooks, particles, shadows, layouts;
-    private int dirtyWrites, rebuildFilters, viewUpdates;
+    private int dirtyWrites, rebuildFilters, viewUpdates, eventHooks, hologramHooks;
 
     private void inspect(String name, byte[] bytes) {
         String mapped = name.replace('/', '.');
@@ -59,6 +59,11 @@ public final class HookTest {
                             || !"(Ljava/util/Collection;)V".equals(m.desc) || m.getOpcode() != Opcodes.INVOKESTATIC)
                         throw new AssertionError("Misplaced entity index notification");
                     occupancyHooks++;
+                } else if ("terrain/vulkan/Events".equals(m.owner)) {
+                    if ("beginFrame".equals(m.name) && name.endsWith("/EntityRenderer")) eventHooks++;
+                } else if ("terrain/vulkan/Holograms".equals(m.owner)) {
+                    if (("render".equals(m.name) && name.endsWith("/RenderManager"))
+                            || ("shouldRender".equals(m.name) && name.endsWith("/Render"))) hologramHooks++;
                 } else if ("terrain/vulkan/Vulkan".equals(m.owner)) {
                     if (!api.contains(m.name + m.desc))
                         throw new AssertionError("Invalid bridge " + m.name + m.desc);
@@ -83,6 +88,7 @@ public final class HookTest {
                 JarEntry entry = entries.nextElement();
                 String path = entry.getName();
                 if (!path.endsWith(".class") || !(path.startsWith("net/minecraft/client/")
+                        || path.equals("net/minecraft/entity/DataWatcher.class")
                         || path.equals("net/minecraft/world/World.class")
                         || path.equals("net/minecraft/util/ScreenShotHelper.class")
                         || path.equals("net/minecraft/util/ClassInheritanceMultiMap.class")
@@ -102,6 +108,8 @@ public final class HookTest {
         HookTest test = new HookTest();
         CenterTest.run();
         terrain.launch.DirectTest.run();
+        terrain.launch.WatcherTest.run();
+        Wave1ATest.run();
         // A stock entity only formats its own name. A player and a villager
         // build theirs from a team or a profession and keep the game's path.
         if (!Names.stock(net.minecraft.entity.item.EntityArmorStand.class)
@@ -119,8 +127,10 @@ public final class HookTest {
         if (test.dirtyWrites != 1 || test.rebuildFilters != 1 || test.viewUpdates != 1)
             throw new AssertionError("Missing section and view hooks");
         if (test.occupancyHooks != 1) throw new AssertionError("Entity index notification count " + test.occupancyHooks);
+        if (test.eventHooks != 1) throw new AssertionError("EntityRenderer event latch hook count " + test.eventHooks);
+        if (test.hologramHooks != 2) throw new AssertionError("Hologram hooks count " + test.hologramHooks);
         for (String name : Arrays.asList("start", "update", "destroy", "activeTexture", "beginSky", "endSky", "glBegin", "glDrawArrays", "glColor4f",
-                "tintBrightness", "clientRadius", "playerLight", "combinedLight", "armorArgs", "armorName", "formattedName", "uploadDraw", "nameplate", "endNameplate", "plainName", "crouched", "visiblePart", "labelWidth", "drawLabel", "modelPart", "itemView", "beginItem", "endItem", "beginModel", "endModel", "beginText", "endText", "flushText", "glCallList", "glMatrixMode", "matrixChanged", "glClear", "glReadPixels", "glGetTexImage", "glCopyTexSubImage2D",
+                "tintBrightness", "clientRadius", "playerLight", "combinedLight", "armorArgs", "armorName", "armorColor", "beginArmorLayer", "endArmorLayer", "skipArmorAngles", "active", "audit", "auditWatcher", "formattedName", "uploadDraw", "nameplate", "endNameplate", "plainName", "crouched", "visiblePart", "labelWidth", "drawLabel", "modelPart", "itemView", "beginItem", "endItem", "beginModel", "endModel", "beginText", "endText", "flushText", "glCallList", "glMatrixMode", "matrixChanged", "glClear", "glReadPixels", "glGetTexImage", "glCopyTexSubImage2D",
                 "samplerChanged", "setFilters", "glTexSubImage2D", "glNewList", "glDeleteLists", "vboChanged", "vboDeleted",
                 "useProgram", "deleteProgram", "screen", "bindFramebuffer", "unbindFramebuffer"))
             if (!test.covered.contains(name)) throw new AssertionError("Missing " + name);
