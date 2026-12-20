@@ -56,12 +56,12 @@ void lighting(GLenum source, float *dst) {
     dst[3] = color[0];
 }
 
-void updateCull(Pipeline &p) {
+void updateCull(DynamicState &d) {
     int cull = integer(GL_CULL_FACE_MODE);
-    p.cull = cull == GL_BACK ? VK_CULL_MODE_BACK_BIT :
+    d.cull = cull == GL_BACK ? VK_CULL_MODE_BACK_BIT :
              cull == GL_FRONT ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_FRONT_AND_BACK;
-    if (integer(GL_FRONT_FACE) == GL_CW && p.cull != VK_CULL_MODE_FRONT_AND_BACK)
-        p.cull ^= VK_CULL_MODE_FRONT_AND_BACK;
+    if (integer(GL_FRONT_FACE) == GL_CW && d.cull != VK_CULL_MODE_FRONT_AND_BACK)
+        d.cull ^= VK_CULL_MODE_FRONT_AND_BACK;
 }
 
 VkPrimitiveTopology topology(GLenum mode) {
@@ -76,15 +76,6 @@ VkPrimitiveTopology topology(GLenum mode) {
     }
 }
 }
-
-// Mirrors Vulkan.java. The first draw of each frame and unfamiliar setters
-// always request a complete state snapshot. The common entity path only
-// refreshes the groups the game actually touched since the preceding draw.
-enum StateChange {
-    Color = 1, Lightmap = 2, Normal = 4, Cull = 8, TextureBinding = 16,
-    Lighting = 32, Alpha = 64, Depth = 128, Blend = 256,
-    TextureMatrix = 512, Projection = 1024, LightBinding = 4096, All = -1
-};
 
 // The stock blur setter writes both filters together. Reuse the observed
 // wrap bits and update only bindings sourcing the affected texture.
@@ -138,7 +129,7 @@ VkDescriptorSet Renderer::binding(GLuint id, uint32_t *index) {
     return slot.binding;
 }
 
-void Renderer::state(Uniform &u, Pipeline &p, VkDescriptorSet *sets, int changes) {
+void Renderer::state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *sets, int changes) {
     // A full capture or a setter invalidates the stored parameters.
     // In particular, changes made during disabled intervals take effect
     // when the capability next becomes active.
@@ -191,24 +182,24 @@ void Renderer::state(Uniform &u, Pipeline &p, VkDescriptorSet *sets, int changes
     if ((changes & (Lighting | Normal)) && (u.flags[0] & 16))
         glGetFloatv(GL_CURRENT_NORMAL, u.normal);
     if (changes & Cull) {
-        p.cull = VK_CULL_MODE_NONE;
+        d.cull = VK_CULL_MODE_NONE;
         if (glIsEnabled(GL_CULL_FACE)) {
             if (!(knownParameters & Cull)) {
-                updateCull(fixed);
+                updateCull(fixedDyn);
                 knownParameters |= Cull;
             }
-            p.cull = fixed.cull;
+            d.cull = fixedDyn.cull;
         }
     }
     if (changes & Depth) {
-        p.test = glIsEnabled(GL_DEPTH_TEST);
-        if (p.test && !(knownParameters & Depth)) {
-            fixed.write = integer(GL_DEPTH_WRITEMASK);
-            fixed.depth = integer(GL_DEPTH_FUNC) - GL_NEVER;
+        d.depthTest = glIsEnabled(GL_DEPTH_TEST);
+        if (d.depthTest && !(knownParameters & Depth)) {
+            fixedDyn.depthWrite = uint8_t(integer(GL_DEPTH_WRITEMASK) != 0);
+            fixedDyn.depthOp = uint8_t(integer(GL_DEPTH_FUNC) - GL_NEVER);
             knownParameters |= Depth;
         }
-        p.write = p.test && fixed.write;
-        p.depth = p.test ? int(fixed.depth) : int(VK_COMPARE_OP_ALWAYS);
+        d.depthWrite = d.depthTest && fixedDyn.depthWrite;
+        d.depthOp = d.depthTest ? fixedDyn.depthOp : uint8_t(VK_COMPARE_OP_ALWAYS);
     }
     if (changes & Blend) {
         p.blend = p.src = p.dst = p.srcA = p.dstA = 0;
@@ -235,7 +226,7 @@ void Renderer::state(Uniform &u, Pipeline &p, VkDescriptorSet *sets, int changes
         GLboolean colorMask[4]{};
         glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
         for (int i = 0; i < 4; ++i) if (colorMask[i]) p.mask |= 1u << i;
-        p.bias = glIsEnabled(GL_POLYGON_OFFSET_FILL);
+        d.depthBias = glIsEnabled(GL_POLYGON_OFFSET_FILL);
         if (program) {
             p.program = program;
             effectState(u, sets);
@@ -345,9 +336,9 @@ bool Renderer::refreshObject() {
     }
     int changes = dirty;
     dirty = 0;
-    auto old = cachedKey.cull;
-    state(cachedData, cachedKey, cachedSets, changes);
-    if (!validState || old != cachedKey.cull) return false;
+    auto old = cachedDyn.cull;
+    state(cachedData, cachedKey, cachedDyn, cachedSets, changes);
+    if (!validState || old != cachedDyn.cull) return false;
     int allowed = Color | Lightmap | Normal | Cull;
     if (partCount && sharedParts) {
         if (!sourceMaterial || !(cachedData.flags[0] & 1) || cachedData.constantLight[2] != 0) return false;
@@ -378,15 +369,37 @@ void Renderer::loadState() {
         dynamicReady = false;
         cachedData = {};
         cachedKey = {};
-        state(cachedData, cachedKey, cachedSets, All);
+        cachedDyn = {};
+        state(cachedData, cachedKey, cachedDyn, cachedSets, All);
         validState = true;
     }
 }
 
-void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDeviceSize offset, bool batch, const float *model, uint32_t layerCommands, Pipeline *label) {
+void Renderer::applyDynamic(const DynamicState &next) {
+    uint8_t mask = 0;
+    if (!boundDynamicValid) {
+        mask = DYN_ALL;
+        boundDynamicValid = true;
+    } else {
+        if (boundDynamic.cull != next.cull) mask |= DYN_CULL;
+        if (boundDynamic.frontFace != next.frontFace) mask |= DYN_FRONT_FACE;
+        if (boundDynamic.depthTest != next.depthTest) mask |= DYN_DEPTH_TEST;
+        if (boundDynamic.depthWrite != next.depthWrite) mask |= DYN_DEPTH_WRITE;
+        if (boundDynamic.depthOp != next.depthOp) mask |= DYN_DEPTH_OP;
+        if (boundDynamic.depthBias != next.depthBias) mask |= DYN_DEPTH_BIAS;
+    }
+    if (mask) {
+        packet.dynamic = next;
+        packet.dynamicMask |= mask;
+        boundDynamic = next;
+    }
+}
+
+void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDeviceSize offset, bool batch, const float *model, uint32_t layerCommands, bool label) {
     loadState();
     Uniform data = cachedData;
     Pipeline key = cachedKey;
+    DynamicState dyn = cachedDyn;
     auto *sets = cachedSets;
     if (!key.program) {
         if (model) std::memcpy(data.model, model, sizeof(data.model));
@@ -396,8 +409,8 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
     if (!layerCommands) ++phase;
     key.terrain = isTerrain;
     key.batch = batch;
-    key.flipped = target != nullptr;
-    if (target && !target->depthEnabled) key.write = key.test = 0;
+    dyn.frontFace = target ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    if (target && !target->depthEnabled) dyn.depthWrite = dyn.depthTest = 0;
     if (!key.program) {
         key.features = data.flags[0] | (mesh.color ? 64 : 0) | (mesh.light ? 4 : 0) | (mesh.normal ? 8 : 0);
         if (layerCommands) key.features |= 256;
@@ -433,25 +446,23 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
         recordPart(data.model);
     }
     pass();
-    if (key.test) ensureDepth();
+    if (dyn.depthTest) ensureDepth();
     if (skyPass()) {
-        if (key.program || key.bias || key.write || !key.test || key.depth != VK_COMPARE_OP_LESS_OR_EQUAL
+        if (key.program || dyn.depthBias || dyn.depthWrite || !dyn.depthTest || dyn.depthOp != VK_COMPARE_OP_LESS_OR_EQUAL
                 || key.mask != 15 || batch || background.size() >= 64) emitSky();
-        else key.depth = VK_COMPARE_OP_EQUAL;
+        else dyn.depthOp = VK_COMPARE_OP_EQUAL;
     } else if (!background.empty()) {
-        if (!layerCommands || !key.write || key.blend || key.mask != 15 || key.program || key.bias)
+        if (!layerCommands || !dyn.depthWrite || key.blend || key.mask != 15 || key.program || dyn.depthBias)
             emitSky();
         else ++skyLayers;
     }
-    if (label) {
-        key.features |= 512;
-        *label = key;
-    }
+    if (label) key.features |= 512;
     VkPipeline drawPipeline = pipeline(key);
     if (bound != drawPipeline) {
         packet.pipeline = drawPipeline;
         bound = drawPipeline;
     }
+    applyDynamic(dyn);
     if (!dynamicReady) {
         dynamicReady = true;
         const auto extent = size();
@@ -473,7 +484,7 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
                 packet.scissor.extent.width == extent.width && packet.scissor.extent.height == extent.height;
         packet.width = wideLines ? std::clamp(value(GL_LINE_WIDTH), properties.limits.lineWidthRange[0],
                                                properties.limits.lineWidthRange[1]) : 1;
-        if (key.bias) {
+        if (dyn.depthBias) {
             packet.units = value(GL_POLYGON_OFFSET_UNITS);
             packet.factor = value(GL_POLYGON_OFFSET_FACTOR);
         }
@@ -482,15 +493,18 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
     packet.sets[0] = frame->parameters;
     // Set 3 survives ordinary texture and material changes. A table draw
     // reads its first texture from there, so neither it nor a new skin
-    // invalidates the individual texture in set 1.
+    // invalidates the individual texture in set 1. Bind set 1 and set 2
+    // independently so diffuse changes do not rebind the lightmap.
     const bool indexedMaterial = batch && sharedParts;
     if (indexedMaterial && !tableBound) {
         packet.sets[3] = frame->materials;
         tableBound = true;
     }
-    if (packet.sets[3] || (!indexedMaterial && boundTextures[0] != sets[0]) || boundTextures[1] != sets[1]) {
-        std::copy(sets, sets + 2, packet.sets + 1);
-        std::copy(sets, sets + 2, boundTextures);
+    if (!indexedMaterial && boundTextures[0] != sets[0]) {
+        packet.sets[1] = boundTextures[0] = sets[0];
+    }
+    if (boundTextures[1] != sets[1]) {
+        packet.sets[2] = boundTextures[1] = sets[1];
     }
     if (vertices != boundBuffer || offset != boundOffset) {
         packet.vertex = vertices;

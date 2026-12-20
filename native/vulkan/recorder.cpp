@@ -1,8 +1,26 @@
 #include "recorder.hpp"
 #include "occlusion.hpp"
+#include <algorithm>
 #include <chrono>
+#include <utility>
+#ifdef __linux__
+#include <pthread.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 namespace terrain {
+namespace {
+inline void cpuPause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    _mm_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+} // namespace
+
 void DrawCall::record() const {
     if (clearDepth) {
         VkClearAttachment clear{};
@@ -19,8 +37,25 @@ void DrawCall::record() const {
         vkCmdSetLineWidth(cmd, width);
         vkCmdSetDepthBias(cmd, units, 0, factor);
     }
-    if (sets[0])
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, sets[3] ? 4 : sets[1] ? 3 : 1, sets, 1, &uniform);
+    if (uint8_t m = dynamicMask) {
+        if (m & DYN_CULL)        vkCmdSetCullMode(cmd, VkCullModeFlags(dynamic.cull));
+        if (m & DYN_FRONT_FACE)  vkCmdSetFrontFace(cmd, VkFrontFace(dynamic.frontFace));
+        if (m & DYN_DEPTH_TEST)  vkCmdSetDepthTestEnable(cmd, dynamic.depthTest);
+        if (m & DYN_DEPTH_WRITE) vkCmdSetDepthWriteEnable(cmd, dynamic.depthWrite);
+        if (m & DYN_DEPTH_OP)    vkCmdSetDepthCompareOp(cmd, VkCompareOp(dynamic.depthOp));
+        if (m & DYN_DEPTH_BIAS)  vkCmdSetDepthBiasEnable(cmd, dynamic.depthBias);
+    }
+    for (uint32_t first = 0; first < 4; ) {
+        if (!sets[first]) {
+            ++first;
+            continue;
+        }
+        uint32_t end = first + 1;
+        while (end < 4 && sets[end]) ++end;
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, first, end - first,
+                                sets + first, first == 0 ? 1u : 0u, first == 0 ? &uniform : nullptr);
+        first = end;
+    }
     if (vertex) vkCmdBindVertexBuffers(cmd, 0, 1, &vertex, &vertexOffset);
     if (indices) vkCmdBindIndexBuffer(cmd, indices, 0, VK_INDEX_TYPE_UINT16);
     if (occlusion)
@@ -60,16 +95,104 @@ void Submission::run() {
     if (timed) duration = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
 }
 
-void Recorder::submit(const Submission &work) {
+bool Recorder::hasWork() const noexcept {
+    return head.load(std::memory_order_acquire) != localTail
+        || acquiring.load(std::memory_order_acquire)
+        || presenting.load(std::memory_order_acquire)
+        || stopping.load(std::memory_order_acquire);
+}
+
+void Recorder::wake() {
+    // Dekker sync: caller has already emitted a seq_cst fence after publishing work.
+    // Synchronize via mutex only when parked, and notify outside the lock.
+    if (parked.load(std::memory_order_relaxed)) {
+        { std::lock_guard<std::mutex> lock(mutex); }
+        available.notify_one();
+    }
+}
+
+void Recorder::publish() {
+    if (localHead == publishedHead) return;
+    publishedHead = localHead;
+    head.store(publishedHead, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    wake();
+}
+
+void Recorder::waitForSpace() {
+    cachedTail = tail.load(std::memory_order_acquire);
+    if (localHead - cachedTail < CAPACITY) return;
+    publish();
+    for (int i = 0; i < 64; ++i) {
+        cpuPause();
+        cachedTail = tail.load(std::memory_order_acquire);
+        if (localHead - cachedTail < CAPACITY) return;
+    }
+    std::unique_lock<std::mutex> lock(mutex);
+    spaceRequested.store(true, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    cachedTail = tail.load(std::memory_order_acquire);
+    if (localHead - cachedTail == CAPACITY) {
+        progress.wait(lock, [this] {
+            cachedTail = tail.load(std::memory_order_acquire);
+            return localHead - cachedTail < CAPACITY;
+        });
+    }
+    spaceRequested.store(false, std::memory_order_relaxed);
+}
+
+void Recorder::waitForDrain() {
+    for (int i = 0; i < 64; ++i) {
+        cpuPause();
+        if (tail.load(std::memory_order_acquire) == publishedHead) return;
+    }
+    std::unique_lock<std::mutex> lock(mutex);
+    flushRequested.store(true, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (tail.load(std::memory_order_acquire) != publishedHead) {
+        progress.wait(lock, [this] {
+            return tail.load(std::memory_order_acquire) == publishedHead;
+        });
+    }
+    flushRequested.store(false, std::memory_order_relaxed);
+}
+
+void Recorder::captureError() noexcept {
     std::lock_guard<std::mutex> lock(mutex);
+    if (!error) error = std::current_exception();
+    hasError.store(true, std::memory_order_release);
+}
+
+void Recorder::rethrowIfError() {
+    if (!hasError.load(std::memory_order_acquire)) return;
+    std::exception_ptr pending;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        pending = std::exchange(error, nullptr);
+        hasError.store(false, std::memory_order_release);
+    }
+    if (pending) std::rethrow_exception(pending);
+}
+
+void Recorder::submit(const Submission &work) {
+    if (!thread.joinable()) {
+        submission = work;
+        submission.run();
+        return;
+    }
     submission = work;
-    presenting = true;
-    available.notify_one();
+    presenting.store(true, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    wake();
 }
 
 Submission Recorder::finish() {
-    std::unique_lock<std::mutex> lock(mutex);
-    progress.wait(lock, [this] { return !presenting; });
+    if (!thread.joinable()) return submission;
+    if (presenting.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lock(mutex);
+        progress.wait(lock, [this] { return !presenting.load(std::memory_order_acquire); });
+    }
+    rethrowIfError();
     return submission;
 }
 
@@ -77,20 +200,45 @@ Submission Recorder::finish() {
 // both on the same worker, in that order. The semaphore belongs to a frame
 // whose fence the producer has already waited for.
 void Recorder::open(const PassStart &start) {
-    std::lock_guard<std::mutex> lock(mutex);
+    if (!thread.joinable()) {
+        request = start;
+        request.run();
+        return;
+    }
     request = start;
-    acquiring = true;
-    available.notify_one();
+    acquiring.store(true, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    wake();
 }
 
 VkResult Recorder::receive(uint32_t &index) {
-    std::unique_lock<std::mutex> lock(mutex);
-    progress.wait(lock, [this] { return !acquiring; });
+    if (!thread.joinable()) {
+        index = request.index;
+        return request.result;
+    }
+    if (acquiring.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lock(mutex);
+        progress.wait(lock, [this] { return !acquiring.load(std::memory_order_acquire); });
+    }
+    rethrowIfError();
     index = request.index;
     return request.result;
 }
 
 void Recorder::start() {
+    if (thread.joinable()) return;
+    if (!ring) ring = std::make_unique<DrawCall[]>(CAPACITY);
+    head.store(0, std::memory_order_relaxed);
+    tail.store(0, std::memory_order_relaxed);
+    localHead = publishedHead = cachedTail = localTail = 0;
+    parked.store(false, std::memory_order_relaxed);
+    flushRequested.store(false, std::memory_order_relaxed);
+    spaceRequested.store(false, std::memory_order_relaxed);
+    presenting.store(false, std::memory_order_relaxed);
+    acquiring.store(false, std::memory_order_relaxed);
+    stopping.store(false, std::memory_order_relaxed);
+    hasError.store(false, std::memory_order_relaxed);
+    error = nullptr;
     thread = std::thread(&Recorder::run, this);
 }
 
@@ -99,69 +247,157 @@ void Recorder::push(const DrawCall &call) {
         call.record();
         return;
     }
-    // The slot after a published batch is reserved for the producer.
-    calls[written % QUEUE][partial++] = call;
-    if (partial != BATCH) return;
-    partial = 0;
-    std::unique_lock<std::mutex> lock(mutex);
-    if (written++ == completed) available.notify_one();
-    if (written - completed == QUEUE)
-        progress.wait(lock, [this] { return written - completed < QUEUE; });
+    if (localHead - cachedTail == CAPACITY) waitForSpace();
+    ring[localHead & MASK] = call;
+    ++localHead;
+    if (localHead - publishedHead == PUBLISH_BATCH) publish();
 }
 
 void Recorder::run() {
-    std::unique_lock<std::mutex> lock(mutex);
+#ifdef __linux__
+    pthread_setname_np(pthread_self(), "TerrainVK-Rec");
+#endif
+    using Clock = std::chrono::steady_clock;
+    constexpr auto SPIN_LIMIT = std::chrono::microseconds(35);
     for (;;) {
-        available.wait(lock, [this] { return completed != written || presenting || acquiring || stopping; });
-        if (stopping) return;
-        if (presenting) {
-            lock.unlock();
-            submission.run();
-            lock.lock();
-            presenting = false;
+        // Read in reverse of producer's publish order (submit -> open -> push)
+        // so observing later work guarantees visibility of earlier work.
+        uint64_t h = head.load(std::memory_order_acquire);
+        bool acq = acquiring.load(std::memory_order_acquire);
+        bool pres = presenting.load(std::memory_order_acquire);
+
+        if (pres) {
+            try {
+                submission.run();
+            } catch (...) {
+                captureError();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                presenting.store(false, std::memory_order_release);
+            }
             progress.notify_one();
             continue;
         }
-        if (acquiring) {
-            lock.unlock();
-            request.run();
-            lock.lock();
-            acquiring = false;
+        if (acq) {
+            try {
+                request.run();
+            } catch (...) {
+                captureError();
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                acquiring.store(false, std::memory_order_release);
+            }
             progress.notify_one();
             continue;
         }
-        const auto &batch = calls[completed % QUEUE];
-        lock.unlock();
-        for (const DrawCall &call : batch) call.record();
-        lock.lock();
-        bool full = written - completed == QUEUE;
-        ++completed;
-        if (full || written == completed) progress.notify_one();
+        if (h != localTail) {
+            uint64_t end = std::min(h, localTail + DRAIN_CHUNK);
+            if (!hasError.load(std::memory_order_relaxed)) {
+                try {
+                    for (uint64_t i = localTail; i < end; ++i) {
+                        ring[i & MASK].record();
+                    }
+                } catch (...) {
+                    captureError();
+                    end = h;
+                }
+            } else {
+                end = h;
+            }
+            localTail = end;
+            tail.store(localTail, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (spaceRequested.load(std::memory_order_relaxed) ||
+                (flushRequested.load(std::memory_order_relaxed) &&
+                 localTail == head.load(std::memory_order_relaxed))) {
+                { std::lock_guard<std::mutex> lock(mutex); }
+                progress.notify_one();
+            }
+            continue;
+        }
+        if (stopping.load(std::memory_order_acquire)) return;
+
+        // Adaptive spin (~35 us) before parking to avoid futex thrash between batches.
+        auto spinStart = Clock::now();
+        bool found = false;
+        do {
+            for (int i = 0; i < 64; ++i) {
+                cpuPause();
+                if (hasWork()) {
+                    found = true;
+                    break;
+                }
+            }
+        } while (!found && (Clock::now() - spinStart) < SPIN_LIMIT);
+        if (found) continue;
+
+        std::unique_lock<std::mutex> lock(mutex);
+        parked.store(true, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (!hasWork()) {
+            available.wait(lock, [this] { return hasWork(); });
+        }
+        parked.store(false, std::memory_order_relaxed);
     }
 }
 
 void Recorder::flush() {
-    if (written != drained) {
-        std::unique_lock<std::mutex> lock(mutex);
-        progress.wait(lock, [this] { return completed == written; });
-        drained = written;
+    if (!thread.joinable()) return;
+    if (publishedHead != tail.load(std::memory_order_acquire)) {
+        waitForDrain();
+    }
+    cachedTail = publishedHead;
+    if (hasError.load(std::memory_order_acquire)) {
+        localHead = publishedHead;
+        rethrowIfError();
     }
     // Avoid waking another CPU for a short pass or the final few draws.
-    for (size_t i = 0; i < partial; ++i) calls[written % QUEUE][i].record();
-    partial = 0;
+    uint64_t from = publishedHead, to = localHead;
+    localHead = publishedHead;
+    for (uint64_t i = from; i < to; ++i) {
+        ring[i & MASK].record();
+    }
 }
 
 void Recorder::stop() {
     if (!thread.joinable()) return;
-    finish();
-    uint32_t unused;
-    receive(unused);
-    flush();
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        stopping = true;
+    if (presenting.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lock(mutex);
+        progress.wait(lock, [this] { return !presenting.load(std::memory_order_acquire); });
     }
-    available.notify_one();
+    if (acquiring.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lock(mutex);
+        progress.wait(lock, [this] { return !acquiring.load(std::memory_order_acquire); });
+    }
+    if (publishedHead != tail.load(std::memory_order_acquire)) {
+        waitForDrain();
+    }
+    cachedTail = publishedHead;
+    uint64_t from = publishedHead, to = localHead;
+    localHead = publishedHead;
+    if (!hasError.load(std::memory_order_acquire)) {
+        for (uint64_t i = from; i < to; ++i) {
+            try {
+                ring[i & MASK].record();
+            } catch (...) {
+                break;
+            }
+        }
+    }
+    stopping.store(true, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    wake();
     thread.join();
+    stopping.store(false, std::memory_order_relaxed);
+    parked.store(false, std::memory_order_relaxed);
+    flushRequested.store(false, std::memory_order_relaxed);
+    spaceRequested.store(false, std::memory_order_relaxed);
+    hasError.store(false, std::memory_order_relaxed);
+    error = nullptr;
+    head.store(0, std::memory_order_relaxed);
+    tail.store(0, std::memory_order_relaxed);
+    localHead = publishedHead = cachedTail = localTail = 0;
 }
 } // namespace terrain

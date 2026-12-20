@@ -32,6 +32,7 @@ void Renderer::terrainKey(const int32_t *from, const int32_t *end, const float *
     // Record all shader data and the dynamic state carried by this packet.
     s.append(&worldSerial, sizeof(worldSerial));
     s.append(&cachedKey, sizeof(cachedKey));
+    s.append(&cachedDyn, sizeof(cachedDyn));
     s.append(&cachedData, sizeof(cachedData));
     s.append(model, sizeof(s.view));
     s.append(&packet.viewport, sizeof(packet.viewport));

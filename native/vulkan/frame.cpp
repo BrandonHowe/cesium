@@ -64,7 +64,7 @@ void Renderer::beginCommands() {
 }
 
 void Renderer::resetBindings() {
-    tableBound = boundIndices = dynamicReady = false;
+    tableBound = boundIndices = dynamicReady = boundDynamicValid = false;
     bound = VK_NULL_HANDLE;
     boundBuffer = VK_NULL_HANDLE;
     boundTextures[0] = boundTextures[1] = VK_NULL_HANDLE;
@@ -273,6 +273,7 @@ void Renderer::pass() {
     } else beginRendering(frame->cmd, size(), color, depth);
     first = false;
     rendering = true;
+    boundDynamicValid = false;
 }
 
 // Snapshot only the depth-writing opaque prefix, before deferred sky.
@@ -355,10 +356,17 @@ void Renderer::clearChannels(const float *color, uint32_t mask, const VkRect2D &
     vkCmdSetScissor(cmd, 0, 1, &clip);
     vkCmdSetLineWidth(cmd, 1);
     vkCmdSetDepthBias(cmd, 0, 0, 0);
+    vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+    vkCmdSetFrontFace(cmd, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    vkCmdSetDepthTestEnable(cmd, VK_FALSE);
+    vkCmdSetDepthWriteEnable(cmd, VK_FALSE);
+    vkCmdSetDepthCompareOp(cmd, VK_COMPARE_OP_ALWAYS);
+    vkCmdSetDepthBiasEnable(cmd, VK_FALSE);
     vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float) * 4, color);
     vkCmdDraw(cmd, 3, 1, 0, 0);
     draws++;
     dynamicReady = false;
+    boundDynamicValid = false;
 }
 
 // Late HUD and achievement passes often clear the main depth attachment

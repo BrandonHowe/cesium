@@ -265,7 +265,7 @@ void Renderer::listPlay(int id, const float *model) {
 }
 // A stock nameplate consists of an untextured rectangle, dim text, then
 // depth-tested bright text. Preserve both glyph streams and the original
-// primitive order. Only the depth pipeline changes for the second draw.
+// primitive order. Only the dynamic depth state changes for the second draw.
 bool Renderer::replayPlate(int dim, int bright, int texture, int half, int y) {
     if (program || target || noLabelBuffer || half < 0 || half > 8192 || (y != 0 && y != -10)) return false;
     auto a = lists.find(dim), b = lists.find(bright);
@@ -284,7 +284,7 @@ bool Renderer::replayPlate(int dim, int bright, int texture, int half, int y) {
     begin();
     finishParts();
     loadState();
-    if ((cachedData.flags[0] & (1 | 16 | 128)) || !cachedData.flags[1] || cachedKey.test) return false;
+    if ((cachedData.flags[0] & (1 | 16 | 128)) || !cachedData.flags[1] || cachedDyn.depthTest) return false;
     auto &label = back.label;
     if (!label.bright) {
         if (!labelBuffer.handle) {
@@ -313,18 +313,20 @@ bool Renderer::replayPlate(int dim, int bright, int texture, int half, int y) {
     } else if (label.bright != front.generation || label.half != half || label.y != y) return false;
     else ++labelHits;
 
-    GLint depth;
-    glGetIntegerv(GL_DEPTH_FUNC, &depth);
+    if (!(knownParameters & Depth)) {
+        GLint depth = GL_LEQUAL;
+        glGetIntegerv(GL_DEPTH_FUNC, &depth);
+        fixedDyn.depthOp = uint8_t(depth - GL_NEVER);
+    }
     cachedData.flags[0] |= 1;
     cachedSets[0] = binding(texture, &sourceMaterial);
-    Pipeline key;
-    bind(back, false, labelBuffer.handle, label.slot * LABEL_BYTES, false, nullptr, 0, &key);
+    bind(back, false, labelBuffer.handle, label.slot * LABEL_BYTES, false, nullptr, 0, true);
     issue(uint32_t(first / 4 * 6));
 
     ensureDepth();
-    cachedKey.test = cachedKey.write = key.test = key.write = 1;
-    cachedKey.depth = key.depth = depth - GL_NEVER;
-    bound = packet.pipeline = pipeline(key);
+    cachedDyn.depthTest = cachedDyn.depthWrite = 1;
+    cachedDyn.depthOp = fixedDyn.depthOp;
+    applyDynamic(cachedDyn);
     issue(uint32_t(front.vertices.size() / 4 * 6), int(first));
     return true;
 }
@@ -550,16 +552,16 @@ void Renderer::layer(const int32_t *stream, int words) {
         if (!background.empty() && (deferred || still.probe)) terrainKey(start, stream, model);
         bool host = multiCommand && frame->multiUsed + count <= frame->multi.size();
         occlusion::View *view = nullptr;
-        if (host && !target && !program && !skyPass() && fullView && cachedKey.test && !cachedKey.bias &&
-                cachedKey.depth == VK_COMPARE_OP_LESS_OR_EQUAL && !cachedKey.blend && cachedKey.write && cachedKey.mask == 15 &&
-                (cachedKey.cull == VK_CULL_MODE_BACK_BIT || cachedKey.cull == VK_CULL_MODE_NONE) &&
+        if (host && !target && !program && !skyPass() && fullView && cachedDyn.depthTest && !cachedDyn.depthBias &&
+                cachedDyn.depthOp == VK_COMPARE_OP_LESS_OR_EQUAL && !cachedKey.blend && cachedDyn.depthWrite && cachedKey.mask == 15 &&
+                (cachedDyn.cull == VK_CULL_MODE_BACK_BIT || cachedDyn.cull == VK_CULL_MODE_NONE) &&
                 frame->viewCount < frame->views.size()) {
             view = &frame->views[frame->viewCount++];
             view->sweep = &sweep;
             view->serial = phase;
             view->width = int(extent.width);
             view->height = int(extent.height);
-            view->back = cachedKey.cull == VK_CULL_MODE_BACK_BIT;
+            view->back = cachedDyn.cull == VK_CULL_MODE_BACK_BIT;
             view->write = !cachedData.flags[1];
             std::memcpy(view->projection, cachedData.projection, sizeof(view->projection));
             std::memcpy(view->model, model, sizeof(view->model));

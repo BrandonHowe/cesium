@@ -83,20 +83,20 @@ static_assert(sizeof(Uniform) == 480);
 struct Pipeline {
     // Small, translated Vk enum values and toggles. Keep the GL comparison
     // code, fog mode and user shader id wide enough for their original values.
-    uint8_t topology{}, cull{}, depth{}, write{}, test{}, blend{}, src{}, dst{};
-    uint8_t srcA{}, dstA{}, mask{}, bias{}, terrain{}, flipped{}, batch{}, clear{};
-    uint16_t features{}, alphaMode{};
+    uint8_t topology{}, blend{}, src{}, dst{}, srcA{}, dstA{}, mask{}, terrain{};
+    uint8_t batch{}, clear{};
+    uint16_t features{}, alphaMode{}, pad{};
     uint32_t fogMode{}, program{};
     bool operator==(const Pipeline &rhs) const { return std::memcmp(this, &rhs, sizeof(*this)) == 0; }
 };
-static_assert(sizeof(Pipeline) == 28, "pipeline equality requires no padding");
+static_assert(sizeof(Pipeline) == 24, "pipeline equality requires no padding");
 struct PipelineHash {
     size_t operator()(const Pipeline &k) const noexcept {
         // Mix small enum values in disjoint ranges; equality checks the full state.
-        uint32_t mode = k.topology | k.cull << 4 | k.depth << 6 | k.write << 10
-                | k.test << 11 | k.blend << 12 | k.src << 14 | k.dst << 19 | k.mask << 24;
-        uint32_t flags = k.terrain | k.flipped << 1 | k.batch << 2 | k.bias << 3
-                | k.features << 4 | k.alphaMode << 16;
+        uint32_t mode = k.topology | k.blend << 4 | k.src << 6 | k.dst << 11 | k.mask << 16
+                | k.srcA << 20 | k.dstA << 25;
+        uint32_t flags = k.terrain | k.batch << 1 | k.clear << 2
+                | uint32_t(k.features) << 4 | uint32_t(k.alphaMode) << 16;
         flags ^= k.fogMode * 0x27d4eb2du;
         return (uint64_t(mode) * 0x9E3779B1ull) ^ (uint64_t(flags) * 0x85EBCA77ull)
                 ^ (k.program * 31u + k.clear);
@@ -155,6 +155,15 @@ struct Frame {
     uint32_t index{};
     bool onscreen{};
     VkPipelineStageFlags waitStage{};
+};
+
+// Mirrors Vulkan.java. The first draw of each frame and unfamiliar setters
+// always request a complete state snapshot. The common entity path only
+// refreshes the groups the game actually touched since the preceding draw.
+enum StateChange {
+    Color = 1, Lightmap = 2, Normal = 4, Cull = 8, TextureBinding = 16,
+    Lighting = 32, Alpha = 64, Depth = 128, Blend = 256,
+    TextureMatrix = 512, Projection = 1024, LightBinding = 4096, All = -1
 };
 
 class Renderer {
@@ -278,6 +287,9 @@ class Renderer {
     VkBuffer boundBuffer{};
     VkDeviceSize boundOffset{};
     VkDescriptorSet boundTextures[2]{};
+    DynamicState boundDynamic{};
+    bool boundDynamicValid{};
+    void applyDynamic(const DynamicState &next);
     std::unordered_map<int, std::vector<Mesh>> lists;
     // The vector stays immutable after listEnd. A map rehash preserves
     // references, and releaseList evicts before deletion or recompilation.
@@ -289,6 +301,7 @@ class Renderer {
     uint64_t draws{}, submitted{}, stateReads{}, descriptorVersion{};
     Uniform cachedData{};
     Pipeline cachedKey{};
+    DynamicState cachedDyn{};
     VkDescriptorSet cachedSets[2]{};
     int dirty{};
     // Values selected by the GL enable flags survive a temporary disable.
@@ -296,6 +309,7 @@ class Renderer {
     int modelTexture{}, modelFlags{};
     uint64_t colorHints{}, lightHints{}, textureHints{};
     Pipeline fixed{};
+    DynamicState fixedDyn{};
     // Model parts transform a local copy. Siblings can share the GL parent.
     static constexpr int ModelMatrix = 2048;
     float parentModel[16]{};
@@ -358,9 +372,9 @@ class Renderer {
     Sample sample(const Image &img, uint32_t mode);
     VkDescriptorSet binding(GLuint id, uint32_t *index = nullptr);
     Image &texture(GLuint id);
-    void state(Uniform &u, Pipeline &p, VkDescriptorSet *bindings, int changes);
+    void state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *bindings, int changes);
     void bind(const Mesh &mesh, bool terrain, VkBuffer vertices, VkDeviceSize offset, bool batch = false,
-              const float *model = nullptr, uint32_t layerCommands = 0, Pipeline *label = nullptr);
+              const float *model = nullptr, uint32_t layerCommands = 0, bool label = false);
     void draw(const Mesh &mesh, const float *model = nullptr);
     void releaseList(int id);
     void makeResident(Mesh &mesh);
