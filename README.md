@@ -144,6 +144,11 @@ Change JVM arguments before launch. Each switch is independent unless noted. Kee
 | `-Dnativeterrain.noPlayerFlags=true` | Query crouching and visible skin parts through the original methods. |
 | `-Dnativeterrain.noCenters=true` | Revisit all chunk coordinates around every player, including duplicates. |
 | `-Dnativeterrain.noPlayerLight=true` | Use the normal player brightness query throughout. |
+| `-Dnativeterrain.noEntityLight=true` | Build a new block position for the eye light query of every stock entity other than a remote player. |
+| `-Dnativeterrain.noTintSkip=true` | Ask every living entity other than a remote player for its brightness on each model and layer pass, even when the renderer's color multiplier ignores it. |
+| `-Dnativeterrain.noPlayerEventSkip=true` | Build the two player render events for every player even when no listener is registered. |
+| `-Dnativeterrain.noFrameHolder=true` | Build a new item entity around the stack of every item frame in every frame. |
+| `-Dnativeterrain.directArmorCache=true` | Give each leather armor stack one place in the dye cache instead of four, as before. For comparison runs. |
 | `-Dnativeterrain.noItemViews=true` | Recompute item perspective transforms through Forge. |
 | `-Dnativeterrain.noPrefix=true` | Start each native visibility walk from its root. |
 | `-Dnativeterrain.freshLists=true` | Use the original Java list allocation during terrain setup. |

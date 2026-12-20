@@ -289,6 +289,8 @@ public final class Holograms {
     static void clear() {
         verifiedRenderer = null;
         verifiedLayers = null;
+        // The item frame holder keeps its world, so it goes with the other per-world entity state.
+        Frames.clear();
     }
 
     static void report() {
@@ -298,5 +300,7 @@ public final class Holograms {
                     + " frustum=" + frustumFast
                     + (auditDrawn + auditSkipped != 0 ? " audited=" + auditDrawn + "/" + auditSkipped : ""));
         drawn = skippedNameless = skippedRange = auditDrawn = auditSkipped = frustumFast = 0;
+        Frames.report();
+        EntityLight.report();
     }
 }

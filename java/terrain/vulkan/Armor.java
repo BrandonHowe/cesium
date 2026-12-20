@@ -20,21 +20,31 @@ import net.minecraft.util.ResourceLocation;
 import net.minecraftforge.client.ForgeHooksClient;
 
 /**
- * Caches stock ItemArmor texture ResourceLocations, overlay locations and
- * leather dye colors per (ItemStack identity, slot) when OptiFine CustomItems
- * is inactive, and deduplicates repeated ModelBiped.setRotationAngles calls
- * within a single stock LayerBipedArmor.doRenderLayer invocation.
+ * Caches stock ItemArmor texture ResourceLocations and overlay locations per
+ * exact ItemArmor instance, and leather dye colors per ItemStack identity,
+ * when OptiFine CustomItems is inactive. Also deduplicates repeated
+ * ModelBiped.setRotationAngles calls within a single stock
+ * LayerBipedArmor.doRenderLayer invocation.
+ *
+ * A stock ItemArmor never overrides Forge's per-stack texture hook, so its
+ * texture depends on the material, layer and type alone. Only the dye is a
+ * property of the stack. Keeping the two apart means a crowd cannot evict
+ * texture names, and each stack has four places to live instead of one.
  */
 final class Armor {
     private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noArmorCache");
-    private static final Entry[] CACHE = new Entry[4096];
+    // The earlier one-entry-per-slot table, kept for comparison runs.
+    private static final boolean DIRECT_MAPPED = Boolean.getBoolean("nativeterrain.directArmorCache");
+    private static final int WAYS = DIRECT_MAPPED ? 1 : 4;
+    private static final Entry[] CACHE = new Entry[8192];
+    private static final Textures[] TEXTURES = new Textures[256];
+    private static final int TEXTURE_LIMIT = 192;
     private static final HashMap<String, ResourceLocation> LOCATIONS = new HashMap<>(64);
     private static final MethodHandle CUSTOM_ITEMS;
-    private static final Field CUSTOM_PROPERTIES;
+    private static final MethodHandle CUSTOM_PROPERTIES;
 
     static {
-        MethodHandle customItems = null;
-        Field customProps = null;
+        MethodHandle customItems = null, customProps = null;
         try {
             ClassLoader loader = Armor.class.getClassLoader();
             Class<?> config = Class.forName("Config", false, loader);
@@ -43,7 +53,8 @@ final class Armor {
             Class<?> ci = Class.forName("net.optifine.CustomItems", false, loader);
             Field f = ci.getDeclaredField("itemProperties");
             f.setAccessible(true);
-            customProps = f;
+            // A constant handle folds to a plain static read. Field.get checks access on every call.
+            customProps = MethodHandles.lookup().unreflectGetter(f).asType(MethodType.methodType(Object.class));
         } catch (ReflectiveOperationException | LinkageError | RuntimeException ignored) {
             // Plain Forge without OptiFine.
         }
@@ -51,32 +62,37 @@ final class Armor {
         CUSTOM_PROPERTIES = customProps;
     }
 
+    /** One leather stack's dye. A stack is recognized by identity and by the identity of its tag. */
     private static final class Entry {
         final WeakReference<ItemStack> stackRef;
         final ItemArmor item;
         final NBTTagCompound tag;
-        final int slot;
-        final ResourceLocation base, overlay;
         final int color;
 
-        Entry(ItemStack stack, ItemArmor item, NBTTagCompound tag, int slot,
-              ResourceLocation base, ResourceLocation overlay, int color) {
+        Entry(ItemStack stack, ItemArmor item, NBTTagCompound tag, int color) {
             this.stackRef = new WeakReference<>(stack);
             this.item = item;
             this.tag = tag;
-            this.slot = slot;
-            this.base = base;
-            this.overlay = overlay;
             this.color = color;
         }
 
-        boolean matches(ItemStack stack, ItemArmor item, int slot) {
-            return this.stackRef.get() == stack && this.item == item
-                    && this.slot == slot && this.tag == stack.func_77978_p();
+        boolean matches(ItemStack stack, ItemArmor item, NBTTagCompound tag) {
+            return this.stackRef.get() == stack && this.item == item && this.tag == tag;
         }
     }
 
-    private static long resourceHits, resourceMisses, colorHits, angleSkips, angleAudit;
+    /** The four names of one armor item: layer 1 and 2, each plain and overlay. */
+    private static final class Textures {
+        final ItemArmor item;
+        final ResourceLocation[] names = new ResourceLocation[4];
+
+        Textures(ItemArmor item) {
+            this.item = item;
+        }
+    }
+
+    private static long resourceHits, resourceMisses, colorHits, colorMisses, angleSkips, angleAudit;
+    private static int textureCount, victim;
 
     // Rotation memo state for the currently executing LayerBipedArmor.func_177141_a call.
     private static int layerDepth;
@@ -95,7 +111,7 @@ final class Armor {
         if (CUSTOM_ITEMS == null) return false;
         try {
             if (!(boolean) CUSTOM_ITEMS.invokeExact()) return false;
-            if (CUSTOM_PROPERTIES != null && CUSTOM_PROPERTIES.get(null) == null) return false;
+            if (CUSTOM_PROPERTIES != null && (Object) CUSTOM_PROPERTIES.invokeExact() == null) return false;
             return true;
         } catch (Throwable e) {
             return true;
@@ -124,25 +140,54 @@ final class Armor {
         return domain + ":textures/models/armor/" + texture + "_layer_" + layer + suffix + ".png";
     }
 
-    private static int slotIndex(ItemStack stack, int slot) {
-        int h = System.identityHashCode(stack) * 31 + slot;
-        return (h ^ (h >>> 16)) & (CACHE.length - 1);
+    private static int spread(Object key) {
+        int h = System.identityHashCode(key);
+        return h ^ (h >>> 16);
     }
 
-    private static Entry lookupOrCreate(ItemStack stack, ItemArmor item, int slot) {
-        int index = slotIndex(stack, slot);
-        Entry entry = CACHE[index];
-        if (entry != null && entry.matches(stack, item, slot)) {
+    /** Open addressing by identity. Entries are never removed between clears, so a probe ends at the first gap. */
+    private static ResourceLocation texture(ItemArmor item, int layer, boolean overlay) {
+        int mask = TEXTURES.length - 1, i = spread(item) & mask;
+        Textures found = TEXTURES[i];
+        while (found != null && found.item != item) found = TEXTURES[i = (i + 1) & mask];
+        int name = (layer == 2 ? 2 : 0) + (overlay ? 1 : 0);
+        if (found != null && found.names[name] != null) {
             ++resourceHits;
-            return entry;
+            return found.names[name];
         }
         ++resourceMisses;
-        ResourceLocation base = intern(formatPath(item, slot, null));
-        ResourceLocation overlay = intern(formatPath(item, slot, "overlay"));
+        ResourceLocation location = intern(formatPath(item, layer, overlay ? "overlay" : null));
+        if (found == null) {
+            // Past the limit the name is still interned. Only the lookup by item is lost.
+            if (textureCount >= TEXTURE_LIMIT) return location;
+            TEXTURES[i] = found = new Textures(item);
+            ++textureCount;
+        }
+        found.names[name] = location;
+        return location;
+    }
+
+    private static int dye(ItemArmor item, ItemStack stack) {
+        NBTTagCompound tag = stack.func_77978_p();
+        int base = (spread(stack) & (CACHE.length / WAYS - 1)) * WAYS, slot = -1;
+        for (int k = 0; k < WAYS; ++k) {
+            Entry entry = CACHE[base + k];
+            if (entry == null) {
+                if (slot < 0) slot = base + k;
+            } else if (entry.matches(stack, item, tag)) {
+                ++colorHits;
+                return entry.color;
+            } else {
+                ItemStack owner = entry.stackRef.get();
+                // A collected stack, or this stack with an older tag, gives up its place first.
+                if (owner == null || owner == stack) slot = base + k;
+            }
+        }
+        ++colorMisses;
         int color = item.func_82814_b(stack);
-        entry = new Entry(stack, item, stack.func_77978_p(), slot, base, overlay, color);
-        CACHE[index] = entry;
-        return entry;
+        if (slot < 0) slot = base + (victim++ & (WAYS - 1));
+        CACHE[slot] = new Entry(stack, item, tag, color);
+        return color;
     }
 
     static ResourceLocation resource(LayerArmorBase<?> layer, Entity entity, ItemStack stack, int slot, String type) {
@@ -152,8 +197,7 @@ final class Armor {
         if (raw == null || raw.getClass() != ItemArmor.class) return null;
         ItemArmor item = (ItemArmor) raw;
         int normalized = slot == 2 ? 2 : 1;
-        Entry entry = lookupOrCreate(stack, item, normalized);
-        ResourceLocation result = type == null ? entry.base : entry.overlay;
+        ResourceLocation result = texture(item, normalized, type != null);
         if (Vulkan.audit()) {
             String expected = formatPath(item, normalized, type);
             String forged = ForgeHooksClient.getArmorTexture(entity, stack, expected, normalized, type);
@@ -169,21 +213,14 @@ final class Armor {
             return item.func_82814_b(stack);
         }
         if (item.func_82812_d() != ItemArmor.ArmorMaterial.LEATHER) return -1;
-        int layer = item.field_77881_a == 2 ? 2 : 1;
-        int index = slotIndex(stack, layer);
-        Entry entry = CACHE[index];
-        int value;
-        if (entry != null && entry.matches(stack, item, layer)) {
-            ++colorHits;
-            value = entry.color;
-        } else {
-            entry = lookupOrCreate(stack, item, layer);
-            value = entry.color;
-        }
+        int value = dye(item, stack);
         if (Vulkan.audit() && value != item.func_82814_b(stack))
             throw new AssertionError("Armor dye color diverged");
         return value;
     }
+
+    static long colorMisses() { return colorMisses; }
+    static long resourceMisses() { return resourceMisses; }
 
     static void beginLayer(LayerArmorBase<?> layer, Entity entity,
                            float limbSwing, float limbSwingAmount, float ageInTicks,
@@ -337,6 +374,8 @@ final class Armor {
 
     static void clear() {
         Arrays.fill(CACHE, null);
+        Arrays.fill(TEXTURES, null);
+        textureCount = 0;
         LOCATIONS.clear();
         layerDepth = 0;
         layerActive = false;
@@ -346,10 +385,10 @@ final class Armor {
     }
 
     static void report() {
-        if (resourceHits + resourceMisses + colorHits + angleSkips != 0)
+        if (resourceHits + resourceMisses + colorHits + colorMisses + angleSkips != 0)
             System.out.println("[Native Terrain] armor cache hits=" + resourceHits + " misses=" + resourceMisses
-                    + " dyeHits=" + colorHits + " angleSkips=" + angleSkips
+                    + " dyeHits=" + colorHits + " dyeMisses=" + colorMisses + " angleSkips=" + angleSkips
                     + (angleAudit != 0 ? " auditedAngles=" + angleAudit : ""));
-        resourceHits = resourceMisses = colorHits = angleSkips = angleAudit = 0;
+        resourceHits = resourceMisses = colorHits = colorMisses = angleSkips = angleAudit = 0;
     }
 }
