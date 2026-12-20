@@ -1,0 +1,10 @@
+[
+  {
+    "modid": "nativeterrain",
+    "name": "Native Terrain",
+    "description": "Batches visible terrain on the client. Use F3 for statistics and F9 to switch drawing paths.",
+    "version": "0.1.0",
+    "mcversion": "1.8.9",
+    "authorList": ["Native Terrain contributors"]
+  }
+]

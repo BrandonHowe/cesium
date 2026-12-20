@@ -1,0 +1,241 @@
+#include "backend.hpp"
+#include "terrain_vulkan_Vulkan.h"
+#include <thread>
+
+namespace {
+using namespace terrain;
+std::unique_ptr<Renderer> instance;
+std::thread::id mainThread;
+
+Renderer &gpu() {
+    require(instance && std::this_thread::get_id() == mainThread, "Vulkan outside render thread");
+    return *instance;
+}
+void failure(JNIEnv *env, const std::exception &error) {
+    if (env->ExceptionCheck()) return;
+    auto type = env->FindClass("java/lang/IllegalStateException");
+    if (type) env->ThrowNew(type, (std::string("Vulkan failure: ") + error.what()).c_str());
+}
+template<class F> void call(JNIEnv *env, F fn) {
+    try { fn(); }
+    catch (const std::exception &e) { failure(env, e); }
+}
+void *direct(JNIEnv *env, jobject buffer, int64_t elements) {
+    require(buffer && elements >= 0 && env->GetDirectBufferCapacity(buffer) >= elements,
+            "Short or non-direct render buffer");
+    auto *ptr = env->GetDirectBufferAddress(buffer);
+    require(ptr, "Missing render buffer");
+    return ptr;
+}
+}
+namespace {
+struct StringView {
+    JNIEnv *env;
+    jstring string;
+    const char *value;
+    StringView(JNIEnv *e, jstring s) : env(e), string(s), value(s ? e->GetStringUTFChars(s, nullptr) : nullptr) {
+        require(value, "Missing shader string");
+    }
+    ~StringView() { env->ReleaseStringUTFChars(string, value); }
+};
+}
+
+#define JAVA(name) Java_terrain_vulkan_Vulkan_##name
+
+JNIEXPORT jstring JNICALL JAVA(open)(JNIEnv *env, jclass, jlong display, jlong window, jboolean vsync,
+                                   jboolean threaded, jboolean timing, jboolean swap, jboolean compact,
+                                   jboolean submit, jboolean hostMulti, jboolean tune, jboolean materials, jboolean cull) {
+    jstring result = nullptr;
+    call(env, [&] {
+        require(!instance, "Vulkan already initialized");
+        auto renderer = std::make_unique<Renderer>();
+        auto name = renderer->init(reinterpret_cast<Display *>(display), Window(window), vsync, swap, compact, hostMulti, materials, cull);
+        if (timing) renderer->enableTiming();
+        if (tune) renderer->tuneStreams();
+        if (threaded) renderer->startRecorder(submit);
+        result = env->NewStringUTF(name.c_str());
+        if (result) {
+            mainThread = std::this_thread::get_id();
+            instance = std::move(renderer);
+        }
+    });
+    return result;
+}
+JNIEXPORT void JNICALL JAVA(reconfigure)(JNIEnv *env, jclass, jlong display, jlong window, jboolean vsync) {
+    call(env, [&] { gpu().reconfigure(reinterpret_cast<Display *>(display), Window(window), vsync); });
+}
+JNIEXPORT void JNICALL JAVA(close)(JNIEnv *env, jclass) {
+    call(env, [] { gpu(); instance.reset(); });
+}
+JNIEXPORT void JNICALL JAVA(sky)(JNIEnv *env, jclass, jboolean start, jboolean reuse) {
+    call(env, [=] { gpu().sky(start, reuse); });
+}
+JNIEXPORT jlong JNICALL JAVA(terrainRestores)(JNIEnv *env, jclass) {
+    jlong result{};
+    call(env, [&] { result = jlong(gpu().terrainRestores()); });
+    return result;
+}
+JNIEXPORT void JNICALL JAVA(mark)(JNIEnv *env, jclass, jint id) {
+    call(env, [=] { gpu().mark(id); });
+}
+JNIEXPORT jstring JNICALL JAVA(timing)(JNIEnv *env, jclass, jboolean details) {
+    jstring result = nullptr;
+    call(env, [&] { result = env->NewStringUTF(gpu().timing(details).c_str()); });
+    return result;
+}
+JNIEXPORT void JNICALL JAVA(present)(JNIEnv *env, jclass, jboolean retain) {
+    call(env, [=] { gpu().present(retain); });
+}
+JNIEXPORT void JNICALL JAVA(drain)(JNIEnv *env, jclass) {
+    call(env, [] { gpu().drain(); });
+}
+JNIEXPORT void JNICALL JAVA(primaryTexture)(JNIEnv *env, jclass, jint id) {
+    call(env, [&] { gpu().setPrimary(id); });
+}
+JNIEXPORT void JNICALL JAVA(target)(JNIEnv *env, jclass, jint id, jint w, jint h, jboolean depth) {
+    call(env, [&] { gpu().selectTarget(id, w, h, depth); });
+}
+JNIEXPORT void JNICALL JAVA(compiler)(JNIEnv *env, jclass, jstring path) {
+    call(env, [&] { gpu().compiler(StringView(env, path).value); });
+}
+JNIEXPORT void JNICALL JAVA(compile)(JNIEnv *env, jclass, jint id, jstring vertex, jstring fragment,
+                                     jintArray uniforms, jintArray samplers) {
+    call(env, [&] {
+        require(uniforms && samplers && env->GetArrayLength(uniforms) == 26 && env->GetArrayLength(samplers) == 2,
+                "Invalid program interface");
+        GLint u[26], s[2];
+        env->GetIntArrayRegion(uniforms, 0, 26, u);
+        env->GetIntArrayRegion(samplers, 0, 2, s);
+        StringView v(env, vertex), f(env, fragment);
+        gpu().compile(id, v.value, f.value, u, s);
+    });
+}
+JNIEXPORT void JNICALL JAVA(program)(JNIEnv *env, jclass, jint id) {
+    call(env, [&] { gpu().useProgram(id); });
+}
+JNIEXPORT void JNICALL JAVA(releaseProgram)(JNIEnv *env, jclass, jint id) {
+    call(env, [&] { gpu().releaseProgram(id); });
+}
+JNIEXPORT void JNICALL JAVA(clear)(JNIEnv *env, jclass, jint mask) {
+    call(env, [&] { gpu().clear(mask); });
+}
+JNIEXPORT jboolean JNICALL JAVA(quads)(JNIEnv *env, jclass, jobject src, jint stride, jint count, jint mask) {
+    bool ok = false;
+    call(env, [&] {
+        auto *data = static_cast<const uint8_t *>(direct(env, src, int64_t(stride) * count));
+        ok = gpu().quads(data, stride, count, mask);
+    });
+    return ok;
+}
+JNIEXPORT void JNICALL JAVA(arrays)(JNIEnv *env, jclass, jint mode, jint first, jint count, jint mask) {
+    call(env, [&] { gpu().changes(mask); gpu().arrays(mode, first, count); });
+}
+JNIEXPORT void JNICALL JAVA(immediate)(JNIEnv *env, jclass, jint mode, jobject data, jint count, jint mask, jboolean colored) {
+    call(env, [&] {
+        gpu().changes(mask);
+        gpu().immediate(mode, static_cast<uint8_t *>(direct(env, data, int64_t(count) * 24)), count, colored);
+    });
+}
+JNIEXPORT void JNICALL JAVA(listBegin)(JNIEnv *env, jclass, jint id) {
+    call(env, [&] { gpu().listBegin(id); });
+}
+JNIEXPORT void JNICALL JAVA(listEnd)(JNIEnv *env, jclass) {
+    call(env, [] { gpu().listEnd(); });
+}
+JNIEXPORT void JNICALL JAVA(pose)(JNIEnv *env, jclass, jint id, jfloat x, jfloat y, jfloat z,
+                                   jfloat pitch, jfloat yaw, jfloat roll, jint texture, jint flags, jint mask) {
+    call(env, [&] {
+        auto &renderer = gpu();
+        renderer.changes(mask, texture, flags);
+        renderer.pose(id, x, y, z, pitch, yaw, roll);
+        renderer.changes(0);
+    });
+}
+JNIEXPORT jboolean JNICALL JAVA(replayPlate)(JNIEnv *env, jclass, jint dim, jint bright, jint texture,
+                                            jint half, jint y, jint mask) {
+    jboolean result = JNI_FALSE;
+    call(env, [&] {
+        gpu().changes(mask);
+        result = gpu().replayPlate(dim, bright, texture, half, y);
+    });
+    return result;
+}
+JNIEXPORT void JNICALL JAVA(listPlay)(JNIEnv *env, jclass, jint id, jint mask) {
+    call(env, [&] { gpu().changes(mask); gpu().listPlay(id); });
+}
+JNIEXPORT void JNICALL JAVA(listDelete)(JNIEnv *env, jclass, jint id, jint count) {
+    call(env, [&] { gpu().listDelete(id, count); });
+}
+JNIEXPORT void JNICALL JAVA(forgetBuffer)(JNIEnv *env, jclass, jint id) {
+    call(env, [&] { gpu().forgetBuffer(id); });
+}
+JNIEXPORT void JNICALL JAVA(forget)(JNIEnv *env, jclass, jint id) {
+    call(env, [&] { gpu().forget(id); });
+}
+JNIEXPORT void JNICALL JAVA(filters)(JNIEnv *env, jclass, jint min, jint mag, jboolean audit) {
+    call(env, [=] { gpu().filters(min, mag, audit); });
+}
+JNIEXPORT void JNICALL JAVA(resetSampler)(JNIEnv *env, jclass) {
+    call(env, [] { gpu().resetSampler(); });
+}
+JNIEXPORT void JNICALL JAVA(invalidate)(JNIEnv *env, jclass) {
+    call(env, [] {
+        GLint id{};
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &id);
+        gpu().forget(id);
+    });
+}
+JNIEXPORT void JNICALL JAVA(subImage)(JNIEnv *env, jclass, jint level, jint x, jint y, jint w, jint h,
+                                      jint format, jint type, jobject data, jint pos) {
+    call(env, [&] {
+        require(w >= 0 && h >= 0 && pos >= 0, "Negative texture region");
+        const auto *source = static_cast<const uint32_t *>(direct(env, data, pos + int64_t(w) * h));
+        gpu().subImage(level, x, y, w, h, format, type, source + pos);
+    });
+}
+JNIEXPORT void JNICALL JAVA(copyImage)(JNIEnv *env, jclass, jint level, jint dx, jint dy, jint x,
+                                       jint y, jint w, jint h) {
+    call(env, [&] { gpu().copyImage(level, dx, dy, x, y, w, h); });
+}
+JNIEXPORT void JNICALL JAVA(read)(JNIEnv *env, jclass, jint x, jint y, jint w, jint h, jint format, jobject out) {
+    call(env, [&] {
+        require(w > 0 && h > 0 && w <= 65536 && h <= 65536, "Bad Vulkan readback size");
+        gpu().read(x, y, w, h, format, static_cast<uint8_t *>(direct(env, out, int64_t(w) * h * 4)));
+    });
+}
+JNIEXPORT jboolean JNICALL JAVA(upload)(JNIEnv *env, jclass, jint id, jint capacity, jint offset,
+                                    jobject source, jint size, jint budget, jint coverage) {
+    jboolean result = JNI_FALSE;
+    call(env, [&] { result = gpu().upload(id, capacity, offset, direct(env, source, size), size, budget, coverage); });
+    return result;
+}
+JNIEXPORT void JNICALL JAVA(discard)(JNIEnv *env, jclass, jint id) {
+    call(env, [&] { gpu().discard(id); });
+}
+JNIEXPORT jint JNICALL JAVA(defaultTerrainMiB)(JNIEnv *env, jclass) {
+    jint result{};
+    call(env, [&] { result = jint(gpu().defaultTerrainMiB()); });
+    return result;
+}
+JNIEXPORT jboolean JNICALL JAVA(supportsLayers)(JNIEnv *env, jclass) {
+    jboolean result = JNI_FALSE;
+    call(env, [&] { result = gpu().supportsLayers(); });
+    return result;
+}
+JNIEXPORT void JNICALL JAVA(drawLayer)(JNIEnv *env, jclass, jobject data, jint words, jint mask) {
+    call(env, [&] {
+        require(words >= 7 && words <= 32768, "Invalid terrain layer length");
+        gpu().changes(mask);
+        gpu().layer(static_cast<const int32_t *>(direct(env, data, words)), words);
+    });
+}
+JNIEXPORT void JNICALL JAVA(drawPage)(JNIEnv *env, jclass, jint id, jintArray data, jint count, jint mask) {
+    call(env, [&] {
+        require(data && count > 0 && count <= 1024 && env->GetArrayLength(data) >= count * 2,
+                "Invalid Vulkan draw commands");
+        gpu().changes(mask);
+        std::array<jint, 2048> ranges;
+        env->GetIntArrayRegion(data, 0, count * 2, ranges.data());
+        if (!env->ExceptionCheck()) gpu().terrain(id, ranges.data(), count);
+    });
+}

@@ -1,0 +1,10 @@
+b0c2dd232b22751e873a2e08fe502d38a9a490c1b95a430226e40acef4f39db9 lwjgl-shaderc-3.3.6-natives-linux.jar https://repo.maven.apache.org/maven2/org/lwjgl/lwjgl-shaderc/3.3.6/lwjgl-shaderc-3.3.6-natives-linux.jar
+c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 shaderc-license.txt https://raw.githubusercontent.com/google/shaderc/caa54d9779d5605aca4e1a0c0c962a3d8f4aeb31/LICENSE
+4c2f770897d0cfda4d9a65bb4d6d6983dccfd57d4c7eb74ea5ded0762cbc0e75 lwjgl3-license.txt https://raw.githubusercontent.com/LWJGL/lwjgl3/3.3.6/LICENSE.md
+adb783e734e906d1f46db5df29991dbde84bdb0ceab502ac2febb44fe3c2b5f4 glslang-license.txt https://raw.githubusercontent.com/KhronosGroup/glslang/a0995c49ebcaca2c6d3b03efbabf74f3843decdb/LICENSE.txt
+cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 SPIRV-Tools-license.txt https://raw.githubusercontent.com/KhronosGroup/SPIRV-Tools/4d2f0b40bfe290dea6c6904dafdf7fd8328ba346/LICENSE
+ff04ae7e6a468587fe59434fee2e67c0e2a749b592c794b764ff80f30b94a084 SPIRV-Headers-license.txt https://raw.githubusercontent.com/KhronosGroup/SPIRV-Headers/3f17b2af6784bfa2c5aa5dbb8e0e74a607dd8b3b/LICENSE
+c22711d2692015db294de0fdac38f2479f6ca97de5f6727a875d8b02901b1f0f shaderc-shaderc.h https://raw.githubusercontent.com/google/shaderc/caa54d9779d5605aca4e1a0c0c962a3d8f4aeb31/libshaderc/include/shaderc/shaderc.h
+645d5d8c0bbc874e42be727d8bb3cb887408b39a7335e99f33bf1f923142dac8 shaderc-env.h https://raw.githubusercontent.com/google/shaderc/caa54d9779d5605aca4e1a0c0c962a3d8f4aeb31/libshaderc/include/shaderc/env.h
+9bb1c9db00ab812ced4b22bb813a8950ecb7c9cdf7a92135db0c71f0804b3d62 shaderc-visibility.h https://raw.githubusercontent.com/google/shaderc/caa54d9779d5605aca4e1a0c0c962a3d8f4aeb31/libshaderc/include/shaderc/visibility.h
+c379f95263f2a319de6805a68749b5bdf78ec885075bc504d6d2c1173c032941 shaderc-status.h https://raw.githubusercontent.com/google/shaderc/caa54d9779d5605aca4e1a0c0c962a3d8f4aeb31/libshaderc/include/shaderc/status.h

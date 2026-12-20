@@ -1,0 +1,12 @@
+# SHA-256  local name  source
+596512ad5f12f95d8a3170321543d4455d23b8fe649c68580c5f828fe74f6668 forge-1.8.9-11.15.1.2318-1.8.9-universal.jar https://maven.minecraftforge.net/net/minecraftforge/forge/1.8.9-11.15.1.2318-1.8.9/forge-1.8.9-11.15.1.2318-1.8.9-universal.jar
+57f402b626d16cc2705bf2a37add7adbb074f0ca3b3102fa6e23aa303dae682f launchwrapper-1.12.jar https://libraries.minecraft.net/net/minecraft/launchwrapper/1.12/launchwrapper-1.12.jar
+09d44e6adddaab9fd89ea3164c439f71c755769fa8d3a940352ab3d2003b98ff asm-all-5.0.3.jar https://repo.maven.apache.org/maven2/org/ow2/asm/asm-all/5.0.3/asm-all-5.0.3.jar
+ea6fdd37e68569a378fd149b0ab7cfede1de7fa3e794f4ed81f9018366fbdc51 mcp-1.8.9-srg.zip https://maven.minecraftforge.net/de/oceanlabs/mcp/mcp/1.8.9/mcp-1.8.9-srg.zip
+ab1c14547a8405cab6f05b82582a5c8c25ae86412d28fc3ee4d4cd40f0a0248f SpecialSource-1.8.5-shaded.jar https://repo.maven.apache.org/maven2/net/md-5/SpecialSource/1.8.5/SpecialSource-1.8.5-shaded.jar
+833e721817f70d1445eec13d8ce5a86e12af70efac5014356302e2bbc68b3fe2 lwjgl-2.9.4-nightly-20150209.jar https://libraries.minecraft.net/org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar
+14f0d96d1a56fb4f5c3b2233d00699525893fe5ce3dcf181e7de59120595d298 minecraft-1.8.9.jar https://launcher.mojang.com/v1/objects/3870888a6c3d349d3771a3e9d16c9bf5e076b908/client.jar
+8c36a80ea613d0b6b8040a17cf837c5bbe3677bc1b06a058a6c174fdb787ebbc guava-17.0.jar https://libraries.minecraft.net/com/google/guava/guava/17.0/guava-17.0.jar
+09351b5a03828f369cdcff76f4ed39e6a6fc20f24f046935d0b28ef5152f8ce4 log4j-api-2.17.2.jar https://repo.maven.apache.org/maven2/org/apache/logging/log4j/log4j-api/2.17.2/log4j-api-2.17.2.jar
+6b81d10754dadf184d386011486e6509c2cc0c3d33565ced4fb4402b9413d47d commons-lang3-3.3.2.jar https://libraries.minecraft.net/org/apache/commons/commons-lang3/3.3.2/commons-lang3-3.3.2.jar
+09adf7955baa6bddf57a4bdbf9a91cf690261314969b59a18085ece1e05eccf9 vecmath-1.5.2.jar https://libraries.minecraft.net/java3d/vecmath/1.5.2/vecmath-1.5.2.jar
