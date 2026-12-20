@@ -28,6 +28,7 @@ final class VulkanHooks implements Opcodes {
             + ";Lnet/minecraft/client/renderer/block/model/ItemCameraTransforms$TransformType;)L" + MODEL + ";";
     private static final String FB = "net/minecraft/client/shader/Framebuffer";
     private static final String TARGET = "terrain/vulkan/Vulkan";
+    private static final String ENTITY_LIGHT = "terrain/vulkan/EntityLight";
     private static final Set<String> CALLS = new HashSet<>(Arrays.asList(
             "glColor4f(FFFF)V", "glMatrixMode(I)V", "glEnable(I)V", "glDisable(I)V", "glDrawArrays(III)V", "glBegin(I)V", "glEnd()V", "glVertex3f(FFF)V", "glTexCoord2f(FF)V",
             "glNewList(II)V", "glEndList()V", "glCallList(I)V", "glDeleteLists(II)V",
@@ -119,7 +120,8 @@ final class VulkanHooks implements Opcodes {
         for (Object obj : type.methods) {
             MethodNode method = (MethodNode) obj;
             for (AbstractInsnNode n = method.instructions.getFirst(); n != null; n = n.getNext()) {
-                if (n instanceof MethodInsnNode && TARGET.equals(((MethodInsnNode) n).owner)) return false;
+                if (n instanceof MethodInsnNode && (TARGET.equals(((MethodInsnNode) n).owner)
+                        || ENTITY_LIGHT.equals(((MethodInsnNode) n).owner))) return false;
             }
         }
         boolean vertices = !Boolean.getBoolean("nativeterrain.noVertices");
@@ -315,7 +317,8 @@ final class VulkanHooks implements Opcodes {
                     MethodInsnNode call = (MethodInsnNode) n;
                     if ("net/minecraft/entity/Entity".equals(call.owner) && "func_70070_b".equals(call.name)
                             && "(F)I".equals(call.desc)) {
-                        method.instructions.set(n, new MethodInsnNode(INVOKESTATIC, TARGET, "playerLight",
+                        // EntityLight.eye serves stock entities and hands players to Vulkan.playerLight.
+                        method.instructions.set(n, new MethodInsnNode(INVOKESTATIC, ENTITY_LIGHT, "eye",
                                 "(Lnet/minecraft/entity/Entity;F)I", false));
                         changed = true;
                         continue;
@@ -357,7 +360,8 @@ final class VulkanHooks implements Opcodes {
                     if ("net/minecraft/entity/EntityLivingBase".equals(light.owner)
                             && "func_70013_c".equals(light.name) && "(F)F".equals(light.desc)) {
                         method.instructions.insertBefore(n, new VarInsnNode(ALOAD, 0));
-                        method.instructions.set(n, new MethodInsnNode(INVOKESTATIC, TARGET, "tintBrightness",
+                        // EntityLight.tint serves stock renderers and hands the rest to Vulkan.tintBrightness.
+                        method.instructions.set(n, new MethodInsnNode(INVOKESTATIC, ENTITY_LIGHT, "tint",
                                 "(Lnet/minecraft/entity/EntityLivingBase;FL" + type.name + ";)F", false));
                         changed = true;
                         continue;

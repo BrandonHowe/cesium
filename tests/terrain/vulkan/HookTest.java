@@ -26,7 +26,7 @@ public final class HookTest {
     private final Set<String> api = new HashSet<>();
     private final Set<String> covered = new HashSet<>();
     private int classes, calls, occupancyHooks, particles, shadows, layouts;
-    private int dirtyWrites, rebuildFilters, viewUpdates, eventHooks, hologramHooks;
+    private int dirtyWrites, rebuildFilters, viewUpdates, eventHooks, hologramHooks, lightHooks, frameHooks;
 
     private void inspect(String name, byte[] bytes) {
         String mapped = name.replace('/', '.');
@@ -64,6 +64,17 @@ public final class HookTest {
                 } else if ("terrain/vulkan/Holograms".equals(m.owner)) {
                     if (("render".equals(m.name) && name.endsWith("/RenderManager"))
                             || ("shouldRender".equals(m.name) && name.endsWith("/Render"))) hologramHooks++;
+                } else if ("terrain/vulkan/EntityLight".equals(m.owner)) {
+                    if (("eye".equals(m.name) && name.endsWith("/RenderManager")
+                            && "(Lnet/minecraft/entity/Entity;F)I".equals(m.desc))
+                            || ("tint".equals(m.name) && name.endsWith("/RendererLivingEntity")
+                            && "func_177092_a".equals(((MethodNode) o).name))) lightHooks++;
+                    else throw new AssertionError("Misplaced entity light hook in " + mapped);
+                } else if ("terrain/vulkan/Frames".equals(m.owner)) {
+                    if (!"holder".equals(m.name) || !name.endsWith("/RenderItemFrame")
+                            || !"func_82402_b".equals(((MethodNode) o).name))
+                        throw new AssertionError("Misplaced item frame holder in " + mapped);
+                    frameHooks++;
                 } else if ("terrain/vulkan/Vulkan".equals(m.owner)) {
                     if (!api.contains(m.name + m.desc))
                         throw new AssertionError("Invalid bridge " + m.name + m.desc);
@@ -111,6 +122,8 @@ public final class HookTest {
         terrain.launch.WatcherTest.run();
         Wave1ATest.run();
         EntityCullTest.run();
+        terrain.launch.Wave2CHookTest.run();
+        Wave2CTest.run();
         // A stock entity only formats its own name. A player and a villager
         // build theirs from a team or a profession and keep the game's path.
         if (!Names.stock(net.minecraft.entity.item.EntityArmorStand.class)
@@ -130,8 +143,11 @@ public final class HookTest {
         if (test.occupancyHooks != 1) throw new AssertionError("Entity index notification count " + test.occupancyHooks);
         if (test.eventHooks != 1) throw new AssertionError("EntityRenderer event latch hook count " + test.eventHooks);
         if (test.hologramHooks != 2) throw new AssertionError("Hologram hooks count " + test.hologramHooks);
+        // The brightness and eye light queries go through EntityLight, which hands players on to Vulkan.
+        if (test.lightHooks != 3) throw new AssertionError("Entity light hooks count " + test.lightHooks);
+        if (test.frameHooks != 1) throw new AssertionError("Item frame holder hooks count " + test.frameHooks);
         for (String name : Arrays.asList("start", "update", "destroy", "activeTexture", "beginSky", "endSky", "glBegin", "glDrawArrays", "glColor4f",
-                "tintBrightness", "clientRadius", "playerLight", "combinedLight", "armorArgs", "armorName", "armorColor", "beginArmorLayer", "endArmorLayer", "skipArmorAngles", "active", "audit", "auditWatcher", "formattedName", "uploadDraw", "nameplate", "endNameplate", "plainName", "crouched", "visiblePart", "labelWidth", "drawLabel", "modelPart", "itemView", "beginItem", "endItem", "beginModel", "endModel", "beginText", "endText", "flushText", "glCallList", "glMatrixMode", "matrixChanged", "glClear", "glReadPixels", "glGetTexImage", "glCopyTexSubImage2D",
+                "clientRadius", "combinedLight", "armorArgs", "armorName", "armorColor", "beginArmorLayer", "endArmorLayer", "skipArmorAngles", "active", "audit", "auditWatcher", "formattedName", "uploadDraw", "nameplate", "endNameplate", "plainName", "crouched", "visiblePart", "labelWidth", "drawLabel", "modelPart", "itemView", "beginItem", "endItem", "beginModel", "endModel", "beginText", "endText", "flushText", "glCallList", "glMatrixMode", "matrixChanged", "glClear", "glReadPixels", "glGetTexImage", "glCopyTexSubImage2D",
                 "samplerChanged", "setFilters", "glTexSubImage2D", "glNewList", "glDeleteLists", "vboChanged", "vboDeleted",
                 "useProgram", "deleteProgram", "screen", "bindFramebuffer", "unbindFramebuffer"))
             if (!test.covered.contains(name)) throw new AssertionError("Missing " + name);

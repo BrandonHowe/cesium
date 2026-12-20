@@ -1,24 +1,32 @@
 package terrain.vulkan;
 
 import java.lang.reflect.Field;
+import net.minecraft.client.renderer.entity.RenderPlayer;
 import net.minecraft.client.renderer.entity.RendererLivingEntity;
 import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.player.EntityPlayer;
 import net.minecraftforge.client.event.RenderLivingEvent;
+import net.minecraftforge.client.event.RenderPlayerEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.fml.common.eventhandler.Event;
 
 /**
- * Per-frame latch of Forge's RenderLivingEvent listener presence. Works on
- * both plain Forge and OptiFine M5 without touching any OptiFine classes, so
- * idle entity render hooks avoid allocating and posting event objects.
+ * Per-frame latch of Forge's RenderLivingEvent and RenderPlayerEvent listener
+ * presence. Works on both plain Forge and OptiFine M5 without touching any
+ * OptiFine classes, so idle entity render hooks avoid allocating and posting
+ * event objects. A listener registered for any parent class of an event is
+ * part of that event's own list, so one count covers the whole hierarchy.
  */
 public final class Events {
     public static final int LIVING_PRE = 0;
     public static final int LIVING_POST = 1;
     public static final int SPECIALS_PRE = 2;
     public static final int SPECIALS_POST = 3;
-    private static final int COUNT = 4;
-    private static final int ALL_IDLE = (1 << COUNT) - 1;
+    public static final int PLAYER_PRE = 4;
+    public static final int PLAYER_POST = 5;
+    private static final int COUNT = 6;
+    private static final int ALL_IDLE = (1 << 4) - 1;
+    private static final boolean PLAYERS = !Boolean.getBoolean("nativeterrain.noPlayerEventSkip");
 
     private static final Event[] PROTOTYPES = new Event[COUNT];
     private static final int BUS;
@@ -26,7 +34,7 @@ public final class Events {
 
     private static int idleMask;
     private static boolean latched;
-    private static long skipped, posted, auditChecks;
+    private static long skipped, posted, auditChecks, playerSkipped, playerPosted;
 
     static {
         int bus = -1;
@@ -40,6 +48,8 @@ public final class Events {
                 PROTOTYPES[LIVING_POST] = new RenderLivingEvent.Post<EntityLivingBase>(null, null, 0, 0, 0);
                 PROTOTYPES[SPECIALS_PRE] = new RenderLivingEvent.Specials.Pre<EntityLivingBase>(null, null, 0, 0, 0);
                 PROTOTYPES[SPECIALS_POST] = new RenderLivingEvent.Specials.Post<EntityLivingBase>(null, null, 0, 0, 0);
+                PROTOTYPES[PLAYER_PRE] = new RenderPlayerEvent.Pre(null, null, 0, 0, 0, 0);
+                PROTOTYPES[PLAYER_POST] = new RenderPlayerEvent.Post(null, null, 0, 0, 0, 0);
                 for (Event event : PROTOTYPES) event.getListenerList().getListeners(bus);
                 ready = true;
             } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
@@ -89,7 +99,7 @@ public final class Events {
     /** True when all four RenderLivingEvent listener lists have zero listeners. */
     public static boolean allLivingIdle() {
         if (!READY) return false;
-        boolean result = latched ? idleMask == ALL_IDLE
+        boolean result = latched ? (idleMask & ALL_IDLE) == ALL_IDLE
                 : (liveIdle(0) && liveIdle(1) && liveIdle(2) && liveIdle(3));
         if (Vulkan.audit()) {
             boolean live = liveIdle(0) && liveIdle(1) && liveIdle(2) && liveIdle(3);
@@ -144,10 +154,38 @@ public final class Events {
         return MinecraftForge.EVENT_BUS.post(new RenderLivingEvent.Specials.Post(entity, renderer, x, y, z));
     }
 
+    /**
+     * RenderPlayer.doRender posts one event before and one after every player.
+     * With no listener the post only allocates the event and walks an empty
+     * list, and an event nobody received cannot have been canceled.
+     */
+    public static boolean postPlayerPre(EntityPlayer player, RenderPlayer renderer, float partialTicks,
+                                        double x, double y, double z) {
+        if (PLAYERS && Vulkan.active() && idle(PLAYER_PRE)) {
+            ++playerSkipped;
+            return false;
+        }
+        ++playerPosted;
+        return MinecraftForge.EVENT_BUS.post(new RenderPlayerEvent.Pre(player, renderer, partialTicks, x, y, z));
+    }
+
+    public static boolean postPlayerPost(EntityPlayer player, RenderPlayer renderer, float partialTicks,
+                                         double x, double y, double z) {
+        if (PLAYERS && Vulkan.active() && idle(PLAYER_POST)) {
+            ++playerSkipped;
+            return false;
+        }
+        ++playerPosted;
+        return MinecraftForge.EVENT_BUS.post(new RenderPlayerEvent.Post(player, renderer, partialTicks, x, y, z));
+    }
+
+    static long playerSkipped() { return playerSkipped; }
+
     static void report() {
-        if (skipped + posted + auditChecks != 0)
+        if (skipped + posted + auditChecks + playerSkipped + playerPosted != 0)
             System.out.println("[Native Terrain] Forge events idle=" + skipped + " posted=" + posted
+                    + " player idle=" + playerSkipped + " posted=" + playerPosted
                     + (auditChecks != 0 ? " audited=" + auditChecks : ""));
-        skipped = posted = auditChecks = 0;
+        skipped = posted = auditChecks = playerSkipped = playerPosted = 0;
     }
 }
