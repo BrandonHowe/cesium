@@ -187,9 +187,12 @@ final class Lobby {
     // be in flight. The next reference captures check the rebuilt names.
     void evictLabels(int round) {
         try {
+            Field limitField = Class.forName("terrain.vulkan.Labels").getDeclaredField("LIMIT");
+            limitField.setAccessible(true);
+            int limit = Math.max(512, limitField.getInt(null));
             Method width = Class.forName("terrain.vulkan.Vulkan").getMethod(
                     "labelWidth", net.minecraft.client.gui.FontRenderer.class, String.class);
-            for (int i = 0; i < 512; ++i)
+            for (int i = 0; i < limit; ++i)
                 width.invoke(null, Minecraft.func_71410_x().field_71466_p, "Name " + round + "/" + i);
         } catch (ReflectiveOperationException e) {
             throw new AssertionError(e);
