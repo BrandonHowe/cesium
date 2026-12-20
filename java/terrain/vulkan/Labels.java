@@ -1,7 +1,9 @@
 package terrain.vulkan;
 
 import java.nio.FloatBuffer;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.Map;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.renderer.GlStateManager;
@@ -14,17 +16,32 @@ import org.lwjgl.opengl.GL11;
  * depth state for each pass. Only the glyph vertices survive across frames.
  */
 final class Labels {
-    private static final int LIMIT = 512, FIRST = -1048576, ATLASES = 4, STRIDE = ATLASES * 2;
+    static final int LIMIT = 2048;
+    private static final int NEGATIVE_LIMIT = 512;
+    private static final int FIRST = -1048576, ATLASES = 4, STRIDE = ATLASES * 2;
     private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noLabels");
     private static final boolean TRACE = Boolean.getBoolean("nativeterrain.traceLabels");
-    private static final LinkedHashMap<String, Label> cache = new LinkedHashMap<>(128, .75f, true);
+    private static final boolean COMBINE = !Boolean.getBoolean("nativeterrain.separateLabels");
+    private static final boolean[] FORMAT_OK = new boolean[128];
+    static final Label UNCACHEABLE = new Label();
+
+    static {
+        String allowed = "0123456789abcdeflorABCDEFLOR";
+        for (int i = 0; i < allowed.length(); ++i) FORMAT_OK[allowed.charAt(i)] = true;
+    }
+
+    private static final LinkedHashMap<String, Label> cache = new LinkedHashMap<>(256, .75f, true);
     private static final FloatBuffer color = BufferUtils.createFloatBuffer(16);
     private static int hits, misses;
+    private static long combined;
+    private static int generation, nextSlot, validCount, negativeCount;
     private static Run recording;
     static boolean reference;
     private static FontRenderer source;
+    private static String lastText;
+    private static Label lastLabel;
 
-    private static final class Run {
+    static final class Run {
         int x, y, end, draws;
         final int[] texture = new int[ATLASES];
         float red, green, blue, alpha;
@@ -33,69 +50,196 @@ final class Labels {
         Run(int id) { this.id = id; }
     }
 
-    private static final class Label {
+    static final class Label {
         final int width;
         final Run dim, bright;
+        final int generation;
+        boolean valid;
 
-        Label(int width, int id) {
+        private Label() {
+            width = -1;
+            dim = null;
+            bright = null;
+            generation = -1;
+            valid = false;
+        }
+
+        Label(int width, int id, int generation) {
             this.width = width;
-            dim = new Run(id);
-            bright = new Run(id + ATLASES);
+            this.dim = new Run(id);
+            this.bright = new Run(id + ATLASES);
+            this.generation = generation;
+            this.valid = true;
         }
     }
 
-    private static boolean stable(String text) {
-        for (int i = 0; i < text.length(); ++i) {
+    static boolean stable(String text) {
+        int len = text.length();
+        for (int i = 0; i < len; ++i) {
             char c = text.charAt(i);
             if (c == '\u00a7') {
-                if (++i == text.length()) return false;
+                if (++i == len) return false;
                 // Exclude random glyphs, lines and any unknown format code.
-                if ("0123456789abcdeflor".indexOf(Character.toLowerCase(text.charAt(i))) < 0) return false;
-            } else if (Character.isISOControl(c)) return false;
+                char code = text.charAt(i);
+                if (code >= 128 || !FORMAT_OK[code]) return false;
+            } else if (c <= 0x1F || (c >= 0x7F && c <= 0x9F)) {
+                return false;
+            }
         }
         return true;
     }
 
-    private static Label get(FontRenderer font, String text) {
-        if (DISABLED || text == null || text.isEmpty() || text.length() > 96
-                || font.getClass() != FontRenderer.class || font.func_82883_a() || font.func_78260_a()
-                || font != Minecraft.func_71410_x().field_71466_p) return null;
+    private static boolean validFont(FontRenderer font) {
+        Minecraft mc = Minecraft.func_71410_x();
+        return font != null && mc != null && font == mc.field_71466_p
+                && font.getClass() == FontRenderer.class && !font.func_82883_a() && !font.func_78260_a();
+    }
+
+    static Label get(FontRenderer font, String text) {
+        if (DISABLED || text == null || text.isEmpty() || text.length() > 96 || !validFont(font)) return null;
         if (font != source) {
             clear();
             source = font;
         }
+        return resolve(text, font, -1);
+    }
+
+    /** Core cache lookup/insert shared with unit tests (forcedWidth >= 0 bypasses FontRenderer). */
+    static Label resolve(String text, FontRenderer font, int forcedWidth) {
+        if (text == lastText) return lastLabel == UNCACHEABLE ? null : lastLabel;
         Label label = cache.get(text);
-        if (label != null) return label;
-        if (!stable(text)) return null;
-        int width = font.func_78256_a(text);
-        if (width <= 0) return null;
-        int id = FIRST + STRIDE * cache.size();
-        if (cache.size() == LIMIT) {
-            Label old = cache.remove(cache.keySet().iterator().next());
-            id = old.dim.id;
-            Vulkan.releaseLabels(id, STRIDE);
+        if (label != null) {
+            lastText = text;
+            lastLabel = label;
+            return label == UNCACHEABLE ? null : label;
         }
-        label = new Label(width, id);
+        if (!stable(text)) {
+            cacheNegative(text);
+            lastText = text;
+            lastLabel = UNCACHEABLE;
+            return null;
+        }
+        int width = font != null ? font.func_78256_a(text) : forcedWidth;
+        if (width <= 0) return null;
+        int id;
+        if (nextSlot < LIMIT) {
+            id = FIRST + STRIDE * nextSlot++;
+        } else {
+            Label old = evictOldestValid();
+            id = old.dim.id;
+            if (Vulkan.active()) Vulkan.releaseLabels(id, STRIDE);
+        }
+        label = new Label(width, id, generation);
         cache.put(text, label);
+        ++validCount;
+        lastText = text;
+        lastLabel = label;
         return label;
     }
+
+    private static void cacheNegative(String text) {
+        if (negativeCount >= NEGATIVE_LIMIT) {
+            Iterator<Map.Entry<String, Label>> it = cache.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, Label> entry = it.next();
+                if (entry.getValue() == UNCACHEABLE) {
+                    it.remove();
+                    --negativeCount;
+                    if (lastText == entry.getKey()) {
+                        lastText = null;
+                        lastLabel = null;
+                    }
+                    break;
+                }
+            }
+        }
+        cache.put(text, UNCACHEABLE);
+        ++negativeCount;
+    }
+
+    private static Label evictOldestValid() {
+        Iterator<Map.Entry<String, Label>> it = cache.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Label> entry = it.next();
+            Label value = entry.getValue();
+            if (value != UNCACHEABLE) {
+                it.remove();
+                --validCount;
+                value.valid = false;
+                if (lastLabel == value || lastText == entry.getKey()) {
+                    lastText = null;
+                    lastLabel = null;
+                }
+                return value;
+            }
+        }
+        throw new IllegalStateException("Expected a valid label entry to evict");
+    }
+
+    /** Look up an already-cached valid label without populating on miss. */
+    static Label findCached(FontRenderer font, String text) {
+        if (DISABLED || text == null || text.isEmpty() || text.length() > 96
+                || font != source || !validFont(font)) return null;
+        if (text == lastText) return lastLabel == UNCACHEABLE ? null : lastLabel;
+        Label label = cache.get(text);
+        if (label == null) return null;
+        lastText = text;
+        lastLabel = label;
+        return label == UNCACHEABLE ? null : label;
+    }
+
+    static boolean isCurrent(Label label) {
+        return label == UNCACHEABLE || (label != null && label.valid && label.generation == generation);
+    }
+
+    static boolean isValid(FontRenderer font, Label label) {
+        return !DISABLED && label != null && label != UNCACHEABLE && label.valid
+                && label.generation == generation && font == source && validFont(font);
+    }
+
+    static Label peek(String text) {
+        if (DISABLED || source == null || text == null) return null;
+        return cache.get(text);
+    }
+
+    static void prime(String text, Label label) {
+        if (source != null && text != null && isCurrent(label)) {
+            lastText = text;
+            lastLabel = label;
+        }
+    }
+
+    static boolean isCachedNegative(String text) {
+        return cache.get(text) == UNCACHEABLE;
+    }
+
+    static int validCount() { return validCount; }
+    static int negativeCount() { return negativeCount; }
 
     static int width(FontRenderer font, String text) {
         Label label = get(font, text);
         return label == null ? font.func_78256_a(text) : label.width;
     }
 
-    private static final boolean COMBINE = !Boolean.getBoolean("nativeterrain.separateLabels");
-    private static long combined;
+    static boolean canReplayPlate(Label label, int half, int y) {
+        if (!COMBINE || label == null || label == UNCACHEABLE) return false;
+        Run a = label.dim, b = label.bright;
+        return a.draws == 1 && b.draws == 1 && a.texture[0] == b.texture[0]
+                && a.x == -half && b.x == -half && a.y == y && b.y == y;
+    }
+
+    static boolean replayPlate(Label label, int half, int y) {
+        if (!canReplayPlate(label, half, y)) return false;
+        Run a = label.dim, b = label.bright;
+        if (!Vulkan.plate(a.id, b.id, a.texture[0], half, y)) return false;
+        ++combined;
+        return true;
+    }
 
     static boolean nameplate(FontRenderer font, String text, int half, int y) {
         if (!COMBINE) return false;
         Label label = get(font, text);
-        if (label == null) return false;
-        Run a = label.dim, b = label.bright;
-        if (a.draws != 1 || b.draws != 1 || a.texture[0] != b.texture[0] || a.x != -half || b.x != -half
-                || a.y != y || b.y != y || !Vulkan.plate(a.id, b.id, a.texture[0], half, y)) return false;
-        ++combined;
+        if (!replayPlate(label, half, y)) return false;
         if (Vulkan.audit()) {
             reference = true;
             return false;
@@ -104,14 +248,14 @@ final class Labels {
         GlStateManager.func_179117_G();
         GlStateManager.func_179098_w();
         GlStateManager.func_179141_d();
-        GlStateManager.func_179144_i(b.texture[0]);
+        GlStateManager.func_179144_i(label.bright.texture[0]);
         GlStateManager.func_179126_j();
         GlStateManager.func_179132_a(true);
         return true;
     }
 
     static int draw(FontRenderer font, String text, int x, int y, int tint) {
-        if (reference) return font.func_78276_b(text, x, y, tint);
+        if (reference || Holograms.auditing) return font.func_78276_b(text, x, y, tint);
         Label label = get(font, text);
         if (label == null || (tint != 0x20ffffff && tint != -1)) return font.func_78276_b(text, x, y, tint);
         Run run = tint == -1 ? label.bright : label.dim;
@@ -169,11 +313,18 @@ final class Labels {
     }
 
     static void clear() {
-        if (!cache.isEmpty()) Vulkan.releaseLabels(FIRST, cache.size() * STRIDE);
+        if (nextSlot > 0 && Vulkan.active()) Vulkan.releaseLabels(FIRST, nextSlot * STRIDE);
         if (TRACE && (hits > 0 || combined > 0))
             System.out.println("[TerrainVK] label meshes=" + misses + " reused=" + hits + " combined=" + combined);
+        for (Label label : cache.values()) {
+            if (label != UNCACHEABLE) label.valid = false;
+        }
         hits = misses = 0;
         combined = 0;
+        nextSlot = validCount = negativeCount = 0;
+        ++generation;
+        lastText = null;
+        lastLabel = null;
         cache.clear();
         source = null;
     }

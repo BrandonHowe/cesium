@@ -19,7 +19,8 @@ final class Names {
     };
     private static final Names[] slots = new Names[1024];
     private static long hits, bypasses;
-    private final String name, formatted;
+    final String name, formatted;
+    Labels.Label label;
 
     private Names(String name, String formatted) {
         this.name = name;
@@ -44,19 +45,19 @@ final class Names {
         }
     }
 
-    static String get(EntityLivingBase entity) {
+    static Names entry(EntityLivingBase entity) {
         if (!ENABLED || !STOCK.get(entity.getClass())) {
             ++bypasses;
-            return entity.func_145748_c_().func_150254_d();
+            return null;
         }
         String name = entity.func_70005_c_();
-        if (name == null) return entity.func_145748_c_().func_150254_d();
+        if (name == null) return null;
         int index = entity.func_145782_y() & (slots.length - 1);
         Names cached = slots[index];
         // The watcher returns the same string until the name is replaced. A
         // collision or an equal new string only rebuilds the short text.
         if (cached == null || cached.name != name) {
-            cached = new Names(name, name + "§r");
+            cached = new Names(name, name + "\u00a7r");
             slots[index] = cached;
         }
         if (Vulkan.audit()) {
@@ -64,6 +65,15 @@ final class Names {
                 throw new AssertionError("Entity name diverged from the game");
             ++hits;
         }
+        return cached;
+    }
+
+    static String get(EntityLivingBase entity) {
+        Names cached = entry(entity);
+        if (cached == null) return entity.func_145748_c_().func_150254_d();
+        if (cached.label == null || !Labels.isCurrent(cached.label))
+            cached.label = Labels.peek(cached.formatted);
+        if (cached.label != null) Labels.prime(cached.formatted, cached.label);
         return cached.formatted;
     }
 

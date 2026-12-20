@@ -25,7 +25,8 @@ final class PlayerNames {
     private static final MethodHandle BEFORE = accessor("getPrefixes", Collection.class);
     private static final MethodHandle AFTER = accessor("getSuffixes", Collection.class);
     private static long hits, bypasses;
-    private final String display, prefix, suffix, formatted;
+    final String display, prefix, suffix, formatted;
+    Labels.Label label;
 
     private PlayerNames(String display, String prefix, String suffix, String formatted) {
         this.display = display;
@@ -83,6 +84,9 @@ final class PlayerNames {
             if (Vulkan.audit() && !cached.formatted.equals(original(entity)))
                 throw new AssertionError("Player name diverged from Forge");
         }
+        if (cached.label == null || !Labels.isCurrent(cached.label))
+            cached.label = Labels.peek(cached.formatted);
+        if (cached.label != null) Labels.prime(cached.formatted, cached.label);
         return cached.formatted;
     }
 

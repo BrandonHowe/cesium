@@ -128,6 +128,8 @@ final class VulkanHooks implements Opcodes {
         boolean changed = false;
         boolean minecraft = "net/minecraft/client/Minecraft".equals(type.name);
         boolean armor = "net/minecraft/client/renderer/entity/layers/LayerArmorBase".equals(type.name);
+        boolean armorCache = !Boolean.getBoolean("nativeterrain.noArmorCache");
+        boolean biped = armorCache && "net/minecraft/client/model/ModelBiped".equals(type.name);
         boolean living = "net/minecraft/client/renderer/entity/RendererLivingEntity".equals(type.name);
         boolean simpleTint = living && constantTint(type);
         boolean playerLight = "net/minecraft/client/renderer/entity/RenderManager".equals(type.name)
@@ -176,6 +178,24 @@ final class VulkanHooks implements Opcodes {
                 body.add(normal);
                 body.add(new FrameNode(F_SAME, 0, null, 0, null));
                 method.instructions.insert(body);
+                changed = true;
+            }
+            if (armor && armorCache && "func_177141_a".equals(method.name)
+                    && "(Lnet/minecraft/entity/EntityLivingBase;FFFFFFF)V".equals(method.desc)
+                    && (method.access & ACC_STATIC) == 0) {
+                armorLayer(method);
+                changed = true;
+            }
+            if (armor && armorCache && "getArmorResource".equals(method.name)
+                    && "(Lnet/minecraft/entity/Entity;Lnet/minecraft/item/ItemStack;ILjava/lang/String;)Lnet/minecraft/util/ResourceLocation;".equals(method.desc)
+                    && (method.access & ACC_STATIC) == 0) {
+                armorResource(method);
+                changed = true;
+            }
+            if (biped && "func_78087_a".equals(method.name)
+                    && "(FFFFFFLnet/minecraft/entity/Entity;)V".equals(method.desc)
+                    && (method.access & ACC_STATIC) == 0) {
+                bipedAngles(method);
                 changed = true;
             }
             if (living && "func_177067_a".equals(method.name)) changed |= displayName(method);
@@ -275,6 +295,16 @@ final class VulkanHooks implements Opcodes {
                         method.instructions.set(n, new MethodInsnNode(INVOKESTATIC, TARGET, "screen",
                                 "(L" + FB + ";II)V", false));
                         changed = true;
+                    }
+                }
+                if (armor && armorCache && "func_177182_a".equals(method.name) && n.getOpcode() == INVOKEVIRTUAL) {
+                    MethodInsnNode call = (MethodInsnNode) n;
+                    if ("net/minecraft/item/ItemArmor".equals(call.owner) && "func_82814_b".equals(call.name)
+                            && "(Lnet/minecraft/item/ItemStack;)I".equals(call.desc)) {
+                        method.instructions.set(n, new MethodInsnNode(INVOKESTATIC, TARGET, "armorColor",
+                                "(Lnet/minecraft/item/ItemArmor;Lnet/minecraft/item/ItemStack;)I", false));
+                        changed = true;
+                        continue;
                     }
                 }
                 if (playerLight && n.getOpcode() == INVOKEVIRTUAL) {
@@ -625,6 +655,65 @@ final class VulkanHooks implements Opcodes {
         hook.add(new VarInsnNode(ALOAD, 3));
         hook.add(new MethodInsnNode(INVOKESTATIC, TARGET, "beginItem",
                 "(Lnet/minecraft/client/resources/model/IBakedModel;ILnet/minecraft/item/ItemStack;)Z", false));
+        hook.add(new JumpInsnNode(IFEQ, original));
+        hook.add(new InsnNode(RETURN));
+        hook.add(original);
+        hook.add(new FrameNode(F_SAME, 0, null, 0, null));
+        method.instructions.insert(hook);
+    }
+
+    private static void armorLayer(MethodNode method) {
+        for (AbstractInsnNode n : method.instructions.toArray())
+            if (n.getOpcode() == RETURN || n.getOpcode() == ATHROW)
+                method.instructions.insertBefore(n, new MethodInsnNode(INVOKESTATIC, TARGET, "endArmorLayer", "()V", false));
+        InsnList hook = new InsnList();
+        hook.add(new VarInsnNode(ALOAD, 0));
+        hook.add(new VarInsnNode(ALOAD, 1));
+        hook.add(new VarInsnNode(FLOAD, 2));
+        hook.add(new VarInsnNode(FLOAD, 3));
+        hook.add(new VarInsnNode(FLOAD, 5));
+        hook.add(new VarInsnNode(FLOAD, 6));
+        hook.add(new VarInsnNode(FLOAD, 7));
+        hook.add(new VarInsnNode(FLOAD, 8));
+        hook.add(new MethodInsnNode(INVOKESTATIC, TARGET, "beginArmorLayer",
+                "(Lnet/minecraft/client/renderer/entity/layers/LayerArmorBase;Lnet/minecraft/entity/Entity;FFFFFF)V",
+                false));
+        method.instructions.insert(hook);
+    }
+
+    private static void armorResource(MethodNode method) {
+        LabelNode original = new LabelNode();
+        InsnList hook = new InsnList();
+        hook.add(new VarInsnNode(ALOAD, 0));
+        hook.add(new VarInsnNode(ALOAD, 1));
+        hook.add(new VarInsnNode(ALOAD, 2));
+        hook.add(new VarInsnNode(ILOAD, 3));
+        hook.add(new VarInsnNode(ALOAD, 4));
+        hook.add(new MethodInsnNode(INVOKESTATIC, TARGET, "armorResource",
+                "(Lnet/minecraft/client/renderer/entity/layers/LayerArmorBase;Lnet/minecraft/entity/Entity;Lnet/minecraft/item/ItemStack;ILjava/lang/String;)Lnet/minecraft/util/ResourceLocation;",
+                false));
+        hook.add(new InsnNode(DUP));
+        hook.add(new JumpInsnNode(IFNULL, original));
+        hook.add(new InsnNode(ARETURN));
+        hook.add(original);
+        hook.add(new FrameNode(F_SAME1, 0, null, 1, new Object[]{"net/minecraft/util/ResourceLocation"}));
+        hook.add(new InsnNode(POP));
+        method.instructions.insert(hook);
+    }
+
+    private static void bipedAngles(MethodNode method) {
+        LabelNode original = new LabelNode();
+        InsnList hook = new InsnList();
+        hook.add(new VarInsnNode(ALOAD, 0));
+        hook.add(new VarInsnNode(FLOAD, 1));
+        hook.add(new VarInsnNode(FLOAD, 2));
+        hook.add(new VarInsnNode(FLOAD, 3));
+        hook.add(new VarInsnNode(FLOAD, 4));
+        hook.add(new VarInsnNode(FLOAD, 5));
+        hook.add(new VarInsnNode(FLOAD, 6));
+        hook.add(new VarInsnNode(ALOAD, 7));
+        hook.add(new MethodInsnNode(INVOKESTATIC, TARGET, "skipArmorAngles",
+                "(Lnet/minecraft/client/model/ModelBiped;FFFFFFLnet/minecraft/entity/Entity;)Z", false));
         hook.add(new JumpInsnNode(IFEQ, original));
         hook.add(new InsnNode(RETURN));
         hook.add(original);
