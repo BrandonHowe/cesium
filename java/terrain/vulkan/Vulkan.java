@@ -59,7 +59,7 @@ public final class Vulkan {
     // Values written by this thread since the preceding draw. Invalidated
     // on a full state change and never carried over to a later model.
     private static int bound, light, white;
-    public static void changed() { dirty = -1; activeUnit = -1; bound = light = white = 0; }
+    public static void changed() { dirty = -1; activeUnit = -1; bound = light = white = 0; Tiles.invalidateLighting(); }
     // The model matrix is supplied per object, but consecutive glint passes
     // also change the texture matrix without switching back to model view.
     private static int matrixMode = GL11.GL_MODELVIEW;
@@ -124,7 +124,7 @@ public final class Vulkan {
         resetSampler();
         dirty |= 16 | 4096; // The same object can be sampled on both units.
     }
-    public static void lightingChanged() { dirty |= 32 | (32 << 10); }
+    public static void lightingChanged() { dirty |= 32 | (32 << 10); Tiles.invalidateLighting(); }
     public static void alphaChanged() { dirty |= 64 | (64 << 10); }
     public static void depthChanged() { dirty |= 128 | (128 << 10); }
     public static void blendChanged() { dirty |= 256 | (256 << 10); }
@@ -133,7 +133,7 @@ public final class Vulkan {
         switch (cap) {
             case GL11.GL_CULL_FACE: dirty |= 8; break;
             case GL11.GL_TEXTURE_2D: textureChanged(); break;
-            case GL11.GL_LIGHTING: dirty |= 32; break;
+            case GL11.GL_LIGHTING: dirty |= 32; Tiles.invalidateLighting(); break;
             case GL11.GL_LIGHT0: case GL11.GL_LIGHT1: lightingChanged(); break;
             case GL11.GL_ALPHA_TEST: dirty |= 64; break;
             case GL11.GL_DEPTH_TEST: dirty |= 128; break;
@@ -158,6 +158,7 @@ public final class Vulkan {
     public static boolean active() { return owner != null && owner == Thread.currentThread(); }
     public static boolean audit() { return active() && AUDIT; }
     public static boolean direct() { return active() && !AUDIT; }
+    static int frameCount() { return frames; }
     private static final boolean TIMING = Boolean.getBoolean("nativeterrain.timings");
     private static final boolean NO_FBO = Boolean.getBoolean("nativeterrain.noFramebuffers");
     private static int primary, boundTarget;
@@ -258,6 +259,7 @@ public final class Vulkan {
         try {
             lastVisual = null;
             Events.beginFrame();
+            Tiles.invalidateLighting();
             long nextWindow = display.handle();
             boolean vsync = Minecraft.func_71410_x().field_71474_y.field_74352_v;
             if (nextWindow != window || synchronizedDisplay != vsync) {
@@ -292,10 +294,14 @@ public final class Vulkan {
             Events.report();
             Holograms.report();
             Armor.report();
+            Tiles.report();
+            Signs.report();
+            Skulls.report();
         }
         if (active()) {
             clearItems();
             lastVisual = null;
+            Tiles.invalidateLighting();
             owner = null;
             close();
             System.out.println("[Native Terrain] Vulkan closed after " + frames + " frames");
@@ -572,6 +578,9 @@ public final class Vulkan {
         PlayerNames.clear();
         Holograms.clear();
         Armor.clear();
+        Signs.clear();
+        Skulls.clear();
+        Tiles.clear();
     }
     static void recordItem(int id, int mode, int count) {
         listBegin(id);
@@ -589,7 +598,7 @@ public final class Vulkan {
     private static long plainUploads, litUploads;
 
     public static boolean uploadDraw(WorldRenderer w) {
-        if (!active() || presenting || referenceDraw || Labels.reference || Holograms.auditing
+        if (!active() || presenting || referenceDraw || Labels.reference || Signs.reference || Holograms.auditing
                 || ItemMeshes.recording() || ModelMeshes.busy()
                 || w.getClass() != WorldRenderer.class || w.func_178979_i() != GL11.GL_QUADS) return false;
         VertexFormat f = w.func_178973_g();
@@ -624,7 +633,7 @@ public final class Vulkan {
     private static native boolean quads(ByteBuffer src, int stride, int count, int mask);
     public static void glDrawArrays(int mode, int first, int count) {
         if (referenceUpload) referenceUpload = false;
-        else if (active() && !presenting && !referenceDraw && !Labels.reference && !Holograms.auditing
+        else if (active() && !presenting && !referenceDraw && !Labels.reference && !Signs.reference && !Holograms.auditing
                 && !ModelMeshes.draw(mode, first, count) && !ItemMeshes.draw(mode, first, count))
             arrays(mode, first, count, state());
         if (!active() || (AUDIT && !optimizedDraw)) GL11.glDrawArrays(mode, first, count);
@@ -681,9 +690,10 @@ public final class Vulkan {
     public static void flushText() {
         if (!text || strip.position() == 0 || !active()) return;
         int id = Labels.capture();
+        if (id == 0) id = Signs.capture();
         if (id != 0) listBegin(id);
         try {
-            if (!Labels.reference && !Holograms.auditing)
+            if (!Labels.reference && !Signs.reference && !Holograms.auditing)
                 immediate(GL11.GL_QUADS, strip, strip.position() / IMMEDIATE_BYTES, id != 0 ? 0 : state(), true);
         } finally {
             if (id != 0) listEnd();
@@ -773,6 +783,7 @@ public final class Vulkan {
                 primary = 0;
                 primaryTexture(0);
             }
+            Signs.onTextureDeleted(id);
             forget(id);
         }
         GL11.glDeleteTextures(id);
