@@ -2,8 +2,9 @@
 #include "vert.inc"
 #include "packed_vert.inc"
 #include "frag.inc"
-#include "model_vert.inc"
-#include "model_frag.inc"
+#include "entity_vert.inc"
+#include "entity_frag.inc"
+#include "entity_fixed_frag.inc"
 #include "clear_vert.inc"
 #include "clear_frag.inc"
 
@@ -20,6 +21,7 @@ void Renderer::createPipelines() {
     shader(fragCode, sizeof(fragCode), &fragment);
     shader(clear_vertCode, sizeof(clear_vertCode), &clearVertex);
     shader(clear_fragCode, sizeof(clear_fragCode), &clearFragment);
+
     auto layout = [&](VkDescriptorType type, VkShaderStageFlags stages, VkDescriptorSetLayout *out) {
         VkDescriptorSetLayoutBinding bindings[] = {
             {0, type, 1, stages, nullptr},
@@ -33,13 +35,41 @@ void Renderer::createPipelines() {
     layout(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
            &uniformLayout);
     layout(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT, &textureLayout);
-    if (materialTable) {
-        shader(model_vertCode, sizeof(model_vertCode), &modelVertex);
-        shader(model_fragCode, sizeof(model_fragCode), &modelFragment);
-        VkDescriptorSetLayoutBinding entries{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MATERIALS,
-                                               VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-        VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-        VkDescriptorSetLayoutBindingFlagsCreateInfo extra{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+
+    // Fixed-function terrain, post-processing, clear, and fallback pipeline layout.
+    VkDescriptorSetLayout fixedSets[] = {uniformLayout, textureLayout, textureLayout};
+    VkPushConstantRange fill{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float) * 4};
+    VkPipelineLayoutCreateInfo spec{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    spec.pushConstantRangeCount = 1;
+    spec.pPushConstantRanges = &fill;
+    spec.setLayoutCount = 3;
+    spec.pSetLayouts = fixedSets;
+    VK(vkCreatePipelineLayout(device, &spec, nullptr, &pipelineLayout));
+
+    if (entityReady) {
+        shader(entity_vertCode, sizeof(entity_vertCode), &entityVertex);
+        if (runtimeMaterialArray) shader(entity_fragCode, sizeof(entity_fragCode), &entityFragment);
+        else shader(entity_fixed_fragCode, sizeof(entity_fixed_fragCode), &entityFragment);
+
+        // set=0: PassGlobals (binding 0), InstanceData[] (binding 1), PassExtras (binding 2)
+        VkDescriptorSetLayoutBinding entityBindings[] = {
+            {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr}
+        };
+        VkDescriptorSetLayoutCreateInfo entitySpec{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        entitySpec.bindingCount = 3;
+        entitySpec.pBindings = entityBindings;
+        VK(vkCreateDescriptorSetLayout(device, &entitySpec, nullptr, &entityLayout));
+
+        // set=3: Persistent bindless material table (up to 4096 combined image samplers)
+        VkDescriptorSetLayoutBinding entries{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, materialCapacity,
+                                             VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        VkDescriptorBindingFlags flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
+                                       | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+        if (variableMaterialCount) flags |= VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+        VkDescriptorSetLayoutBindingFlagsCreateInfo extra{
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
         extra.bindingCount = 1;
         extra.pBindingFlags = &flags;
         VkDescriptorSetLayoutCreateInfo table{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &extra};
@@ -47,21 +77,31 @@ void Renderer::createPipelines() {
         table.bindingCount = 1;
         table.pBindings = &entries;
         VK(vkCreateDescriptorSetLayout(device, &table, nullptr, &materialLayout));
+
+        VkDescriptorSetLayout entitySets[] = {entityLayout, textureLayout, textureLayout, materialLayout};
+        VkPipelineLayoutCreateInfo entLayout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        entLayout.setLayoutCount = 4;
+        entLayout.pSetLayouts = entitySets;
+        VK(vkCreatePipelineLayout(device, &entLayout, nullptr, &entityPipelineLayout));
+
+        // Persistent descriptor pool for per-frame entity SSBO sets (never reset).
+        VkDescriptorPoolSize entPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, FRAMES * 3};
+        VkDescriptorPoolCreateInfo entPoolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        entPoolInfo.poolSizeCount = 1;
+        entPoolInfo.pPoolSizes = &entPoolSize;
+        entPoolInfo.maxSets = FRAMES;
+        VK(vkCreateDescriptorPool(device, &entPoolInfo, nullptr, &entityPool));
+
+        // Persistent bindless material descriptor pool & set (grows on demand up to materialCapacity).
+        allocMaterialSet(variableMaterialCount ? std::min(32u, materialCapacity) : materialCapacity);
     }
-    VkDescriptorSetLayout sets[] = {uniformLayout, textureLayout, textureLayout, materialLayout};
-    VkPipelineLayoutCreateInfo spec{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    VkPushConstantRange fill{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float) * 4};
-    spec.pushConstantRangeCount = 1;
-    spec.pPushConstantRanges = &fill;
-    spec.setLayoutCount = materialTable ? 4 : 3;
-    spec.pSetLayouts = sets;
-    VK(vkCreatePipelineLayout(device, &spec, nullptr, &pipelineLayout));
+
     VkPipelineCacheCreateInfo cache{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     VK(vkCreatePipelineCache(device, &cache, nullptr, &pipelineCache));
 }
 
 VkPipeline Renderer::pipeline(const Pipeline &key) {
-    // Fixed-function pipelines live for the lifetime of the renderer.
+    // Fixed-function and entity pipelines live for the lifetime of the renderer.
     // Program-specific pipelines can be released mid-frame, so never cache
     // their handles here. Collisions always fall back to the full map.
     PipelineSlot *slot = nullptr;
@@ -81,28 +121,36 @@ VkPipeline Renderer::pipeline(const Pipeline &key) {
     stages[0].pName = stages[1].pName = "main";
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    // Specialize only the discrete switches. Matrices, colors and dynamic
-    // parameters stay in the frame stream. Solid terrain needs no discard.
-    const uint32_t settings[]{key.batch, key.features, key.alphaMode, key.fogMode};
+
+    const uint32_t settings[]{0u, key.features, key.alphaMode, key.fogMode};
     VkSpecializationMapEntry entries[]{{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
     VkSpecializationInfo model{2, entries, sizeof(settings), settings};
     VkSpecializationInfo material{3, entries + 1, sizeof(settings), settings};
-    if (!key.program && !key.clear) {
+
+    const uint32_t entityFog = key.fogMode;
+    VkSpecializationMapEntry entityFogEntry{0, 0, 4};
+    VkSpecializationInfo entitySpec{1, &entityFogEntry, sizeof(entityFog), &entityFog};
+
+    bool packed = key.terrain && vocabulary;
+    if (key.entity) {
+        stages[0].module = entityVertex;
+        stages[1].module = entityFragment;
+        stages[1].pSpecializationInfo = &entitySpec;
+    } else if (key.clear) {
+        stages[0].module = clearVertex;
+        stages[1].module = clearFragment;
+    } else if (key.program) {
+        stages[0].module = programs.at(key.program).vertex;
+        stages[1].module = programs.at(key.program).fragment;
+    } else {
+        stages[0].module = packed ? packedVertex : vertex;
+        stages[1].module = fragment;
         stages[0].pSpecializationInfo = &model;
         stages[1].pSpecializationInfo = &material;
     }
-    bool packed = key.terrain && vocabulary;
-    stages[0].module = key.program ? programs.at(key.program).vertex : (packed ? packedVertex : vertex);
-    stages[1].module = key.program ? programs.at(key.program).fragment : fragment;
-    if (key.features & MATERIAL_TABLE) {
-        stages[0].module = modelVertex;
-        stages[1].module = modelFragment;
-    }
-    if (key.clear) {
-        stages[0].module = clearVertex;
-        stages[1].module = clearFragment;
-    }
-    VkVertexInputBindingDescription binding{0, key.terrain ? terrainStride() : 32u, VK_VERTEX_INPUT_RATE_VERTEX};
+
+    VkVertexInputBindingDescription binding{0, key.terrain ? terrainStride() : uint32_t(sizeof(Vertex)),
+                                            VK_VERTEX_INPUT_RATE_VERTEX};
     // The 28-byte block format has no normal. The lighting branch is disabled
     // for it, and the unused attribute aliases the packed color.
     VkVertexInputAttributeDescription fields[] = {
@@ -118,7 +166,7 @@ VkPipeline Renderer::pipeline(const Pipeline &key) {
         fields[2] = {2, 0, VK_FORMAT_R16G16_UINT, 12};
         fields[3] = {4, 0, VK_FORMAT_R8G8B8A8_SNORM, 8};
     }
-    if (key.features & 1024) {
+    if (!key.entity && (key.features & 1024)) {
         bool lmap = key.features & 4;
         binding.stride = lmap ? 28 : 24;
         fields[1].offset = 20;
@@ -131,6 +179,7 @@ VkPipeline Renderer::pipeline(const Pipeline &key) {
     vertexInput.pVertexBindingDescriptions = &binding;
     vertexInput.vertexAttributeDescriptionCount = key.clear ? 0 : key.program ? 1 : packed ? 4 : 5;
     vertexInput.pVertexAttributeDescriptions = fields;
+
     VkPipelineInputAssemblyStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     input.topology = VkPrimitiveTopology(key.topology);
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -175,12 +224,12 @@ VkPipeline Renderer::pipeline(const Pipeline &key) {
     VkPipelineDynamicStateCreateInfo variables{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     variables.dynamicStateCount = uint32_t(std::size(dynamic));
     variables.pDynamicStates = dynamic;
-    VkPipelineRenderingCreateInfo target{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-    target.colorAttachmentCount = 1;
-    target.pColorAttachmentFormats = &COLOR;
-    target.depthAttachmentFormat = DEPTH;
+    VkPipelineRenderingCreateInfo targetInfo{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    targetInfo.colorAttachmentCount = 1;
+    targetInfo.pColorAttachmentFormats = &COLOR;
+    targetInfo.depthAttachmentFormat = DEPTH;
     VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    info.pNext = &target;
+    info.pNext = &targetInfo;
     info.stageCount = 2;
     info.pStages = stages;
     info.pVertexInputState = &vertexInput;
@@ -191,8 +240,9 @@ VkPipeline Renderer::pipeline(const Pipeline &key) {
     info.pDepthStencilState = &depth;
     info.pColorBlendState = &blend;
     info.pDynamicState = &variables;
-    info.layout = pipelineLayout;
+    info.layout = key.entity ? entityPipelineLayout : pipelineLayout;
     VK(vkCreateGraphicsPipelines(device, pipelineCache, 1, &info, nullptr, &handle));
+    if (slot) *slot = {key, handle};
     return handle;
 }
 
@@ -206,7 +256,7 @@ VkDescriptorSet Renderer::descriptor(VkDescriptorSetLayout layout) {
     return set;
 }
 
-Sample Renderer::sample(const Image &img, uint32_t mode) {
+VkSampler Renderer::getSampler(uint32_t mode) {
     auto &sampler = samplers[mode];
     if (!sampler) {
         VkSamplerCreateInfo info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
@@ -218,25 +268,132 @@ Sample Renderer::sample(const Image &img, uint32_t mode) {
         info.addressModeV = (mode & 32) ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
         VK(vkCreateSampler(device, &info, nullptr, &sampler));
     }
+    return sampler;
+}
+
+VkDescriptorSet Renderer::sample(const Image &img, uint32_t mode) {
+    VkSampler sampler = getSampler(mode);
     auto &set = frame->bindings[{img.view, sampler}];
-    if (!set.binding) {
-        set.binding = descriptor(textureLayout);
+    if (!set) {
+        set = descriptor(textureLayout);
         VkDescriptorImageInfo descriptorInfo{sampler, img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet update{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        update.dstSet = set.binding;
+        update.dstSet = set;
         update.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         update.descriptorCount = 1;
         update.pImageInfo = &descriptorInfo;
         vkUpdateDescriptorSets(device, 1, &update, 0, nullptr);
-        // Slots are never rewritten until this frame has retired. Adding a
-        // new texture leaves every index in a recorded command unchanged.
-        if (materialTable && frame->bindings.size() <= MATERIALS) {
-            set.material = uint32_t(frame->bindings.size());
-            update.dstSet = frame->materials;
-            update.dstArrayElement = set.material - 1;
-            vkUpdateDescriptorSets(device, 1, &update, 0, nullptr);
-        }
     }
     return set;
+}
+
+void Renderer::allocMaterialSet(uint32_t count) {
+    VkDescriptorPoolSize matPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, count};
+    VkDescriptorPoolCreateInfo matPoolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    matPoolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+    matPoolInfo.poolSizeCount = 1;
+    matPoolInfo.pPoolSizes = &matPoolSize;
+    matPoolInfo.maxSets = 1;
+    VkDescriptorPool newPool{};
+    VK(vkCreateDescriptorPool(device, &matPoolInfo, nullptr, &newPool));
+
+    VkDescriptorSetVariableDescriptorCountAllocateInfo varInfo{
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO};
+    varInfo.descriptorSetCount = 1;
+    varInfo.pDescriptorCounts = &count;
+    VkDescriptorSetAllocateInfo matAlloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    if (variableMaterialCount) matAlloc.pNext = &varInfo;
+    matAlloc.descriptorPool = newPool;
+    matAlloc.descriptorSetCount = 1;
+    matAlloc.pSetLayouts = &materialLayout;
+    VkDescriptorSet newSet{};
+    VK(vkAllocateDescriptorSets(device, &matAlloc, &newSet));
+
+    materialPool = newPool;
+    materialSet = newSet;
+    materialSetSize = count;
+}
+
+bool Renderer::growMaterialSet() {
+    if (!variableMaterialCount || materialSetSize >= materialCapacity) return false;
+    uint32_t nextSize = std::min(materialCapacity, materialSetSize * 2u);
+    flushEntityBatch();
+    begin();
+    VkDescriptorPool oldPool = materialPool;
+    allocMaterialSet(nextSize);
+    if (!materialSlots.empty()) {
+        std::vector<VkDescriptorImageInfo> infos;
+        std::vector<VkWriteDescriptorSet> writes;
+        infos.reserve(materialSlots.size());
+        writes.reserve(materialSlots.size());
+        for (const auto &[key, slot] : materialSlots) {
+            infos.push_back({key.second, key.first, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = materialSet;
+            w.dstBinding = 0;
+            w.dstArrayElement = slot;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w.descriptorCount = 1;
+            w.pImageInfo = &infos.back();
+            writes.push_back(w);
+        }
+        vkUpdateDescriptorSets(device, uint32_t(writes.size()), writes.data(), 0, nullptr);
+    }
+    frame->garbage.push_back([this, oldPool] { vkDestroyDescriptorPool(device, oldPool, nullptr); });
+    tableBound = false;
+    return true;
+}
+
+uint32_t Renderer::allocateMaterial(const Image &img, uint32_t mode) {
+    if (!entityReady || !img.view) return INVALID_MATERIAL;
+    VkSampler sampler = getSampler(mode);
+    auto key = std::make_pair(img.view, sampler);
+    auto it = materialSlots.find(key);
+    if (it != materialSlots.end()) return it->second;
+
+    uint32_t slot = INVALID_MATERIAL;
+    if (!materialFreeList.empty()) {
+        slot = materialFreeList.back();
+        materialFreeList.pop_back();
+    } else {
+        if (materialAllocated >= materialSetSize && !growMaterialSet())
+            return INVALID_MATERIAL;
+        slot = materialAllocated++;
+    }
+
+    VkDescriptorImageInfo descriptorInfo{sampler, img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet update{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    update.dstSet = materialSet;
+    update.dstBinding = 0;
+    update.dstArrayElement = slot;
+    update.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    update.descriptorCount = 1;
+    update.pImageInfo = &descriptorInfo;
+    vkUpdateDescriptorSets(device, 1, &update, 0, nullptr);
+
+    materialSlots.emplace(key, slot);
+    materialHighWater = std::max(materialHighWater, uint32_t(materialSlots.size()));
+    return slot;
+}
+
+void Renderer::retireMaterialView(VkImageView view, bool immediate) {
+    if (!entityReady || !view) return;
+    auto it = materialSlots.lower_bound({view, VK_NULL_HANDLE});
+    std::vector<uint32_t> retired;
+    while (it != materialSlots.end() && it->first.first == view) {
+        retired.push_back(it->second);
+        it = materialSlots.erase(it);
+    }
+    if (retired.empty()) return;
+    if (immediate) {
+        materialFreeList.insert(materialFreeList.end(), retired.begin(), retired.end());
+    } else {
+        // Return slots only after the frame's fence completes so no in-flight
+        // command buffer can still sample a rewritten bindless slot.
+        begin();
+        frame->garbage.push_back([this, slots = std::move(retired)] {
+            materialFreeList.insert(materialFreeList.end(), slots.begin(), slots.end());
+        });
+    }
 }
 } // namespace terrain

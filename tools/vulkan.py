@@ -42,16 +42,18 @@ def shader_compiler(files, headers, classes):
 def compile_backend(root, headers, jdk, target):
     folder = root / "native/vulkan"
     compiler, flags = packages()
-    for source in ("fixed.vert", "packed.vert", "fixed.frag", "model.vert", "model.frag", "clear.vert", "clear.frag"):
-        stage = source.replace("fixed.", "").replace(".", "_")
+    for source in ("fixed.vert", "packed.vert", "fixed.frag",
+                   "entity.vert", "entity.frag", "entity_fixed.frag",
+                   "clear.vert", "clear.frag"):
+        stage = (source[6:] if source.startswith("fixed.") else source).replace(".", "_")
         binary = headers / (stage + ".spv")
         defines = []
         if source == "packed.vert":
             source = "fixed.vert"
             defines = ["-DPACKED=1"]
-        elif source.startswith("model."):
-            source = source.replace("model.", "fixed.")
-            defines = ["-DMATERIALS=1"]
+        elif source == "entity_fixed.frag":
+            source = "entity.frag"
+            defines = ["-DFIXED_MATERIALS=512"]
         subprocess.run([compiler, "--quiet", "--target-env", "vulkan1.2", "-V",
                         *defines, str(folder / source), "-o", str(binary)], check=True)
         words = binary.read_bytes()

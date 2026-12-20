@@ -45,6 +45,7 @@ void Renderer::forgetTarget(GLuint id) {
     if (it == targets.end()) return;
     if (target == &it->second) selectTarget(0, 0, 0, false);
     begin();
+    retireMaterialView(it->second.color.view, false);
     frame->garbage.push_back([this, old = it->second] {
         destroy(old.color);
         destroy(old.depth);

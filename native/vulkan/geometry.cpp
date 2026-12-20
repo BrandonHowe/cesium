@@ -45,20 +45,49 @@ struct Source {
         return {storage.data() + offset + relative, stride};
     }
 };
-}
+} // namespace
 
 bool Renderer::quads(const uint8_t *data, int stride, int count, int mask) {
     if (program || compiling || count < 4 || count > 65536 || (count % 4) ||
             (stride != 24 && stride != 28)) return false;
     changes(mask);
+    begin();
+    if (entityReady && !skyPass()) {
+        loadState();
+        bool hasTex0 = (cachedData.flags[0] & 1) != 0;
+        if (!cachedKey.program && !(cachedData.flags[0] & 128) && (!hasTex0 || sourceMaterial != INVALID_MATERIAL)) {
+            if (frame->passCount + 1 > MAX_PASS_GLOBALS ||
+                frame->instanceCount + 1 > MAX_INSTANCES ||
+                frame->lightCount + 1 > MAX_LIGHT_SETS ||
+                frame->texMatCount + 1 > MAX_TEX_MATRICES ||
+                frame->multiUsed + 1 > frame->multi.size()) {
+                flushEntityBatch();
+                flush(true);
+            }
+            size_t bytes = size_t(count) * sizeof(Vertex);
+            size_t offset = reserve(bytes, sizeof(Vertex));
+            auto *dst = reinterpret_cast<Vertex *>(frame->stream.data + offset);
+            const bool hasLight = stride == 28;
+            for (int i = 0; i < count; ++i) {
+                const uint8_t *src = data + size_t(i) * stride;
+                Vertex v{};
+                std::memcpy(v.position, src, 12);
+                std::memcpy(v.uv, src + 12, 8);
+                std::memcpy(v.color, src + 20, 4);
+                if (hasLight) std::memcpy(v.light, src + 24, 4);
+                dst[i] = v;
+            }
+            if (drawEntity(frame->stream.handle, uint32_t(offset / sizeof(Vertex)), uint32_t(count),
+                           GL_QUADS, true, hasLight, false, false, nullptr))
+                return true;
+        }
+    }
     Mesh mesh;
     mesh.mode = GL_QUADS;
     mesh.color = true;
     mesh.light = stride == 28;
     mesh.raw = data;
     mesh.length = uint32_t(stride * count);
-    begin();
-    finishParts();
     bind(mesh, false, VK_NULL_HANDLE, 0);
     issue(uint32_t(count / 4 * 6));
     return true;
@@ -128,7 +157,7 @@ void Renderer::arrays(GLenum mode, int first, int count) {
     if (key) {
         auto &cached = staticMeshes[key];
         cached = std::move(mesh);
-        makeResident(cached);
+        cached.slice = uploadMeshSlice(cached.vertices.data(), uint32_t(cached.vertices.size()));
         draw(cached);
     } else dispatch(std::move(mesh));
 }
@@ -155,69 +184,49 @@ void Renderer::listBegin(int id) {
     lists[id].clear();
     compiling = id;
 }
-void Renderer::makeResident(Mesh &mesh) {
-    size_t bytes = mesh.vertices.size() * sizeof(Vertex);
-    if (bytes < 4096 || bytes > (8u << 20)) return;
-    begin();
-    endPass();
-    auto &dst = mesh.resident;
-    dst = buffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
-    auto offset = reserve(bytes);
-    std::memcpy(frame->stream.data + offset, mesh.vertices.data(), bytes);
-    VkBufferCopy copy{offset, 0, bytes};
-    vkCmdCopyBuffer(frame->cmd, frame->stream.handle, dst.handle, 1, &copy);
-    barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
-}
+
 void Renderer::forgetBuffer(int id) {
     if (staticMeshes.empty()) return;
     if (!id) glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &id);
     auto it = staticMeshes.find(id);
     if (it == staticMeshes.end()) return;
-    if (it->second.resident.handle) {
-        begin();
-        frame->garbage.push_back([this, old = it->second.resident] { destroy(old); });
-    }
+    flushEntityBatch();
+    retireMeshSlice(it->second.slice);
     staticMeshes.erase(it);
 }
-bool Renderer::modelBox(const Mesh &mesh) {
-    return mesh.mode == GL_QUADS && mesh.vertices.size() == PART_VERTICES &&
-            mesh.generation && mesh.normal && !mesh.light && !mesh.color && !mesh.resident.handle;
-}
+
 void Renderer::listEnd() {
     if (!compiling) return;
     auto &meshes = lists[compiling];
     for (auto &mesh : meshes) {
         mesh.generation = ++generation;
-        makeResident(mesh);
+        if (!mesh.vertices.empty())
+            mesh.slice = uploadMeshSlice(mesh.vertices.data(), uint32_t(mesh.vertices.size()));
     }
-    if (meshes.size() == 1 && modelBox(meshes[0])) box(compiling) = {compiling, &meshes[0]};
+    if (meshes.size() == 1 && !meshes[0].vertices.empty())
+        cachedList(compiling) = {compiling, &meshes[0]};
     compiling = 0;
 }
+
 void Renderer::releaseList(int id) {
     auto it = lists.find(id);
     if (it == lists.end()) return;
-    finishParts();
+    flushEntityBatch();
     for (const auto &mesh : it->second) {
-        if (mesh.label.bright) {
-            // A different label can reuse this slot only after the last
-            // draw referencing its old contents has reached its fence.
-            begin();
-            frame->garbage.push_back([this, slot = mesh.label.slot] {
-                labelSlots[slot] = false;
-                ++labelReleases;
-            });
+        if (mesh.label.bright && mesh.label.slice.valid()) {
+            retireMeshSlice(mesh.label.slice);
+            ++labelReleases;
         }
-        if (!mesh.resident.handle) continue;
-        begin();
-        frame->garbage.push_back([this, old = mesh.resident] { destroy(old); });
+        retireMeshSlice(mesh.slice);
     }
-    if (box(id).id == id) box(id) = {};
+    if (cachedList(id).id == id) cachedList(id) = {};
     lists.erase(it);
 }
+
 void Renderer::listDelete(int id, int count) {
     for (int i = 0; i < count; i++) releaseList(id + i);
 }
+
 void Renderer::pose(int id, float x, float y, float z, float pitch, float yaw, float roll) {
     if (!parentKnown) {
         glGetFloatv(GL_MODELVIEW_MATRIX, parentModel);
@@ -242,32 +251,31 @@ void Renderer::pose(int id, float x, float y, float z, float pitch, float yaw, f
     rotate(0, 4, roll);
     rotate(8, 0, yaw);
     rotate(4, 8, pitch);
-    auto &part = box(id);
-    if (part.mesh && part.id == id) {
-        // refreshObject consumes dirty flags even when it rejects a join.
-        // Always let draw make that decision exactly once after a change
-        // (for example, when moving from a hurt mob to its armor).
-        if (partCount && partCount < PARTS && !program && validState && !dirty) {
-            recordPart(m);
-            partMeshes[partCount++] = part.mesh;
-        } else {
-            draw(*part.mesh, m);
-        }
+    auto &entry = cachedList(id);
+    if (entry.mesh && entry.id == id) {
+        draw(*entry.mesh, m);
         return;
     }
     listPlay(id, m);
 }
 
 void Renderer::listPlay(int id, const float *model) {
+    auto &entry = cachedList(id);
+    if (entry.mesh && entry.id == id) {
+        draw(*entry.mesh, model);
+        return;
+    }
     auto found = lists.find(id);
     if (found == lists.end()) return;
     for (auto &mesh : found->second) draw(mesh, model);
 }
+
 // A stock nameplate consists of an untextured rectangle, dim text, then
-// depth-tested bright text. Preserve both glyph streams and the original
-// primitive order. Only the dynamic depth state changes for the second draw.
+// depth-tested bright text. Combine into one MeshPool slice and replay
+// on the unified entity pipeline with only a dynamic depth toggle.
 bool Renderer::replayPlate(int dim, int bright, int texture, int half, int y) {
-    if (program || target || noLabelBuffer || half < 0 || half > 8192 || (y != 0 && y != -10)) return false;
+    if (!entityReady || program || target || skyPass() || half < 0 || half > 8192 || (y != 0 && y != -10))
+        return false;
     auto a = lists.find(dim), b = lists.find(bright);
     auto tex = textures.find(texture);
     if (a == lists.end() || b == lists.end() || tex == textures.end() || tex->second.mode < 0 ||
@@ -279,55 +287,69 @@ bool Renderer::replayPlate(int dim, int bright, int texture, int half, int y) {
                 !m.vertices.empty() && m.vertices.size() % 4 == 0;
     };
     size_t first = 4 + back.vertices.size();
-    if (!glyphs(back) || !glyphs(front) || first + front.vertices.size() > LABEL_BYTES / sizeof(Vertex))
-        return false;
+    size_t total = first + front.vertices.size();
+    if (!glyphs(back) || !glyphs(front) || total > 65536) return false;
+
     begin();
-    finishParts();
     loadState();
     if ((cachedData.flags[0] & (1 | 16 | 128)) || !cachedData.flags[1] || cachedDyn.depthTest) return false;
+    uint32_t mat = resolveMaterial(texture);
+    if (mat == INVALID_MATERIAL) return false;
+
     auto &label = back.label;
     if (!label.bright) {
-        if (!labelBuffer.handle) {
-            try {
-                labelBuffer = buffer(LABEL_BYTES * labelSlots.size(), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true);
-            } catch (const std::exception &) {
-                noLabelBuffer = true;
-                return false;
-            }
-        }
-        auto next = std::find(labelSlots.begin(), labelSlots.end(), false);
-        if (next == labelSlots.end()) return false;
-        *next = true;
-        label = {front.generation, half, y, uint32_t(next - labelSlots.begin())};
-        Vertex box[4]{};
+        std::vector<Vertex> combined(total);
         for (int i = 0; i < 4; ++i) {
-            box[i].color[3] = 63;
-            box[i].position[0] = float(i < 2 ? -half - 1 : half + 1);
-            box[i].position[1] = float(y + (i == 0 || i == 3 ? -1 : 8));
+            combined[i].color[3] = 63;
+            combined[i].position[0] = float(i < 2 ? -half - 1 : half + 1);
+            combined[i].position[1] = float(y + (i == 0 || i == 3 ? -1 : 8));
+            // Sentinel normal.w = 1.0 identifies the untextured backdrop quad
+            // independently of the slice's firstVertex offset in MeshPool.
+            combined[i].normal[3] = 127;
         }
-        auto *dst = labelBuffer.data + label.slot * LABEL_BYTES;
-        std::memcpy(dst, box, sizeof(box));
-        std::memcpy(dst + sizeof(box), back.vertices.data(), back.vertices.size() * sizeof(Vertex));
-        std::memcpy(dst + first * sizeof(Vertex), front.vertices.data(), front.vertices.size() * sizeof(Vertex));
+        std::memcpy(combined.data() + 4, back.vertices.data(), back.vertices.size() * sizeof(Vertex));
+        std::memcpy(combined.data() + first, front.vertices.data(), front.vertices.size() * sizeof(Vertex));
+        MeshSlice slice = uploadMeshSlice(combined.data(), uint32_t(total));
+        if (!slice.valid()) return false;
+        label = {front.generation, half, y, slice};
         ++labelBuilds;
-    } else if (label.bright != front.generation || label.half != half || label.y != y) return false;
-    else ++labelHits;
+        if (!validState) {
+            loadState();
+            if ((cachedData.flags[0] & (1 | 16 | 128)) || !cachedData.flags[1] || cachedDyn.depthTest)
+                return false;
+            mat = resolveMaterial(texture);
+            if (mat == INVALID_MATERIAL) return false;
+        }
+    } else if (label.bright != front.generation || label.half != half || label.y != y) {
+        return false;
+    } else {
+        ++labelHits;
+    }
 
     if (!(knownParameters & Depth)) {
         GLint depth = GL_LEQUAL;
         glGetIntegerv(GL_DEPTH_FUNC, &depth);
         fixedDyn.depthOp = uint8_t(depth - GL_NEVER);
     }
-    cachedData.flags[0] |= 1;
-    cachedSets[0] = binding(texture, &sourceMaterial);
-    bind(back, false, labelBuffer.handle, label.slot * LABEL_BYTES, false, nullptr, 0, true);
-    issue(uint32_t(first / 4 * 6));
 
-    ensureDepth();
+    float model[16];
+    glGetFloatv(GL_MODELVIEW_MATRIX, model);
+
+    cachedData.flags[0] |= 1;
+    sourceID[0] = texture;
+    sourceMaterial = mat;
+    cachedSets[0] = VK_NULL_HANDLE;
+
+    // Draw 1: backdrop box + dim text (depthTest = 0, depthWrite = 0, isLabelPlate = true).
+    if (!drawEntity(meshPool.buffer.handle, label.slice.firstVertex, uint32_t(first),
+                    GL_QUADS, true, false, false, true, model))
+        return false;
+
+    // Draw 2: bright text (dynamic depth toggle only — 0 pipeline switches, 0 descriptor binds).
     cachedDyn.depthTest = cachedDyn.depthWrite = 1;
     cachedDyn.depthOp = fixedDyn.depthOp;
-    applyDynamic(cachedDyn);
-    issue(uint32_t(front.vertices.size() / 4 * 6), int(first));
+    drawEntity(meshPool.buffer.handle, label.slice.firstVertex + uint32_t(first),
+               uint32_t(front.vertices.size()), GL_QUADS, true, false, false, false, model);
     return true;
 }
 
@@ -349,19 +371,6 @@ void Renderer::dispatch(Mesh mesh) {
         }
     }
     parts.push_back(std::move(mesh));
-}
-// Minecraft records a box as six four-vertex faces. Keep them in submission
-// order and give each group of 24 vertices its original model-view matrix.
-// No delayed GL state reads: bind captures all other state on the first part.
-void Renderer::recordPart(const float *model) {
-    auto *out = reinterpret_cast<float *>(frame->stream.data + partData + partCount * PART_BYTES);
-    if (model) std::memcpy(out, model, 16 * sizeof(float));
-    else glGetFloatv(GL_MODELVIEW_MATRIX, out);
-    std::memcpy(out + 16, cachedData.color, 4 * sizeof(float));
-    std::memcpy(out + 20, cachedData.constantLight, 4 * sizeof(float));
-    // The table path requires light.z == 0. Restore that exact value
-    // before transforming the lightmap coordinate in the vertex shader.
-    if (sharedParts) out[22] = float(sourceMaterial - 1);
 }
 
 // The stock sky is a prefix of unoccluded color-only draws. Preserve
@@ -424,60 +433,44 @@ void Renderer::issue(uint32_t count, int base, bool indexed) {
     draws++;
 }
 
-void Renderer::finishParts() {
-    if (!partCount) return;
-    // Each display-list compilation gets a new generation. Compare the
-    // entire ordered sequence on a hash hit, including optional layers.
-    uint64_t hash = 0;
-    for (unsigned i = 0; i < partCount; ++i)
-        hash = (hash ^ partMeshes[i]->generation) * 0x9e3779b97f4a7c15ull;
-    auto &entry = assemblies[hash >> 54];
-    bool hit = entry.count == partCount;
-    for (unsigned i = 0; hit && i < partCount; ++i) hit = entry.ids[i] == partMeshes[i]->generation;
-    constexpr size_t bytes = PART_VERTICES * sizeof(Vertex);
-    bool store = hit || (!entry.count && modelBytes + partCount * bytes <= modelCache.bytes);
-    if (hit) {
-        ++modelHits;
-    } else {
-        uint8_t *dst = frame->stream.data + partVertices;
-        if (store) {
-            entry.offset = modelBytes;
-            entry.count = partCount;
-            dst = modelCache.data + modelBytes;
-            modelBytes += partCount * bytes;
-            ++modelMisses;
-        }
-        for (unsigned i = 0; i < partCount; ++i) {
-            if (store) entry.ids[i] = partMeshes[i]->generation;
-            std::memcpy(dst + i * bytes, partMeshes[i]->vertices.data(), bytes);
-        }
-    }
-    if (store) {
-        packet.vertex = boundBuffer = modelCache.handle;
-        packet.vertexOffset = boundOffset = entry.offset;
-    }
-    if (frame->cursor == partVertices + PARTS * bytes)
-        frame->cursor = store ? partData + partCount * PART_BYTES : partVertices + partCount * bytes;
-    issue(partCount * 36);
-    partCount = 0;
-}
-
 void Renderer::draw(const Mesh &mesh, const float *model) {
     if (mesh.vertices.empty()) return;
     begin();
-    bool batch = modelBox(mesh) && !program;
-    if (partCount && batch && partCount < PARTS && refreshObject()) {
-        recordPart(model);
-        partMeshes[partCount++] = &mesh;
-        return;
+    if (entityReady && !program && !skyPass()) {
+        if (mesh.slice.valid()) {
+            if (drawEntity(meshPool.buffer.handle, mesh.slice.firstVertex,
+                           uint32_t(mesh.vertices.size()), mesh.mode,
+                           mesh.color, mesh.light, mesh.normal, false, model))
+                return;
+        } else {
+            loadState();
+            bool hasTex0 = (cachedData.flags[0] & 1) != 0;
+            size_t bytes = mesh.vertices.size() * sizeof(Vertex);
+            uint32_t chunks = mesh.mode == GL_QUADS
+                ? uint32_t((mesh.vertices.size() + 65535u) / 65536u) : 1u;
+            if (!cachedKey.program && !(cachedData.flags[0] & 128) &&
+                (!hasTex0 || sourceMaterial != INVALID_MATERIAL) &&
+                bytes <= frame->stream.bytes) {
+                if (frame->passCount + 1 > MAX_PASS_GLOBALS ||
+                    frame->instanceCount + chunks > MAX_INSTANCES ||
+                    frame->lightCount + 1 > MAX_LIGHT_SETS ||
+                    frame->texMatCount + 1 > MAX_TEX_MATRICES ||
+                    frame->multiUsed + chunks > frame->multi.size()) {
+                    flushEntityBatch();
+                    flush(true);
+                }
+                size_t offset = reserve(bytes, sizeof(Vertex));
+                std::memcpy(frame->stream.data + offset, mesh.vertices.data(), bytes);
+                if (drawEntity(frame->stream.handle, uint32_t(offset / sizeof(Vertex)),
+                               uint32_t(mesh.vertices.size()), mesh.mode,
+                               mesh.color, mesh.light, mesh.normal, false, model))
+                    return;
+            }
+        }
     }
-    finishParts();
-    bind(mesh, false, mesh.resident.handle, 0, batch, model);
-    if (batch) {
-        partMeshes[0] = &mesh;
-        partCount = 1;
-        return;
-    }
+    VkBuffer vb = mesh.slice.valid() ? meshPool.buffer.handle : VK_NULL_HANDLE;
+    VkDeviceSize off = mesh.slice.valid() ? VkDeviceSize(mesh.slice.firstVertex) * sizeof(Vertex) : 0;
+    bind(mesh, false, vb, off, model);
     if (mesh.mode == GL_QUADS) {
         for (size_t i = 0; i < mesh.vertices.size(); i += 65536) {
             uint32_t quads = uint32_t(std::min(size_t(65536), mesh.vertices.size() - i) / 4);
@@ -497,7 +490,7 @@ void Renderer::terrain(int id, const int32_t *ranges, int count) {
     shape.mode = GL_QUADS;
     shape.color = shape.light = true;
     begin();
-    finishParts();
+    flushEntityBatch();
     bind(shape, true, terrainHeap.handle, page.offset);
     bool indirect = multiDraw && count > 1;
     size_t offset = indirect ? reserve(sizeof(VkDrawIndexedIndirectCommand) * count) : 0;
@@ -529,7 +522,7 @@ void Renderer::layer(const int32_t *stream, int words) {
     shape.mode = GL_QUADS;
     shape.color = shape.light = true;
     begin();
-    finishParts();
+    flushEntityBatch();
     float model[16];
     glGetFloatv(GL_MODELVIEW_MATRIX, model);
     while (stream < end) {
@@ -548,7 +541,7 @@ void Renderer::layer(const int32_t *stream, int words) {
             loadState();
             if (!insideFarPlane(start, stream, model)) emitSky();
         }
-        bind(shape, true, terrainHeap.handle, 0, false, model, count);
+        bind(shape, true, terrainHeap.handle, 0, model, count);
         if (!background.empty() && (deferred || still.probe)) terrainKey(start, stream, model);
         bool host = multiCommand && frame->multiUsed + count <= frame->multi.size();
         occlusion::View *view = nullptr;

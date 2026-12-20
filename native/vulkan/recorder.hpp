@@ -54,10 +54,12 @@ struct DrawCall {
     const occlusion::Job *occlusion{};
     uint32_t count{};
     int32_t base{};
+    uint32_t firstVertex{};
+    uint32_t firstInstance{};
     float depthValue{};
     DynamicState dynamic{};
     uint8_t dynamicMask{};
-    bool indexed{}, clearDepth{};
+    bool indexed{}, clearDepth{}, staticSet0{};
     void record() const;
 };
 
