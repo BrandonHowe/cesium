@@ -31,6 +31,12 @@ public final class Matrices {
     private static final int CLEAN = Integer.MAX_VALUE;
 
     private static int stamps;
+    private static boolean dirty = true;
+
+    private static int nextStamp() {
+        int s = ++stamps;
+        return s != 0 ? s : ++stamps;
+    }
 
     static final class Stack {
         final int mode, unit, matrixName, depthName, limitName;
@@ -53,7 +59,7 @@ public final class Matrices {
             this.limitName = limitName;
             resize(limit);
             identity(m, 0);
-            stamp[0] = ++stamps;
+            stamp[0] = nextStamp();
         }
 
         void resize(int levels) {
@@ -71,7 +77,8 @@ public final class Matrices {
 
         /** The current level changed. */
         void touch() {
-            stamp[top] = ++stamps;
+            stamp[top] = nextStamp();
+            dirty = true;
             if (Shadow.skip && low > top) low = top;
         }
 
@@ -89,7 +96,8 @@ public final class Matrices {
             scratch.clear();
             GL11.glGetFloat(matrixName, scratch);
             scratch.get(m, top * 16, 16);
-            stamp[top] = ++stamps;
+            stamp[top] = nextStamp();
+            dirty = true;
         }
 
         /** Leave OpenGL with the same levels as this stack, issuing only the calls that differ. */
@@ -129,6 +137,7 @@ public final class Matrices {
             if (!keepLower || depth != top || floor > top) floor = depth;
             top = glTop = depth;
             low = CLEAN;
+            flushed = 0;
             read();
         }
     }
@@ -238,10 +247,21 @@ public final class Matrices {
                     ? PROJECTION_DEPTH : TEXTURE_DEPTH);
             stack.top = stack.floor = stack.glTop = 0;
             stack.low = CLEAN;
+            stack.flushed = 0;
             identity(stack.m, 0);
-            stack.stamp[0] = ++stamps;
+            stack.stamp[0] = nextStamp();
         }
+        dirty = true;
         reselect();
+    }
+
+    /** Force the next flush() to rewrite every matrix into the state block. */
+    static void invalidateFlush() {
+        modelView.flushed = 0;
+        projection.flushed = 0;
+        texture[0].flushed = 0;
+        texture[1].flushed = 0;
+        dirty = true;
     }
 
     public static int matrixMode() { return mode; }
@@ -283,6 +303,8 @@ public final class Matrices {
 
     /** Write each matrix that changed since the last call into the state block. */
     static void flush(ByteBuffer state) {
+        if (!dirty) return;
+        dirty = false;
         flush(state, modelView, Shadow.MODEL_VIEW, Shadow.MODEL_VIEW_STAMP);
         flush(state, projection, Shadow.PROJECTION, Shadow.PROJECTION_STAMP);
         flush(state, texture[0], Shadow.TEX_MATRIX0, Shadow.TEX_MATRIX0_STAMP);
@@ -367,6 +389,7 @@ public final class Matrices {
             return;
         }
         --s.top;
+        dirty = true;
         if (s.top < s.floor) {
             // This level was pushed before the stack was first read.
             if (Shadow.skip) {

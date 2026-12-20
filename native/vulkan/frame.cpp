@@ -396,32 +396,65 @@ void Renderer::ensureDepth() {
     pendingDepth = false;
 }
 
-void Renderer::clear(int mask) {
+void Renderer::clear(int mask, bool shadowed) {
     ++phase;
     begin();
     emitSky();
+    const bool useShadow = shadowed && shadowLive();
+    const bool scissorOn = useShadow ? (shadowInt(shadow::ENABLE) & shadow::ENABLE_SCISSOR_TEST) != 0
+                                     : glIsEnabled(GL_SCISSOR_TEST) != 0;
+    if (useShadow && shadowAudit) {
+        require(scissorOn == (glIsEnabled(GL_SCISSOR_TEST) != 0), "Shadow scissor test differs on clear");
+        ++shadowAuditChecks;
+    }
+    auto readColorMask = [&]() -> uint32_t {
+        if (useShadow) {
+            uint32_t w = uint32_t(shadowInt(shadow::COLOR_MASK) & 15);
+            if (shadowAudit) {
+                GLboolean ch[4]{};
+                glGetBooleanv(GL_COLOR_WRITEMASK, ch);
+                uint32_t glw = 0;
+                for (int i = 0; i < 4; ++i) if (ch[i]) glw |= 1u << i;
+                require(w == glw, "Shadow color mask differs on clear");
+            }
+            return w;
+        }
+        GLboolean channels[4]{};
+        glGetBooleanv(GL_COLOR_WRITEMASK, channels);
+        uint32_t w = 0;
+        for (int i = 0; i < 4; ++i) if (channels[i]) w |= 1u << i;
+        return w;
+    };
+    auto readDepthMask = [&]() -> bool {
+        if (useShadow) {
+            bool w = shadowInt(shadow::DEPTH_MASK) != 0;
+            if (shadowAudit) {
+                GLboolean d = GL_FALSE;
+                glGetBooleanv(GL_DEPTH_WRITEMASK, &d);
+                require(w == (d != 0), "Shadow depth mask differs on clear");
+            }
+            return w;
+        }
+        GLboolean depth = GL_FALSE;
+        glGetBooleanv(GL_DEPTH_WRITEMASK, &depth);
+        return depth != 0;
+    };
     // The main framebuffer and world renderer both clear color and depth
     // before the sky. All unmasked clears before the first draw can be
     // combined into that pass's attachment load operations.
-    if (!target && firstPass && !glIsEnabled(GL_SCISSOR_TEST)) {
-        GLboolean channels[4]{};
-        if (mask & GL_COLOR_BUFFER_BIT) glGetBooleanv(GL_COLOR_WRITEMASK, channels);
-        bool all = channels[0] && channels[1] && channels[2] && channels[3];
-        if (all || !(channels[0] || channels[1] || channels[2] || channels[3])) {
+    if (!target && firstPass && !scissorOn) {
+        uint32_t writes = (mask & GL_COLOR_BUFFER_BIT) ? readColorMask() : 0u;
+        bool all = writes == 15u;
+        if (all || writes == 0u) {
             if (all) glGetFloatv(GL_COLOR_CLEAR_VALUE, firstColor.float32);
-            if (mask & GL_DEPTH_BUFFER_BIT) {
-                GLboolean depth = GL_FALSE;
-                glGetBooleanv(GL_DEPTH_WRITEMASK, &depth);
-                if (depth) glGetFloatv(GL_DEPTH_CLEAR_VALUE, &firstDepth);
-            }
+            if ((mask & GL_DEPTH_BUFFER_BIT) && readDepthMask())
+                glGetFloatv(GL_DEPTH_CLEAR_VALUE, &firstDepth);
             pendingClear = true;
             return;
         }
     }
-    if (!target && mask == GL_DEPTH_BUFFER_BIT && !glIsEnabled(GL_SCISSOR_TEST)) {
-        GLboolean write = GL_FALSE;
-        glGetBooleanv(GL_DEPTH_WRITEMASK, &write);
-        if (write) {
+    if (!target && mask == GL_DEPTH_BUFFER_BIT && !scissorOn) {
+        if (readDepthMask()) {
             flushEntityBatch();
             glGetFloatv(GL_DEPTH_CLEAR_VALUE, &nextDepth);
             pendingDepth = true;
@@ -432,15 +465,12 @@ void Renderer::clear(int mask) {
     if (mask & GL_DEPTH_BUFFER_BIT) ensureDepth();
     pass();
     flushDraws();
-    VkClearRect rect{scissor(), 0, 1};
+    VkClearRect rect{scissor(useShadow), 0, 1};
     if (!rect.rect.extent.width || !rect.rect.extent.height) return;
     VkClearAttachment attachments[2]{};
     int count = 0;
     if (mask & GL_COLOR_BUFFER_BIT) {
-        GLboolean channels[4]{};
-        glGetBooleanv(GL_COLOR_WRITEMASK, channels);
-        uint32_t writes = 0;
-        for (int i = 0; i < 4; ++i) if (channels[i]) writes |= 1u << i;
+        uint32_t writes = readColorMask();
         auto &a = attachments[count];
         a.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         glGetFloatv(GL_COLOR_CLEAR_VALUE, a.clearValue.color.float32);
@@ -448,9 +478,7 @@ void Renderer::clear(int mask) {
         else if (writes) clearChannels(a.clearValue.color.float32, writes, rect.rect);
     }
     if ((mask & GL_DEPTH_BUFFER_BIT) && (!target || target->depthEnabled)) {
-        GLboolean depth = GL_FALSE;
-        glGetBooleanv(GL_DEPTH_WRITEMASK, &depth);
-        if (depth) {
+        if (readDepthMask()) {
             auto &a = attachments[count++];
             a.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
             glGetFloatv(GL_DEPTH_CLEAR_VALUE, &a.clearValue.depthStencil.depth);
@@ -601,10 +629,8 @@ void Renderer::read(int x, int y, int w, int h, int format, uint8_t *out) {
     }
 }
 
-void Renderer::copyImage(int level, int dx, int dy, int x, int y, int w, int h) {
+void Renderer::copyImage(GLuint id, int level, int dx, int dy, int x, int y, int w, int h) {
     const auto extent = size();
-    GLint id{};
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &id);
     if (!id || w < 1 || h < 1) return;
     pass();
     endPass();

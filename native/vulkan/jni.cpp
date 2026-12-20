@@ -61,6 +61,12 @@ JNIEXPORT jstring JNICALL JAVA(open)(JNIEnv *env, jclass, jlong display, jlong w
     });
     return result;
 }
+JNIEXPORT void JNICALL JAVA(initShadow)(JNIEnv *env, jclass, jobject stateBuf, jboolean audit) {
+    call(env, [&] {
+        const auto *ptr = static_cast<const uint8_t *>(direct(env, stateBuf, shadow::STATE_BYTES));
+        gpu().initShadow(ptr, audit != JNI_FALSE);
+    });
+}
 JNIEXPORT void JNICALL JAVA(reconfigure)(JNIEnv *env, jclass, jlong display, jlong window, jboolean vsync) {
     call(env, [&] { gpu().reconfigure(reinterpret_cast<Display *>(display), Window(window), vsync); });
 }
@@ -116,8 +122,8 @@ JNIEXPORT void JNICALL JAVA(program)(JNIEnv *env, jclass, jint id) {
 JNIEXPORT void JNICALL JAVA(releaseProgram)(JNIEnv *env, jclass, jint id) {
     call(env, [&] { gpu().releaseProgram(id); });
 }
-JNIEXPORT void JNICALL JAVA(clear)(JNIEnv *env, jclass, jint mask) {
-    call(env, [&] { gpu().clear(mask); });
+JNIEXPORT void JNICALL JAVA(clear)(JNIEnv *env, jclass, jint mask, jboolean shadowed) {
+    call(env, [&] { gpu().clear(mask, shadowed != JNI_FALSE); });
 }
 JNIEXPORT jboolean JNICALL JAVA(quads)(JNIEnv *env, jclass, jobject src, jint stride, jint count, jint mask) {
     bool ok = false;
@@ -172,30 +178,23 @@ JNIEXPORT void JNICALL JAVA(forgetBuffer)(JNIEnv *env, jclass, jint id) {
 JNIEXPORT void JNICALL JAVA(forget)(JNIEnv *env, jclass, jint id) {
     call(env, [&] { gpu().forget(id); });
 }
-JNIEXPORT void JNICALL JAVA(filters)(JNIEnv *env, jclass, jint min, jint mag, jboolean audit) {
-    call(env, [=] { gpu().filters(min, mag, audit); });
+JNIEXPORT void JNICALL JAVA(filters)(JNIEnv *env, jclass, jint id, jint min, jint mag, jboolean audit) {
+    call(env, [=] { gpu().filters(GLuint(id), min, mag, audit != JNI_FALSE); });
 }
-JNIEXPORT void JNICALL JAVA(resetSampler)(JNIEnv *env, jclass) {
-    call(env, [] { gpu().resetSampler(); });
+JNIEXPORT void JNICALL JAVA(resetSampler)(JNIEnv *env, jclass, jint id) {
+    call(env, [=] { gpu().resetSampler(GLuint(id)); });
 }
-JNIEXPORT void JNICALL JAVA(invalidate)(JNIEnv *env, jclass) {
-    call(env, [] {
-        GLint id{};
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &id);
-        gpu().forget(id);
-    });
-}
-JNIEXPORT void JNICALL JAVA(subImage)(JNIEnv *env, jclass, jint level, jint x, jint y, jint w, jint h,
+JNIEXPORT void JNICALL JAVA(subImage)(JNIEnv *env, jclass, jint id, jint level, jint x, jint y, jint w, jint h,
                                       jint format, jint type, jobject data, jint pos) {
     call(env, [&] {
         require(w >= 0 && h >= 0 && pos >= 0, "Negative texture region");
         const auto *source = static_cast<const uint32_t *>(direct(env, data, pos + int64_t(w) * h));
-        gpu().subImage(level, x, y, w, h, format, type, source + pos);
+        gpu().subImage(GLuint(id), level, x, y, w, h, format, type, source + pos);
     });
 }
-JNIEXPORT void JNICALL JAVA(copyImage)(JNIEnv *env, jclass, jint level, jint dx, jint dy, jint x,
+JNIEXPORT void JNICALL JAVA(copyImage)(JNIEnv *env, jclass, jint id, jint level, jint dx, jint dy, jint x,
                                        jint y, jint w, jint h) {
-    call(env, [&] { gpu().copyImage(level, dx, dy, x, y, w, h); });
+    call(env, [&] { gpu().copyImage(GLuint(id), level, dx, dy, x, y, w, h); });
 }
 JNIEXPORT void JNICALL JAVA(read)(JNIEnv *env, jclass, jint x, jint y, jint w, jint h, jint format, jobject out) {
     call(env, [&] {

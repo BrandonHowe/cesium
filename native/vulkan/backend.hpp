@@ -23,6 +23,105 @@
 #include <vector>
 
 namespace terrain {
+namespace shadow {
+constexpr int MAGIC                 = 0;
+constexpr int SIZE                  = 4;
+constexpr int VALID                 = 8;
+constexpr int ENABLE                = 12;
+constexpr int ALPHA_FUNC            = 16;
+constexpr int ALPHA_REF             = 20;
+constexpr int DEPTH_FUNC            = 24;
+constexpr int DEPTH_MASK            = 28;
+constexpr int CULL_MODE             = 32;
+constexpr int FRONT_FACE            = 36;
+constexpr int COLOR_MASK            = 40;
+constexpr int BLEND_SRC             = 44;
+constexpr int BLEND_DST             = 48;
+constexpr int BLEND_SRC_A           = 52;
+constexpr int BLEND_DST_A           = 56;
+constexpr int POLYGON_OFFSET_FACTOR = 60;
+constexpr int POLYGON_OFFSET_UNITS  = 64;
+constexpr int LINE_WIDTH            = 68;
+constexpr int COLOR                 = 72;
+constexpr int NORMAL                = 88;
+constexpr int LIGHT_TEX_COORD       = 100;
+constexpr int FOG_MODE              = 108;
+constexpr int FOG_COLOR             = 112;
+constexpr int FOG_PARAMS            = 128;
+constexpr int AMBIENT               = 144;
+constexpr int LIGHT0                = 160;
+constexpr int LIGHT1                = 176;
+constexpr int TEX_ENV_MODE          = 192;
+constexpr int TEX_ENV_COLOR         = 196;
+constexpr int BOUND_TEX0            = 212;
+constexpr int BOUND_TEX1            = 216;
+constexpr int VIEWPORT              = 220;
+constexpr int SCISSOR               = 236;
+constexpr int MODEL_VIEW            = 252;
+constexpr int PROJECTION            = 316;
+constexpr int TEX_MATRIX0           = 380;
+constexpr int TEX_MATRIX1           = 444;
+constexpr int MODEL_VIEW_STAMP      = 508;
+constexpr int PROJECTION_STAMP      = 512;
+constexpr int TEX_MATRIX0_STAMP     = 516;
+constexpr int TEX_MATRIX1_STAMP     = 520;
+constexpr int MATRIX_MODE           = 524;
+constexpr int ACTIVE_TEXTURE        = 528;
+constexpr int TEX_ENV_COMBINE_RGB   = 532;
+constexpr int SHADE_MODEL           = 536;
+constexpr int LOGIC_OP              = 540;
+constexpr int COLOR_MATERIAL_FACE   = 544;
+constexpr int COLOR_MATERIAL_MODE   = 548;
+constexpr int STATE_BYTES           = 552;
+constexpr int32_t LAYOUT            = 0x4e545331;
+
+constexpr int32_t VALID_LIVE        = 1;
+constexpr int32_t VALID_COLOR       = 2;
+constexpr int32_t VALID_NORMAL      = 4;
+constexpr int32_t VALID_LIGHT_COORD = 8;
+
+constexpr int32_t ENABLE_CULL_FACE           = 1 << 0;
+constexpr int32_t ENABLE_TEXTURE0            = 1 << 1;
+constexpr int32_t ENABLE_TEXTURE1            = 1 << 2;
+constexpr int32_t ENABLE_LIGHTING            = 1 << 3;
+constexpr int32_t ENABLE_LIGHT0              = 1 << 4;
+constexpr int32_t ENABLE_LIGHT1              = 1 << 5;
+constexpr int32_t ENABLE_ALPHA_TEST          = 1 << 6;
+constexpr int32_t ENABLE_DEPTH_TEST          = 1 << 7;
+constexpr int32_t ENABLE_BLEND               = 1 << 8;
+constexpr int32_t ENABLE_FOG                 = 1 << 9;
+constexpr int32_t ENABLE_COLOR_MATERIAL      = 1 << 10;
+constexpr int32_t ENABLE_RESCALE_NORMAL      = 1 << 11;
+constexpr int32_t ENABLE_NORMALIZE           = 1 << 12;
+constexpr int32_t ENABLE_POLYGON_OFFSET_FILL = 1 << 13;
+constexpr int32_t ENABLE_SCISSOR_TEST        = 1 << 14;
+constexpr int32_t ENABLE_TEX_GEN_S           = 1 << 15;
+constexpr int32_t ENABLE_TEX_GEN_T           = 1 << 16;
+constexpr int32_t ENABLE_TEX_GEN_R           = 1 << 17;
+constexpr int32_t ENABLE_TEX_GEN_Q           = 1 << 18;
+constexpr int32_t ENABLE_COLOR_LOGIC_OP      = 1 << 19;
+} // namespace shadow
+
+// Temporarily bind a GL 2D texture for lazy import or sampler query,
+// restoring the prior binding so Shadow.java's glBound tracking stays exact.
+struct ScopedBindTex2D {
+    GLint previous{};
+    bool changed{};
+    explicit ScopedBindTex2D(GLuint id) {
+        if (!id) return;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous);
+        if (GLuint(previous) != id) {
+            glBindTexture(GL_TEXTURE_2D, id);
+            changed = true;
+        }
+    }
+    ~ScopedBindTex2D() {
+        if (changed) glBindTexture(GL_TEXTURE_2D, GLuint(previous));
+    }
+    ScopedBindTex2D(const ScopedBindTex2D &) = delete;
+    ScopedBindTex2D &operator=(const ScopedBindTex2D &) = delete;
+};
+
 struct DeviceMemoryError : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
@@ -430,6 +529,31 @@ class Renderer {
     static constexpr int ModelMatrix = 2048;
     float parentModel[16]{};
     bool parentKnown{};
+    const uint8_t *shadowBuf{};
+    bool shadowAudit{};
+    int32_t parentStamp{}, shadowProjStamp{}, shadowTex0Stamp{}, shadowTex1Stamp{};
+    bool shadowStampsValid{};
+    mutable uint64_t shadowReads{}, shadowAuditChecks{};
+    bool shadowLive() const {
+        if (!shadowBuf) return false;
+        int32_t v = 0;
+        std::memcpy(&v, shadowBuf + shadow::VALID, sizeof(v));
+        return (v & shadow::VALID_LIVE) != 0;
+    }
+    int32_t shadowInt(int offset) const {
+        int32_t v = 0;
+        std::memcpy(&v, shadowBuf + offset, sizeof(v));
+        return v;
+    }
+    float shadowFloat(int offset) const {
+        float v = 0;
+        std::memcpy(&v, shadowBuf + offset, sizeof(v));
+        return v;
+    }
+    void shadowCopy(void *dst, int offset, size_t bytes) const {
+        std::memcpy(dst, shadowBuf + offset, bytes);
+    }
+    void readModelView(float *dst) const;
     void loadState();
     uint64_t labelHits{}, labelBuilds{}, labelReleases{};
     uint64_t generation{};
@@ -458,7 +582,7 @@ class Renderer {
     void beginCommands();
     void pass();
     void endPass();
-    VkRect2D scissor() const;
+    VkRect2D scissor(bool allowShadow = true) const;
     void clearChannels(const float *color, uint32_t mask, const VkRect2D &clip);
     void flush(bool resume);
     void transition(VkImage image, VkImageLayout oldLayout, VkImageLayout layout, int levels = 1);
@@ -473,6 +597,9 @@ class Renderer {
     void retireMaterialView(VkImageView view, bool immediate = false);
     Image &texture(GLuint id);
     void state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *bindings, int changes);
+    void stateFromShadow(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *bindings, int changes);
+    void stateFromGL(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *bindings, int changes);
+    void verifyShadowState(const Uniform &u, const Pipeline &p, const DynamicState &d) const;
     void bind(const Mesh &mesh, bool terrain, VkBuffer vertices, VkDeviceSize offset,
               const float *model = nullptr, uint32_t layerCommands = 0);
     void draw(const Mesh &mesh, const float *model = nullptr);
@@ -493,11 +620,12 @@ public:
         if (mask < 0) validState = false;
         else dirty |= mask & ~ModelMatrix;
     }
+    void initShadow(const uint8_t *buf, bool audit);
     void compiler(const char *path);
     void compile(GLuint id, const char *vertex, const char *fragment, const GLint *uniforms, const GLint *samplers);
-    void resetSampler();
+    void resetSampler(GLuint id);
     uint64_t filterChecks{};
-    void filters(int min, int mag, bool audit);
+    void filters(GLuint id, int min, int mag, bool audit);
     void useProgram(GLuint id) { program = id; validState = false; }
     void releaseProgram(GLuint id);
     void closeCompiler();
@@ -514,7 +642,7 @@ public:
     void drain() { finishSubmit(); VK(vkQueueWaitIdle(queue)); }
     void sky(bool start, bool reuse);
     uint64_t terrainRestores() const { return still.reads; }
-    void clear(int mask);
+    void clear(int mask, bool shadowed);
     void arrays(GLenum mode, int first, int count);
     bool quads(const uint8_t *data, int stride, int count, int mask);
     void immediate(GLenum mode, const uint8_t *data, int count, bool colored);
@@ -526,8 +654,8 @@ public:
     void forgetBuffer(int id);
     void listDelete(int id, int count);
     void forget(GLuint id);
-    void subImage(int level, int x, int y, int width, int height, int format, int type, const uint32_t *data);
-    void copyImage(int level, int dx, int dy, int x, int y, int width, int height);
+    void subImage(GLuint id, int level, int x, int y, int width, int height, int format, int type, const uint32_t *data);
+    void copyImage(GLuint id, int level, int dx, int dy, int x, int y, int width, int height);
     void read(int x, int y, int width, int height, int format, uint8_t *out);
     bool upload(int id, int capacity, int offset, const void *source, int size, int budget, int coverage);
     bool supportsLayers() const { return drawLayers; }

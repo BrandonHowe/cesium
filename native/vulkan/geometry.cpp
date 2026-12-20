@@ -228,7 +228,14 @@ void Renderer::listDelete(int id, int count) {
 }
 
 void Renderer::pose(int id, float x, float y, float z, float pitch, float yaw, float roll) {
-    if (!parentKnown) {
+    if (shadowLive()) {
+        int32_t stamp = shadowInt(shadow::MODEL_VIEW_STAMP);
+        if (!parentKnown || parentStamp != stamp) {
+            readModelView(parentModel);
+            parentStamp = stamp;
+            parentKnown = true;
+        }
+    } else if (!parentKnown) {
         glGetFloatv(GL_MODELVIEW_MATRIX, parentModel);
         parentKnown = true;
     }
@@ -328,12 +335,13 @@ bool Renderer::replayPlate(int dim, int bright, int texture, int half, int y) {
 
     if (!(knownParameters & Depth)) {
         GLint depth = GL_LEQUAL;
-        glGetIntegerv(GL_DEPTH_FUNC, &depth);
+        if (shadowLive()) depth = shadowInt(shadow::DEPTH_FUNC);
+        else glGetIntegerv(GL_DEPTH_FUNC, &depth);
         fixedDyn.depthOp = uint8_t(depth - GL_NEVER);
     }
 
     float model[16];
-    glGetFloatv(GL_MODELVIEW_MATRIX, model);
+    readModelView(model);
 
     cachedData.flags[0] |= 1;
     sourceID[0] = texture;
@@ -524,7 +532,7 @@ void Renderer::layer(const int32_t *stream, int words) {
     begin();
     flushEntityBatch();
     float model[16];
-    glGetFloatv(GL_MODELVIEW_MATRIX, model);
+    readModelView(model);
     while (stream < end) {
         const int32_t *start = stream;
         uint32_t groups = 0, count = 0;

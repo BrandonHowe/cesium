@@ -535,6 +535,9 @@ void Renderer::cleanup() {
         destroy(indices);
         if (sweep.builds || sweep.panels) std::fprintf(stderr, "[TerrainVK] occlusion builds=%llu panels=%llu tested=%llu skipped=%llu total=%llu runs=%llu\n", (unsigned long long)sweep.builds, (unsigned long long)sweep.panels,
                 (unsigned long long)sweep.checked,(unsigned long long)sweep.rejected,(unsigned long long)sweep.quads,(unsigned long long)sweep.splits);
+        if (shadowReads || shadowAuditChecks)
+            std::fprintf(stderr, "[TerrainVK] shadow state reads=%llu auditChecks=%llu\n",
+                         (unsigned long long)shadowReads, (unsigned long long)shadowAuditChecks);
         if (colorHints || lightHints || textureHints)
             std::fprintf(stderr, "[TerrainVK] model state checks=%lu/%lu/%lu\n", colorHints, lightHints, textureHints);
         if (filterChecks) std::fprintf(stderr, "[TerrainVK] sampler checks=%llu\n", (unsigned long long)filterChecks);

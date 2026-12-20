@@ -177,6 +177,7 @@ Image &Renderer::texture(GLuint id) {
     if (it != textures.end()) return it->second.image;
     begin();
     endPass();
+    ScopedBindTex2D bind(id);
     GLint w = 1, h = 1, top = 0;
     if (id) {
         glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &w);
@@ -258,9 +259,7 @@ void Renderer::flushCopies() {
     pendingImage = VK_NULL_HANDLE;
 }
 
-void Renderer::subImage(int level, int x, int y, int w, int h, int format, int type, const uint32_t *data) {
-    GLint id = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &id);
+void Renderer::subImage(GLuint id, int level, int x, int y, int w, int h, int format, int type, const uint32_t *data) {
     auto it = textures.find(id);
     if (!id || it == textures.end() || !w || !h) return;
     it->second.writeID = ++atlasSerial;

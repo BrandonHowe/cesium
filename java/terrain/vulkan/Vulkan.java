@@ -113,7 +113,7 @@ public final class Vulkan {
             // RenderItem switches the block atlas to blurred and back for each held item.
             if (Shadow.sameFilters(min, mag)) return;
             Shadow.syncTextureToGL();
-            filters(min, mag, AUDIT);
+            filters(Shadow.boundTexture(), min, mag, AUDIT);
             Shadow.filtersSet(min, mag);
             return;
         }
@@ -122,10 +122,10 @@ public final class Vulkan {
         Shadow.glTexParameteri(u, q, mag);
         samplerChanged();
     }
-    private static native void filters(int min, int mag, boolean audit);
+    private static native void filters(int id, int min, int mag, boolean audit);
     public static void samplerChanged() {
         if (!active()) return;
-        resetSampler();
+        resetSampler(Shadow.boundTexture());
         dirty |= 16 | 4096; // The same object can be sampled on both units.
     }
     public static void lightingChanged() { dirty |= 32 | (32 << 10); Tiles.invalidateLighting(); }
@@ -149,15 +149,19 @@ public final class Vulkan {
     public static void glEnable(int cap) { flushText(); Shadow.glEnable(cap); capability(cap); }
     public static void glDisable(int cap) { flushText(); Shadow.glDisable(cap); capability(cap); }
     // Every draw passes through here just before the native renderer reads
-    // OpenGL. An audit compares the Java shadow with it at this point.
+    // the shadow block (or OpenGL when shadow is disabled).
     private static int state() {
         if (Shadow.verify) Shadow.verifyAgainstGL();
-        else if (Shadow.skip) Shadow.syncToGL();
+        else if (Shadow.live()) {
+            Shadow.flush();
+            if (Shadow.skip && (activeProgram != 0 || Shadow.hasTexGen())) Shadow.syncToGL();
+        }
         int changes = dirty;
         bound = light = white = 0;
         dirty = 0;
         return CACHE ? changes : -1;
     }
+    private static int activeProgram;
     private static boolean synchronizedDisplay;
     private Vulkan() {}
 
@@ -256,8 +260,10 @@ public final class Vulkan {
             layers = !Boolean.getBoolean("nativeterrain.perPage") && supportsLayers();
             if (!AUDIT) terrainMiB = defaultTerrainMiB();
             owner = Thread.currentThread();
+            activeProgram = 0;
             // Whatever ran before this point may have used another context.
             Shadow.start(AUDIT);
+            if (Shadow.live()) initShadow(Shadow.buffer(), AUDIT);
             Events.beginFrame();
             System.out.println("[Native Terrain] Vulkan active " + device + (AUDIT ? " (audit)" : ""));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
@@ -319,6 +325,7 @@ public final class Vulkan {
         if (active()) {
             clearItems();
             lastVisual = null;
+            activeProgram = 0;
             Tiles.invalidateLighting();
             Shadow.stop();
             owner = null;
@@ -332,12 +339,10 @@ public final class Vulkan {
     private static final boolean KEEP_TERRAIN = !Boolean.getBoolean("nativeterrain.noTerrainReuse");
     public static void beginSky() {
         if (!LATE_SKY || !active()) return;
-        Shadow.syncToGL();
         sky(true, KEEP_TERRAIN);
     }
     public static void endSky() {
         if (!LATE_SKY || !active()) return;
-        Shadow.syncToGL();
         sky(false, KEEP_TERRAIN);
     }
     private static native void sky(boolean begin, boolean reuse);
@@ -345,8 +350,9 @@ public final class Vulkan {
 
     public static void glClear(int mask) {
         if (active()) {
-            Shadow.syncToGL(); // The write masks and the scissor test.
-            clear(mask);
+            boolean shadowed = Shadow.clearShadowValid();
+            if (shadowed && Shadow.verify) Shadow.verifyAgainstGL();
+            clear(mask, shadowed);
         }
         if (!active() || AUDIT) GL11.glClear(mask);
     }
@@ -560,7 +566,8 @@ public final class Vulkan {
     // Compute it once without touching the GL matrix stack. Nested models
     // still use the stack so that child renderers inherit the parent pose.
     public static boolean modelPart(ModelRenderer model, int id, float scale) {
-        if (!POSE || !active() || matrixMode != GL11.GL_MODELVIEW || model.field_78805_m != null
+        int mode = Shadow.live() ? Matrices.matrixMode() : matrixMode;
+        if (!POSE || !active() || mode != GL11.GL_MODELVIEW || model.field_78805_m != null
                 || model.field_82906_o != 0 || model.field_82908_p != 0 || model.field_82907_q != 0)
             return false;
         if (model.field_78807_k || !model.field_78806_j) return true;
@@ -597,7 +604,6 @@ public final class Vulkan {
     static void beginMesh(int id) { listBegin(id); }
     static void endMesh() { listEnd(); }
     static void recordMesh(int mode, int first, int count) {
-        Shadow.syncToGL();
         arrays(mode, first, count, 0);
     }
 
@@ -619,7 +625,6 @@ public final class Vulkan {
     static void recordItem(int id, int mode, int count) {
         listBegin(id);
         try {
-            Shadow.syncToGL();
             arrays(mode, 0, count, 0);
         } finally {
             listEnd();
@@ -732,7 +737,6 @@ public final class Vulkan {
         if (id != 0) listBegin(id);
         try {
             if (!Labels.reference && !Signs.reference && !Holograms.auditing) {
-                if (id != 0) Shadow.syncToGL();
                 immediate(GL11.GL_QUADS, strip, strip.position() / IMMEDIATE_BYTES, id != 0 ? 0 : state(), true);
             }
         } finally {
@@ -845,14 +849,14 @@ public final class Vulkan {
                                     int format, int type, IntBuffer data) {
         Shadow.syncTextureToGL();
         GL11.glTexImage2D(target, level, internal, width, height, border, format, type, data);
-        if (active() && target == GL11.GL_TEXTURE_2D) invalidate();
+        if (active() && target == GL11.GL_TEXTURE_2D) forget(Shadow.boundTexture());
     }
 
     public static void glTexImage2D(int target, int level, int internal, int width, int height, int border,
                                     int format, int type, ByteBuffer data) {
         Shadow.syncTextureToGL();
         GL11.glTexImage2D(target, level, internal, width, height, border, format, type, data);
-        if (active() && target == GL11.GL_TEXTURE_2D) invalidate();
+        if (active() && target == GL11.GL_TEXTURE_2D) forget(Shadow.boundTexture());
     }
 
     public static void glTexSubImage2D(int target, int level, int x, int y, int width, int height,
@@ -860,14 +864,14 @@ public final class Vulkan {
         Shadow.syncTextureToGL();
         GL11.glTexSubImage2D(target, level, x, y, width, height, format, type, data);
         if (active() && target == GL11.GL_TEXTURE_2D)
-            subImage(level, x, y, width, height, format, type, data, data.position());
+            subImage(Shadow.boundTexture(), level, x, y, width, height, format, type, data, data.position());
     }
 
     public static void glCopyTexSubImage2D(int target, int level, int xOffset, int yOffset,
                                            int x, int y, int width, int height) {
         if (active()) {
             Shadow.syncTextureToGL();
-            copyImage(level, xOffset, yOffset, x, y, width, height);
+            copyImage(Shadow.boundTexture(), level, xOffset, yOffset, x, y, width, height);
         }
         if (!active() || AUDIT) GL11.glCopyTexSubImage2D(target, level, xOffset, yOffset, x, y, width, height);
     }
@@ -895,12 +899,16 @@ public final class Vulkan {
 
     public static void useProgram(int id) {
         if (active()) {
+            activeProgram = id;
             changed();
             PostEffects.use(id);
         }
     }
     public static void deleteProgram(int id) {
-        if (active()) PostEffects.delete(id);
+        if (active()) {
+            if (activeProgram == id) activeProgram = 0;
+            PostEffects.delete(id);
+        }
     }
     static native void compiler(String path);
     static native void compile(int id, String vertex, String fragment, int[] locations, int[] samplers);
@@ -916,11 +924,12 @@ public final class Vulkan {
     private static native String open(long display, long window, boolean vsync, boolean threaded, boolean timed,
                                       boolean swap, boolean compact, boolean submit, boolean hostDraws, boolean tune,
                                       boolean materials, boolean occlusion);
+    private static native void initShadow(ByteBuffer stateBuf, boolean audit);
     private static native void reconfigure(long display, long window, boolean vsync);
     private static native void close();
     private static native void present(boolean retain);
     public static native void drain();
-    private static native void clear(int mask);
+    private static native void clear(int mask, boolean shadowed);
     private static native void arrays(int mode, int first, int count, int changes);
     private static native void immediate(int mode, ByteBuffer data, int count, int changes, boolean colored);
     private static native void listBegin(int id);
@@ -930,11 +939,10 @@ public final class Vulkan {
     private static native void listPlay(int id, int changes);
     private static native void listDelete(int id, int count);
     private static native void forget(int texture);
-    private static native void resetSampler();
-    private static native void invalidate();
-    private static native void subImage(int level, int x, int y, int w, int h, int format, int type,
+    private static native void resetSampler(int id);
+    private static native void subImage(int id, int level, int x, int y, int w, int h, int format, int type,
                                         IntBuffer data, int position);
-    private static native void copyImage(int level, int dx, int dy, int x, int y, int width, int height);
+    private static native void copyImage(int id, int level, int dx, int dy, int x, int y, int width, int height);
     public static native void read(int x, int y, int width, int height, int format, ByteBuffer result);
     public static native boolean upload(int id, int capacity, int offset, ByteBuffer source, int size, int budget, int coverage);
     private static native boolean supportsLayers();

@@ -42,7 +42,8 @@ VkBlendFactor blend(GLenum f) {
     }
 }
 
-uint32_t samplerMode() {
+uint32_t samplerMode(GLuint id) {
+    ScopedBindTex2D bind(id);
     GLint min = 0, mag = 0, s = 0, t = 0;
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &min);
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &mag);
@@ -54,6 +55,10 @@ uint32_t samplerMode() {
          | (min != GL_NEAREST && min != GL_LINEAR ? 8 : 0)
          | (s == GL_CLAMP_TO_EDGE || s == GL_CLAMP ? 16 : 0)
          | (t == GL_CLAMP_TO_EDGE || t == GL_CLAMP ? 32 : 0);
+}
+
+bool nearFloat(float a, float b) {
+    return std::fabs(a - b) <= 1e-4f;
 }
 
 void lighting(GLenum source, float *dst) {
@@ -87,12 +92,38 @@ VkPrimitiveTopology topology(GLenum mode) {
 }
 } // namespace
 
+void Renderer::initShadow(const uint8_t *buf, bool audit) {
+    int32_t magic = 0, bytes = 0;
+    std::memcpy(&magic, buf + shadow::MAGIC, sizeof(magic));
+    std::memcpy(&bytes, buf + shadow::SIZE, sizeof(bytes));
+    require(magic == shadow::LAYOUT && bytes == shadow::STATE_BYTES, "Shadow state layout mismatch");
+    shadowBuf = buf;
+    shadowAudit = audit;
+    shadowStampsValid = false;
+    parentKnown = false;
+    validState = false;
+}
+
+void Renderer::readModelView(float *dst) const {
+    if (shadowLive()) {
+        shadowCopy(dst, shadow::MODEL_VIEW, 16 * sizeof(float));
+        if (shadowAudit) {
+            float glM[16]{};
+            glGetFloatv(GL_MODELVIEW_MATRIX, glM);
+            for (int i = 0; i < 16; ++i)
+                require(nearFloat(dst[i], glM[i]), "Shadow modelView differs from OpenGL");
+            ++shadowAuditChecks;
+        }
+        return;
+    }
+    glGetFloatv(GL_MODELVIEW_MATRIX, dst);
+}
+
 // The stock blur setter writes both filters together. Reuse the observed
 // wrap bits and update only bindings sourcing the affected texture.
-void Renderer::filters(int min, int mag, bool audit) {
+void Renderer::filters(GLuint id, int min, int mag, bool audit) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
-    GLuint id = integer(GL_TEXTURE_BINDING_2D);
     if (!id) return;
     auto it = textures.find(id);
     if (it == textures.end() || it->second.mode < 0) return;
@@ -101,7 +132,7 @@ void Renderer::filters(int min, int mag, bool audit) {
              | (min == GL_LINEAR || min == GL_LINEAR_MIPMAP_LINEAR ? 2 : 0)
              | (min == GL_LINEAR_MIPMAP_LINEAR || min == GL_NEAREST_MIPMAP_LINEAR ? 12 : 0);
     if (audit) {
-        require(uint32_t(next) == samplerMode(), "Texture filters differ from OpenGL");
+        require(uint32_t(next) == samplerMode(id), "Texture filters differ from OpenGL");
         ++filterChecks;
     }
     if (next == tex.mode) return;
@@ -113,8 +144,8 @@ void Renderer::filters(int min, int mag, bool audit) {
 // A generic parameter change may affect any combination of filter and
 // wrap modes. Invalidate the texture even if the current unit changes
 // again before the next draw.
-void Renderer::resetSampler() {
-    auto it = textures.find(integer(GL_TEXTURE_BINDING_2D));
+void Renderer::resetSampler(GLuint id) {
+    auto it = textures.find(id);
     if (it == textures.end()) return;
     it->second.mode = -1;
 }
@@ -122,10 +153,10 @@ void Renderer::resetSampler() {
 VkDescriptorSet Renderer::binding(GLuint id) {
     auto it = textures.find(id);
     if (it == textures.end()) {
-        return sample(texture(id), id ? samplerMode() : 0);
+        return sample(texture(id), id ? samplerMode(id) : 0);
     }
     auto &item = it->second;
-    if (item.mode < 0) item.mode = id ? samplerMode() : 0;
+    if (item.mode < 0) item.mode = id ? samplerMode(id) : 0;
     // Held items toggle mipmapped filtering for the shared atlas.
     auto &slot = item.slots[frameIndex + ((item.mode & 8) ? FRAMES : 0)];
     if (!slot.binding || slot.version != frame->version || slot.filter != item.mode) {
@@ -151,7 +182,7 @@ uint32_t Renderer::resolveMaterial(GLuint id) {
         }
     }
     auto &item = it->second;
-    if (item.mode < 0) item.mode = id ? samplerMode() : 0;
+    if (item.mode < 0) item.mode = id ? samplerMode(id) : 0;
     int bank = (item.mode & 8) ? 1 : 0;
     if (item.materialFilter[bank] == item.mode && item.materialSlot[bank] != INVALID_MATERIAL)
         return item.materialSlot[bank];
@@ -164,6 +195,294 @@ uint32_t Renderer::resolveMaterial(GLuint id) {
 }
 
 void Renderer::state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *sets, int changes) {
+    if (shadowLive()) {
+        stateFromShadow(u, p, d, sets, changes);
+        if (shadowAudit && !program) verifyShadowState(u, p, d);
+        return;
+    }
+    stateFromGL(u, p, d, sets, changes);
+}
+
+void Renderer::stateFromShadow(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *sets, int changes) {
+    const int32_t en = shadowInt(shadow::ENABLE);
+    knownParameters = changes == All ? 0 : knownParameters & ~(changes >> 10);
+    int32_t pStamp = shadowInt(shadow::PROJECTION_STAMP);
+    if (changes == All || !shadowStampsValid || pStamp != shadowProjStamp) {
+        shadowCopy(u.projection, shadow::PROJECTION, sizeof(u.projection));
+        shadowProjStamp = pStamp;
+        passGlobalsDirty = true;
+    }
+    if (changes & Color) {
+        shadowCopy(u.color, shadow::COLOR, sizeof(u.color));
+    }
+    if (changes & Alpha) {
+        u.flags[1] = 0;
+        if (en & shadow::ENABLE_ALPHA_TEST) {
+            alphaFunction = shadowInt(shadow::ALPHA_FUNC);
+            u.normal[3] = shadowFloat(shadow::ALPHA_REF);
+            knownParameters |= Alpha;
+            u.flags[1] = alphaFunction;
+        }
+    }
+    if (changes == All && (en & shadow::ENABLE_FOG)) {
+        u.flags[2] = shadowInt(shadow::FOG_MODE);
+        shadowCopy(u.fogColor, shadow::FOG_COLOR, sizeof(u.fogColor));
+        shadowCopy(u.fog, shadow::FOG_PARAMS, sizeof(u.fog));
+        passGlobalsDirty = true;
+    }
+    if (changes & Lighting) {
+        u.flags[0] &= ~16;
+        if (en & shadow::ENABLE_LIGHTING) {
+            u.flags[0] |= 16;
+            if (!(knownParameters & Lighting)) {
+                shadowCopy(u.ambient, shadow::AMBIENT, sizeof(u.ambient));
+                std::memset(u.light0, 0, sizeof(u.light0));
+                std::memset(u.light1, 0, sizeof(u.light1));
+                if (en & shadow::ENABLE_LIGHT0) shadowCopy(u.light0, shadow::LIGHT0, sizeof(u.light0));
+                if (en & shadow::ENABLE_LIGHT1) shadowCopy(u.light1, shadow::LIGHT1, sizeof(u.light1));
+                knownParameters |= Lighting;
+                lightSetDirty = true;
+            }
+        }
+    }
+    if ((changes & (Lighting | Normal)) && (u.flags[0] & 16)) {
+        shadowCopy(u.normal, shadow::NORMAL, 3 * sizeof(float));
+    }
+    if (changes & Cull) {
+        d.cull = VK_CULL_MODE_NONE;
+        if (en & shadow::ENABLE_CULL_FACE) {
+            int cull = shadowInt(shadow::CULL_MODE);
+            fixedDyn.cull = cull == GL_BACK ? VK_CULL_MODE_BACK_BIT :
+                            cull == GL_FRONT ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_FRONT_AND_BACK;
+            if (shadowInt(shadow::FRONT_FACE) == GL_CW && fixedDyn.cull != VK_CULL_MODE_FRONT_AND_BACK)
+                fixedDyn.cull ^= VK_CULL_MODE_FRONT_AND_BACK;
+            knownParameters |= Cull;
+            d.cull = fixedDyn.cull;
+        }
+    }
+    if (changes & Depth) {
+        d.depthTest = (en & shadow::ENABLE_DEPTH_TEST) != 0;
+        fixedDyn.depthWrite = uint8_t(shadowInt(shadow::DEPTH_MASK) != 0);
+        fixedDyn.depthOp = uint8_t(shadowInt(shadow::DEPTH_FUNC) - GL_NEVER);
+        knownParameters |= Depth;
+        d.depthWrite = d.depthTest && fixedDyn.depthWrite;
+        d.depthOp = d.depthTest ? fixedDyn.depthOp : uint8_t(VK_COMPARE_OP_ALWAYS);
+    }
+    if (changes & Blend) {
+        p.blend = p.src = p.dst = p.srcA = p.dstA = 0;
+        if (haveLogic && (en & shadow::ENABLE_COLOR_LOGIC_OP)) {
+            p.blend = 2;
+            p.src = uint8_t(shadowInt(shadow::LOGIC_OP) - GL_CLEAR);
+        } else if (en & shadow::ENABLE_BLEND) {
+            p.blend = 1;
+            fixed.src = blend(shadowInt(shadow::BLEND_SRC));
+            fixed.dst = blend(shadowInt(shadow::BLEND_DST));
+            fixed.srcA = blend(shadowInt(shadow::BLEND_SRC_A));
+            fixed.dstA = blend(shadowInt(shadow::BLEND_DST_A));
+            knownParameters |= Blend;
+            p.src = fixed.src;
+            p.dst = fixed.dst;
+            p.srcA = fixed.srcA;
+            p.dstA = fixed.dstA;
+        }
+    }
+    if (changes == All) {
+        stateReads++;
+        p.mask = uint8_t(shadowInt(shadow::COLOR_MASK) & 15);
+        d.depthBias = (en & shadow::ENABLE_POLYGON_OFFSET_FILL) != 0;
+        if (program) {
+            p.program = program;
+            effectState(u, sets);
+            return;
+        }
+    }
+    int32_t t0Stamp = shadowInt(shadow::TEX_MATRIX0_STAMP);
+    int32_t t1Stamp = shadowInt(shadow::TEX_MATRIX1_STAMP);
+    if (changes == All || !shadowStampsValid || t0Stamp != shadowTex0Stamp) {
+        shadowCopy(u.tex, shadow::TEX_MATRIX0, sizeof(u.tex));
+        shadowTex0Stamp = t0Stamp;
+        texMatrixIdentity = isIdentityMat4(u.tex);
+        texMatDirty = true;
+    }
+    if (changes == All || !shadowStampsValid || t1Stamp != shadowTex1Stamp) {
+        shadowCopy(u.lightMatrix, shadow::TEX_MATRIX1, sizeof(u.lightMatrix));
+        shadowTex1Stamp = t1Stamp;
+        passGlobalsDirty = true;
+    }
+    shadowStampsValid = true;
+    if (changes == All && (en & shadow::ENABLE_TEX_GEN_S)) {
+        // End portal texgen planes live in OpenGL (Vulkan.state() synced GL when hasTexGen()).
+        GLint saved = integer(GL_ACTIVE_TEXTURE);
+        if (saved != GL_TEXTURE0) glActiveTexture(GL_TEXTURE0);
+        for (int i = 0; i < 4; ++i) {
+            if (!(en & (shadow::ENABLE_TEX_GEN_S << i))) continue;
+            GLint mode = 0;
+            glGetTexGeniv(GL_S + i, GL_TEXTURE_GEN_MODE, &mode);
+            bool eye = mode == GL_EYE_LINEAR;
+            if (!eye && mode != GL_OBJECT_LINEAR) continue;
+            glGetTexGenfv(GL_S + i, eye ? GL_EYE_PLANE : GL_OBJECT_PLANE, u.texgen[i]);
+            u.flags[0] |= 128;
+            u.flags[3] |= (eye ? 17 : 1) << i;
+        }
+        if (saved != GL_TEXTURE0) glActiveTexture(saved);
+    }
+    if (changes & Lightmap) {
+        shadowCopy(u.constantLight, shadow::LIGHT_TEX_COORD, 2 * sizeof(float));
+        u.constantLight[2] = 0.f;
+        u.constantLight[3] = 1.f;
+    }
+    GLuint id0 = (en & shadow::ENABLE_TEXTURE0) ? GLuint(shadowInt(shadow::BOUND_TEX0)) : 0u;
+    if ((changes & TextureBinding) || id0 != sourceID[0] || bool(u.flags[0] & 1) != bool(id0)) {
+        u.flags[0] &= ~1;
+        if (id0) u.flags[0] |= 1;
+        sourceID[0] = id0;
+        if (entityReady) {
+            sourceMaterial = (u.flags[0] & 1) ? resolveMaterial(id0) : INVALID_MATERIAL;
+            sets[0] = VK_NULL_HANDLE;
+        } else {
+            sourceMaterial = INVALID_MATERIAL;
+            sets[0] = binding(id0);
+        }
+    }
+    GLuint id1 = (en & shadow::ENABLE_TEXTURE1) ? GLuint(shadowInt(shadow::BOUND_TEX1)) : 0u;
+    if ((changes & LightBinding) || id1 != sourceID[1] || bool(u.flags[0] & 2) != bool(id1)) {
+        u.flags[0] &= ~(2 | 32);
+        if (id1) {
+            u.flags[0] |= 2;
+            if (shadowInt(shadow::TEX_ENV_MODE) == GL_COMBINE
+                    && shadowInt(shadow::TEX_ENV_COMBINE_RGB) == GL_INTERPOLATE) {
+                shadowCopy(u.tint, shadow::TEX_ENV_COLOR, sizeof(u.tint));
+                u.flags[0] |= 32;
+            }
+        }
+        sourceID[1] = id1;
+        sets[1] = binding(id1);
+    }
+    ++shadowReads;
+}
+
+void Renderer::verifyShadowState(const Uniform &u, const Pipeline &p, const DynamicState &d) const {
+    float glProj[16]{}, glColor[4]{};
+    glGetFloatv(GL_PROJECTION_MATRIX, glProj);
+    for (int i = 0; i < 16; ++i)
+        require(nearFloat(u.projection[i], glProj[i]), "Shadow projection differs from OpenGL");
+    glGetFloatv(GL_CURRENT_COLOR, glColor);
+    for (int i = 0; i < 4; ++i)
+        require(nearFloat(u.color[i], glColor[i]), "Shadow color differs from OpenGL");
+
+    int alphaMode = glIsEnabled(GL_ALPHA_TEST) ? integer(GL_ALPHA_TEST_FUNC) : 0;
+    require(u.flags[1] == alphaMode, "Shadow alphaFunc differs from OpenGL");
+    if (alphaMode) require(nearFloat(u.normal[3], value(GL_ALPHA_TEST_REF)), "Shadow alphaRef differs from OpenGL");
+
+    int fogMode = glIsEnabled(GL_FOG) ? integer(GL_FOG_MODE) : 0;
+    require(u.flags[2] == fogMode, "Shadow fogMode differs from OpenGL");
+    if (fogMode) {
+        float glFogColor[4]{};
+        glGetFloatv(GL_FOG_COLOR, glFogColor);
+        for (int i = 0; i < 4; ++i)
+            require(nearFloat(u.fogColor[i], glFogColor[i]), "Shadow fogColor differs from OpenGL");
+        require(nearFloat(u.fog[0], value(GL_FOG_START)), "Shadow fogStart differs from OpenGL");
+        require(nearFloat(u.fog[1], value(GL_FOG_END)), "Shadow fogEnd differs from OpenGL");
+        require(nearFloat(u.fog[2], value(GL_FOG_DENSITY)), "Shadow fogDensity differs from OpenGL");
+        float radial = fogDistance && integer(GL_FOG_DISTANCE_MODE_NV) == GL_EYE_RADIAL_NV ? 1.f : 0.f;
+        require(u.fog[3] == radial, "Shadow fogRadial differs from OpenGL");
+    }
+
+    bool glLighting = glIsEnabled(GL_LIGHTING) != 0;
+    require(bool(u.flags[0] & 16) == glLighting, "Shadow lighting enable differs from OpenGL");
+    if (glLighting) {
+        float glAmb[4]{}, glL0[4]{}, glL1[4]{}, glNorm[3]{};
+        glGetFloatv(GL_LIGHT_MODEL_AMBIENT, glAmb);
+        for (int i = 0; i < 4; ++i)
+            require(nearFloat(u.ambient[i], glAmb[i]), "Shadow ambient differs from OpenGL");
+        lighting(GL_LIGHT0, glL0);
+        if (glIsEnabled(GL_LIGHT0)) {
+            for (int i = 0; i < 4; ++i)
+                require(nearFloat(u.light0[i], glL0[i]), "Shadow light0 differs from OpenGL");
+        } else {
+            require(u.light0[3] == 0.f, "Shadow disabled light0 differs from OpenGL");
+        }
+        lighting(GL_LIGHT1, glL1);
+        if (glIsEnabled(GL_LIGHT1)) {
+            for (int i = 0; i < 4; ++i)
+                require(nearFloat(u.light1[i], glL1[i]), "Shadow light1 differs from OpenGL");
+        } else {
+            require(u.light1[3] == 0.f, "Shadow disabled light1 differs from OpenGL");
+        }
+        glGetFloatv(GL_CURRENT_NORMAL, glNorm);
+        for (int i = 0; i < 3; ++i)
+            require(nearFloat(u.normal[i], glNorm[i]), "Shadow normal differs from OpenGL");
+    }
+
+    DynamicState glDyn{};
+    if (glIsEnabled(GL_CULL_FACE)) updateCull(glDyn);
+    require(d.cull == glDyn.cull, "Shadow cull differs from OpenGL");
+    bool glDepth = glIsEnabled(GL_DEPTH_TEST) != 0;
+    require(bool(d.depthTest) == glDepth, "Shadow depthTest differs from OpenGL");
+    require(bool(d.depthWrite) == (glDepth && integer(GL_DEPTH_WRITEMASK) != 0), "Shadow depthWrite differs from OpenGL");
+    uint8_t glDepthOp = glDepth ? uint8_t(integer(GL_DEPTH_FUNC) - GL_NEVER) : uint8_t(VK_COMPARE_OP_ALWAYS);
+    require(d.depthOp == glDepthOp, "Shadow depthOp differs from OpenGL");
+    require(bool(d.depthBias) == (glIsEnabled(GL_POLYGON_OFFSET_FILL) != 0), "Shadow depthBias differs from OpenGL");
+
+    uint8_t glBlend = 0, glSrc = 0, glDst = 0, glSrcA = 0, glDstA = 0;
+    if (haveLogic && glIsEnabled(GL_COLOR_LOGIC_OP)) {
+        glBlend = 2;
+        glSrc = uint8_t(integer(GL_LOGIC_OP_MODE) - GL_CLEAR);
+    } else if (glIsEnabled(GL_BLEND)) {
+        glBlend = 1;
+        glSrc = blend(integer(GL_BLEND_SRC_RGB));
+        glDst = blend(integer(GL_BLEND_DST_RGB));
+        glSrcA = blend(integer(GL_BLEND_SRC_ALPHA));
+        glDstA = blend(integer(GL_BLEND_DST_ALPHA));
+    }
+    require(p.blend == glBlend && p.src == glSrc && p.dst == glDst && p.srcA == glSrcA && p.dstA == glDstA,
+            "Shadow blend differs from OpenGL");
+    GLboolean colorMask[4]{};
+    glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
+    uint8_t glMask = 0;
+    for (int i = 0; i < 4; ++i) if (colorMask[i]) glMask |= 1u << i;
+    require(p.mask == glMask, "Shadow colorMask differs from OpenGL");
+
+    int saved = integer(GL_ACTIVE_TEXTURE);
+    if (saved != GL_TEXTURE0) glActiveTexture(GL_TEXTURE0);
+    float glTex0[16]{};
+    glGetFloatv(GL_TEXTURE_MATRIX, glTex0);
+    for (int i = 0; i < 16; ++i)
+        require(nearFloat(u.tex[i], glTex0[i]), "Shadow texMatrix0 differs from OpenGL");
+    GLuint glId0 = glIsEnabled(GL_TEXTURE_2D) ? GLuint(integer(GL_TEXTURE_BINDING_2D)) : 0u;
+    require(sourceID[0] == glId0 && bool(u.flags[0] & 1) == bool(glId0), "Shadow tex0 differs from OpenGL");
+
+    glActiveTexture(GL_TEXTURE1);
+    float glTex1[16]{}, glLm[4]{};
+    glGetFloatv(GL_TEXTURE_MATRIX, glTex1);
+    for (int i = 0; i < 16; ++i)
+        require(nearFloat(u.lightMatrix[i], glTex1[i]), "Shadow texMatrix1 differs from OpenGL");
+    GLuint glId1 = glIsEnabled(GL_TEXTURE_2D) ? GLuint(integer(GL_TEXTURE_BINDING_2D)) : 0u;
+    require(sourceID[1] == glId1 && bool(u.flags[0] & 2) == bool(glId1), "Shadow tex1 differs from OpenGL");
+    if (glId1) {
+        glGetFloatv(GL_CURRENT_TEXTURE_COORDS, glLm);
+        for (int i = 0; i < 4; ++i)
+            require(nearFloat(u.constantLight[i], glLm[i]), "Shadow constantLight differs from OpenGL");
+        GLint envMode = 0, combineRgb = 0;
+        glGetTexEnviv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, &envMode);
+        bool glTint = false;
+        if (envMode == GL_COMBINE) {
+            glGetTexEnviv(GL_TEXTURE_ENV, GL_COMBINE_RGB, &combineRgb);
+            glTint = combineRgb == GL_INTERPOLATE;
+        }
+        require(bool(u.flags[0] & 32) == glTint, "Shadow tint flag differs from OpenGL");
+        if (glTint) {
+            float glTintColor[4]{};
+            glGetTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, glTintColor);
+            for (int i = 0; i < 4; ++i)
+                require(nearFloat(u.tint[i], glTintColor[i]), "Shadow tint color differs from OpenGL");
+        }
+    }
+    if (saved != GL_TEXTURE1) glActiveTexture(saved);
+    ++shadowAuditChecks;
+}
+
+void Renderer::stateFromGL(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *sets, int changes) {
     // A full capture or a setter invalidates the stored parameters.
     // In particular, changes made during disabled intervals take effect
     // when the capability next becomes active.
@@ -383,12 +702,26 @@ void Renderer::effectState(Uniform &u, VkDescriptorSet *sets) {
     glActiveTexture(saved);
 }
 
-VkRect2D Renderer::scissor() const {
+VkRect2D Renderer::scissor(bool allowShadow) const {
     const auto extent = size();
     VkRect2D clip{{0, 0}, extent};
-    if (glIsEnabled(GL_SCISSOR_TEST)) {
+    const bool useShadow = allowShadow && shadowLive();
+    const bool enabled = useShadow ? (shadowInt(shadow::ENABLE) & shadow::ENABLE_SCISSOR_TEST) != 0
+                                   : glIsEnabled(GL_SCISSOR_TEST) != 0;
+    if (useShadow && shadowAudit) {
+        require(enabled == (glIsEnabled(GL_SCISSOR_TEST) != 0), "Shadow scissor enable differs from OpenGL");
+        ++shadowAuditChecks;
+    }
+    if (enabled) {
         GLint box[4]{};
-        glGetIntegerv(GL_SCISSOR_BOX, box);
+        if (useShadow) {
+            shadowCopy(box, shadow::SCISSOR, sizeof(box));
+            if (shadowAudit) {
+                GLint glBox[4]{};
+                glGetIntegerv(GL_SCISSOR_BOX, glBox);
+                require(std::memcmp(box, glBox, sizeof(box)) == 0, "Shadow scissor box differs from OpenGL");
+            }
+        } else glGetIntegerv(GL_SCISSOR_BOX, box);
         clip.offset.x = std::clamp(box[0], 0, int(extent.width));
         clip.offset.y = std::clamp(target ? box[1] : int(extent.height) - box[1] - box[3], 0, int(extent.height));
         clip.extent.width = std::max(0, std::min(box[0] + box[2], int(extent.width)) - clip.offset.x);
@@ -589,7 +922,7 @@ bool Renderer::drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t ver
 
     float localModel[16];
     if (!model) {
-        glGetFloatv(GL_MODELVIEW_MATRIX, localModel);
+        readModelView(localModel);
         model = localModel;
     }
 
@@ -639,8 +972,16 @@ bool Renderer::drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t ver
     if (!dynamicReady) {
         dynamicReady = true;
         const auto ext = size();
+        const bool useShadow = shadowLive();
         GLint view[4]{};
-        glGetIntegerv(GL_VIEWPORT, view);
+        if (useShadow) {
+            shadowCopy(view, shadow::VIEWPORT, sizeof(view));
+            if (shadowAudit) {
+                GLint glView[4]{};
+                glGetIntegerv(GL_VIEWPORT, glView);
+                require(std::memcmp(view, glView, sizeof(view)) == 0, "Shadow viewport differs from OpenGL");
+            }
+        } else glGetIntegerv(GL_VIEWPORT, view);
         vp = {float(view[0]), float(int(ext.height) - view[1] - view[3]),
               float(std::max(1, view[2])), float(std::max(1, view[3])), 0, 1};
         if (target) {
@@ -652,11 +993,18 @@ bool Renderer::drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t ver
                 vp.minDepth == 0 && vp.maxDepth == 1 &&
                 !clip.offset.x && !clip.offset.y &&
                 clip.extent.width == ext.width && clip.extent.height == ext.height;
-        width = wideLines ? std::clamp(value(GL_LINE_WIDTH), properties.limits.lineWidthRange[0],
+        float rawWidth = useShadow ? shadowFloat(shadow::LINE_WIDTH) : value(GL_LINE_WIDTH);
+        if (useShadow && shadowAudit)
+            require(nearFloat(rawWidth, value(GL_LINE_WIDTH)), "Shadow lineWidth differs from OpenGL");
+        width = wideLines ? std::clamp(rawWidth, properties.limits.lineWidthRange[0],
                                        properties.limits.lineWidthRange[1]) : 1.f;
         if (dyn.depthBias) {
-            units = value(GL_POLYGON_OFFSET_UNITS);
-            factor = value(GL_POLYGON_OFFSET_FACTOR);
+            units = useShadow ? shadowFloat(shadow::POLYGON_OFFSET_UNITS) : value(GL_POLYGON_OFFSET_UNITS);
+            factor = useShadow ? shadowFloat(shadow::POLYGON_OFFSET_FACTOR) : value(GL_POLYGON_OFFSET_FACTOR);
+            if (useShadow && shadowAudit) {
+                require(nearFloat(units, value(GL_POLYGON_OFFSET_UNITS)), "Shadow polygonOffsetUnits differs from OpenGL");
+                require(nearFloat(factor, value(GL_POLYGON_OFFSET_FACTOR)), "Shadow polygonOffsetFactor differs from OpenGL");
+            }
         }
         vpChanged = !viewportBound
                 || std::memcmp(&vp, &boundViewport, sizeof(vp)) != 0
@@ -832,7 +1180,7 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
     if (!key.program && !sets[1]) sets[1] = binding(sourceID[1]);
     if (!key.program) {
         if (model) std::memcpy(data.model, model, sizeof(data.model));
-        else glGetFloatv(GL_MODELVIEW_MATRIX, data.model);
+        else readModelView(data.model);
     }
     key.topology = topology(mesh.mode);
     if (!layerCommands) ++phase;
@@ -891,8 +1239,16 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
     if (!dynamicReady) {
         dynamicReady = true;
         const auto extent = size();
+        const bool useShadow = shadowLive();
         GLint view[4]{};
-        glGetIntegerv(GL_VIEWPORT, view);
+        if (useShadow) {
+            shadowCopy(view, shadow::VIEWPORT, sizeof(view));
+            if (shadowAudit) {
+                GLint glView[4]{};
+                glGetIntegerv(GL_VIEWPORT, glView);
+                require(std::memcmp(view, glView, sizeof(view)) == 0, "Shadow viewport differs from OpenGL");
+            }
+        } else glGetIntegerv(GL_VIEWPORT, view);
         VkViewport vp{float(view[0]), float(int(extent.height) - view[1] - view[3]),
                       float(std::max(1, view[2])), float(std::max(1, view[3])), 0, 1};
         if (target) {
@@ -907,11 +1263,18 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
                 vp.minDepth == 0 && vp.maxDepth == 1 &&
                 !packet.scissor.offset.x && !packet.scissor.offset.y &&
                 packet.scissor.extent.width == extent.width && packet.scissor.extent.height == extent.height;
-        packet.width = boundWidth = wideLines ? std::clamp(value(GL_LINE_WIDTH), properties.limits.lineWidthRange[0],
+        float rawWidth = useShadow ? shadowFloat(shadow::LINE_WIDTH) : value(GL_LINE_WIDTH);
+        if (useShadow && shadowAudit)
+            require(nearFloat(rawWidth, value(GL_LINE_WIDTH)), "Shadow lineWidth differs from OpenGL");
+        packet.width = boundWidth = wideLines ? std::clamp(rawWidth, properties.limits.lineWidthRange[0],
                                                properties.limits.lineWidthRange[1]) : 1;
         if (dyn.depthBias) {
-            packet.units = boundUnits = value(GL_POLYGON_OFFSET_UNITS);
-            packet.factor = boundFactor = value(GL_POLYGON_OFFSET_FACTOR);
+            packet.units = boundUnits = useShadow ? shadowFloat(shadow::POLYGON_OFFSET_UNITS) : value(GL_POLYGON_OFFSET_UNITS);
+            packet.factor = boundFactor = useShadow ? shadowFloat(shadow::POLYGON_OFFSET_FACTOR) : value(GL_POLYGON_OFFSET_FACTOR);
+            if (useShadow && shadowAudit) {
+                require(nearFloat(packet.units, value(GL_POLYGON_OFFSET_UNITS)), "Shadow polygonOffsetUnits differs from OpenGL");
+                require(nearFloat(packet.factor, value(GL_POLYGON_OFFSET_FACTOR)), "Shadow polygonOffsetFactor differs from OpenGL");
+            }
         }
         viewportBound = true;
     }

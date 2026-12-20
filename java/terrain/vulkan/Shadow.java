@@ -117,7 +117,7 @@ public final class Shadow {
     static final float EPSILON = 1e-4f;
 
     private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noShadowState");
-    private static final boolean SKIP_GL = Boolean.getBoolean("nativeterrain.skipGL");
+    private static final boolean SKIP_GL = Boolean.parseBoolean(System.getProperty("nativeterrain.skipGL", "true"));
     private static final boolean VERIFY_ALWAYS = Boolean.getBoolean("nativeterrain.shadowVerify");
 
     private static final ByteBuffer state = ByteBuffer.allocateDirect(STATE_BYTES).order(ByteOrder.nativeOrder());
@@ -138,6 +138,7 @@ public final class Shadow {
     static boolean headless;
 
     private static int enable, valid, glEnable;
+    private static int flushedMode = -1, flushedUnit = -1;
     private static final int[] bound = new int[Matrices.UNITS], glBound = new int[Matrices.UNITS];
     /** Eye-space position and diffuse color of GL_LIGHT0 and GL_LIGHT1, as OpenGL stores them. */
     private static final float[] lightEye = new float[8], lightDiffuse = new float[8];
@@ -202,6 +203,8 @@ public final class Shadow {
         filters = new int[0];
         tainted.clear();
         compiling = immediate = false;
+        flushedMode = flushedUnit = -1;
+        Matrices.invalidateFlush();
     }
 
     // ---- Ownership ----
@@ -230,6 +233,7 @@ public final class Shadow {
     public static boolean live() { return live && Thread.currentThread() == thread; }
     public static boolean skipping() { return skip; }
     static boolean verifying() { return verify; }
+    static boolean hasTexGen() { return (enable & ENABLE_TEX_GEN) != 0; }
 
     /** The renderer took over this thread's context. Read everything once. */
     static void start(boolean audit) {
@@ -253,6 +257,8 @@ public final class Shadow {
     /** Hand the context back with OpenGL holding every value. */
     static void stop() {
         if (thread == Thread.currentThread() && live) syncToGL();
+        valid &= ~VALID_LIVE;
+        state.putInt(VALID, valid);
         skip = live = verify = headless = false;
         stopped = true;
         thread = null;
@@ -1142,6 +1148,8 @@ public final class Shadow {
     }
 
     static int attribDepth() { return attribDepth; }
+    /** True when no untracked glPushAttrib is active on OpenGL's stack. */
+    static boolean clearShadowValid() { return live() && GL11.glGetInteger(0x0bb0) == attribDepth; }
     /** Whether a mask is restored from the shadow's own copy rather than read back from OpenGL. */
     static boolean attribShadowed(int mask) { return (mask & UNSUPPORTED_BITS) == 0; }
 
@@ -1426,8 +1434,8 @@ public final class Shadow {
         if (!live()) return;
         if ((valid & VALID_CURRENT) != VALID_CURRENT) pullCurrent();
         Matrices.flush(state);
-        state.putInt(MATRIX_MODE, Matrices.mode);
-        state.putInt(ACTIVE_TEXTURE, Matrices.unit);
+        if (flushedMode != Matrices.mode) state.putInt(MATRIX_MODE, flushedMode = Matrices.mode);
+        if (flushedUnit != Matrices.unit) state.putInt(ACTIVE_TEXTURE, flushedUnit = Matrices.unit);
     }
 
     // ---- OpenGL read-back ----
@@ -1551,7 +1559,9 @@ public final class Shadow {
             attribDepth = Math.min(depth, attribLimit);
             for (int i = 0; i < attribDepth; ++i) attribMask[i] = FALLBACK;
         }
+        flushedMode = flushedUnit = -1;
         live = true;
+        flush();
     }
 
     // ---- Audit ----
