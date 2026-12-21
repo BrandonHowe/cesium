@@ -6,9 +6,13 @@ import java.lang.invoke.MethodType;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import net.minecraft.client.renderer.block.model.ItemCameraTransforms.TransformType;
 import net.minecraft.client.renderer.vertex.VertexFormat;
 import net.minecraft.client.renderer.vertex.VertexFormatElement.EnumUsage;
+import net.minecraft.client.resources.model.IBakedModel;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraftforge.client.ForgeHooksClient;
@@ -27,20 +31,20 @@ import net.minecraftforge.client.ForgeHooksClient;
  */
 public final class ForgeCalls {
     private static final int ENTITY_PASS = 0, TILE_PASS = 1, TILE_BOX = 2, TILE_FAST = 3, PRE_DRAW = 4, POST_DRAW = 5,
-            ARMOR = 6;
+            ARMOR = 6, ITEM_MODEL = 7, CAMERA_TRANSFORMS = 8;
     private static final MethodType CALL = MethodType.methodType(Object.class, Object.class, Object.class, Object[].class);
-    private static final MethodHandle RESOLVED, FAILED, CALL_BOOLEAN, CALL_OBJECT, CALL_VOID, CALL_STRING,
+    private static final MethodHandle RESOLVED, FAILED, CALL_BOOLEAN, CALL_OBJECT, CALL_STATIC_OBJECT, CALL_VOID, CALL_STRING,
             POST;
-    private static final Method[] EXPECTED = new Method[7], SEEN = new Method[7];
+    private static final Method[] EXPECTED = new Method[9], SEEN = new Method[9];
     private static final MethodHandle[] DIRECT = new MethodHandle[6];
     private static final MethodHandle ENTITY_PASS_CALL, TILE_PASS_CALL, TILE_BOX_CALL, TILE_FAST_CALL, PRE_DRAW_CALL,
-            POST_DRAW_CALL, ARMOR_CALL;
+            POST_DRAW_CALL, ARMOR_CALL, ITEM_MODEL_CALL, CAMERA_TRANSFORMS_CALL;
     private static long direct, original, skipped, posted;
 
     static {
         MethodHandles.Lookup lookup = MethodHandles.lookup();
-        MethodHandle resolved = null, failed = null, callBoolean = null, callObject = null, callVoid = null, post = null,
-                callString = null;
+        MethodHandle resolved = null, failed = null, callBoolean = null, callObject = null, callStaticObject = null,
+                callVoid = null, post = null, callString = null;
         try {
             ClassLoader loader = ForgeCalls.class.getClassLoader();
             Class<?> reflector = Class.forName("net.optifine.reflect.Reflector", true, loader);
@@ -50,6 +54,8 @@ public final class ForgeCalls {
                     .asFixedArity().asType(CALL.changeReturnType(boolean.class));
             callObject = lookup.unreflect(reflector.getMethod("call", Object.class, method, Object[].class))
                     .asFixedArity().asType(CALL);
+            callStaticObject = lookup.unreflect(reflector.getMethod("call", method, Object[].class))
+                    .asFixedArity().asType(MethodType.methodType(Object.class, Object.class, Object[].class));
             callVoid = lookup.unreflect(reflector.getMethod("callVoid", Object.class, method, Object[].class))
                     .asFixedArity().asType(CALL.changeReturnType(void.class));
             callString = lookup.unreflect(reflector.getMethod("callString", method, Object[].class))
@@ -71,6 +77,7 @@ public final class ForgeCalls {
         FAILED = failed;
         CALL_BOOLEAN = callBoolean;
         CALL_OBJECT = callObject;
+        CALL_STATIC_OBJECT = callStaticObject;
         CALL_VOID = callVoid;
         CALL_STRING = callString;
         POST = post;
@@ -92,6 +99,12 @@ public final class ForgeCalls {
         ARMOR_CALL = enabled ? find(lookup, ARMOR, ForgeHooksClient.class, "getArmorTexture",
                 MethodType.methodType(String.class, Entity.class, ItemStack.class, String.class, int.class,
                         String.class), Entity.class, ItemStack.class, String.class, int.class, String.class) : null;
+        ITEM_MODEL_CALL = enabled ? find(lookup, ITEM_MODEL, Item.class, "getModel",
+                MethodType.methodType(Object.class, Item.class, ItemStack.class, EntityPlayer.class, int.class),
+                ItemStack.class, EntityPlayer.class, int.class) : null;
+        CAMERA_TRANSFORMS_CALL = enabled ? find(lookup, CAMERA_TRANSFORMS, ForgeHooksClient.class,
+                "handleCameraTransforms", MethodType.methodType(Object.class, IBakedModel.class, TransformType.class),
+                IBakedModel.class, TransformType.class) : null;
     }
 
     private static MethodHandle find(MethodHandles.Lookup lookup, int kind, Class<?> owner, String name,
@@ -279,6 +292,82 @@ public final class ForgeCalls {
         } catch (Throwable e) {
             throw ForgeCalls.<RuntimeException>raise(e);
         }
+    }
+
+    public static Object itemModel(Object target, Object method, Object[] args) {
+        if (ITEM_MODEL_CALL != null && target instanceof Item && args != null && args.length == 3
+                && (args[0] == null || args[0] instanceof ItemStack)
+                && (args[1] == null || args[1] instanceof EntityPlayer)
+                && args[2] instanceof Integer && resolved(ITEM_MODEL, method)) {
+            ++direct;
+            try {
+                return (Object) ITEM_MODEL_CALL.invokeExact((Item) target, (ItemStack) args[0],
+                        (EntityPlayer) args[1], ((Integer) args[2]).intValue());
+            } catch (Throwable e) {
+                failed(e, target, method, args);
+                return null;
+            }
+        }
+        ++original;
+        try {
+            return (Object) CALL_OBJECT.invokeExact(target, method, args);
+        } catch (Throwable e) {
+            throw ForgeCalls.<RuntimeException>raise(e);
+        }
+    }
+
+    public static Object itemModel(Object target, Object method, Object stack, Object player, int useRemaining) {
+        if (ITEM_MODEL_CALL != null && target instanceof Item
+                && (stack == null || stack instanceof ItemStack)
+                && (player == null || player instanceof EntityPlayer)
+                && resolved(ITEM_MODEL, method)) {
+            ++direct;
+            try {
+                return (Object) ITEM_MODEL_CALL.invokeExact((Item) target, (ItemStack) stack,
+                        (EntityPlayer) player, useRemaining);
+            } catch (Throwable e) {
+                failed(e, target, method, new Object[] {stack, player, useRemaining});
+                return null;
+            }
+        }
+        return itemModel(target, method, new Object[] {stack, player, useRemaining});
+    }
+
+    public static Object cameraTransforms(Object method, Object[] args) {
+        if (CAMERA_TRANSFORMS_CALL != null && args != null && args.length == 2
+                && (args[0] == null || args[0] instanceof IBakedModel)
+                && (args[1] == null || args[1] instanceof TransformType)
+                && resolved(CAMERA_TRANSFORMS, method)) {
+            ++direct;
+            try {
+                return (Object) CAMERA_TRANSFORMS_CALL.invokeExact((IBakedModel) args[0], (TransformType) args[1]);
+            } catch (Throwable e) {
+                failed(e, null, method, args);
+                return null;
+            }
+        }
+        ++original;
+        try {
+            return (Object) CALL_STATIC_OBJECT.invokeExact(method, args);
+        } catch (Throwable e) {
+            throw ForgeCalls.<RuntimeException>raise(e);
+        }
+    }
+
+    public static Object cameraTransforms(Object method, Object model, Object transform) {
+        if (CAMERA_TRANSFORMS_CALL != null
+                && (model == null || model instanceof IBakedModel)
+                && (transform == null || transform instanceof TransformType)
+                && resolved(CAMERA_TRANSFORMS, method)) {
+            ++direct;
+            try {
+                return (Object) CAMERA_TRANSFORMS_CALL.invokeExact((IBakedModel) model, (TransformType) transform);
+            } catch (Throwable e) {
+                failed(e, null, method, new Object[] {model, transform});
+                return null;
+            }
+        }
+        return cameraTransforms(method, new Object[] {model, transform});
     }
 
     private static boolean drawArguments(Object target, Object[] args) {

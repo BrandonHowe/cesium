@@ -110,6 +110,7 @@ public final class DirectTest implements Opcodes {
     }
 
     private static final String OBJECT = "(Ljava/lang/Object;" + M + "[Ljava/lang/Object;)Ljava/lang/Object;";
+    private static final String STATIC_OBJECT = "(" + M + "[Ljava/lang/Object;)Ljava/lang/Object;";
     private static final String NONE = "(Ljava/lang/Object;" + M + "[Ljava/lang/Object;)V";
     private static final String POST = "(" + C + "[Ljava/lang/Object;)Z";
     private static final String TEXT = "(" + M + "[Ljava/lang/Object;)Ljava/lang/String;";
@@ -134,6 +135,8 @@ public final class DirectTest implements Opcodes {
         MethodNode special = site(type, "RenderLivingEvent_Specials_Post_Constructor", "postForgeBusEvent", POST,
                 "AADDD");
         MethodNode armor = site(type, "ForgeHooksClient_getArmorTexture", "callString", TEXT, "AAAIA");
+        MethodNode itemModel = site(type, "ForgeItem_getModel", "call", OBJECT, "AAI");
+        MethodNode camTransforms = site(type, "ForgeHooksClient_handleCameraTransforms", "call", STATIC_OBJECT, "AA");
         // The right hook with values of another kind, or with a value that
         // is not a plain local variable, keeps its array.
         MethodNode ints = site(type, "ForgeVertexFormatElementEnumUseage_preDraw", "callVoid", NONE, "IIII");
@@ -147,7 +150,7 @@ public final class DirectTest implements Opcodes {
         MethodNode other = site(type, "ForgeTileEntity_canRenderBreaking", "callBoolean", BOOL, "");
         MethodNode wrong = site(type, "ForgeEntity_shouldRenderInPass", "call", OBJECT, "I");
         MethodNode event = site(type, "RenderItemInFrameEvent_Constructor", "postForgeBusEvent", POST, "AA");
-        MethodNode model = site(type, "ForgeItem_getModel", "call", OBJECT, "AAI");
+        MethodNode otherItem = site(type, "ForgeItem_shouldCauseReequipAnimation", "call", OBJECT, "AAA");
         // An existing array, a branch between the two loads, and a selected
         // constant all leave the method constant unproven.
         MethodNode local = method(type, "local");
@@ -194,11 +197,18 @@ public final class DirectTest implements Opcodes {
         if (unpack) expect(armor, "armorTexture", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;"
                 + "Ljava/lang/Object;ILjava/lang/Object;)Ljava/lang/String;", true);
         else expect(armor, null, null, false);
+        expect(itemModel, "itemModel",
+                unpack ? open + "Ljava/lang/Object;Ljava/lang/Object;I)Ljava/lang/Object;" : packed + "Ljava/lang/Object;",
+                unpack);
+        expect(camTransforms, "cameraTransforms",
+                unpack ? "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
+                        : "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                unpack);
         expect(ints, "preDraw", packed + "V", false);
         expect(field, "entityPass", packed + "Z", false);
         expect(wide, "entityPass", packed + "Z", false);
         expect(short5, "livingPre", "(Ljava/lang/Object;[Ljava/lang/Object;)Z", false);
-        for (MethodNode kept : new MethodNode[]{plain, boxed, other, wrong, event, model, local, branch, nested})
+        for (MethodNode kept : new MethodNode[]{plain, boxed, other, wrong, event, otherItem, local, branch, nested})
             expect(kept, null, null, false);
         if (DirectCalls.patch(type, unpack)) throw new AssertionError("Second pass changed a call");
     }

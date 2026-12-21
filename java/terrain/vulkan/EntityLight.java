@@ -26,6 +26,7 @@ import net.minecraft.world.World;
 public final class EntityLight {
     private static final boolean TINT = !Boolean.getBoolean("nativeterrain.noTintSkip");
     private static final boolean EYE = !Boolean.getBoolean("nativeterrain.noEntityLight");
+    private static final boolean BLOCK_LOADED = !Boolean.getBoolean("nativeterrain.noEntityBlockPos");
     private static final String MULTIPLIER = "func_77030_a", BRIGHTNESS = "func_70013_c", LIGHT = "func_70070_b";
 
     private static final ClassValue<Boolean> STOCK_TINT = new ClassValue<Boolean>() {
@@ -46,7 +47,7 @@ public final class EntityLight {
 
     private static final BlockPos.MutableBlockPos POSITION = new BlockPos.MutableBlockPos();
     private static Method multiplier;
-    private static long tintSkipped, tintAudited, lightFast, lightAudited;
+    private static long tintSkipped, tintAudited, lightFast, lightAudited, blockLoadedFast, blockLoadedAudited;
 
     private EntityLight() {}
 
@@ -123,13 +124,40 @@ public final class EntityLight {
         return Vulkan.playerLight(entity, partial);
     }
 
+    /**
+     * Takes the place of {@code world.func_175667_e(new BlockPos(entity))} in
+     * RenderGlobal.func_180446_a, reusing one MutableBlockPos to eliminate
+     * per-entity BlockPos allocation every frame.
+     */
+    public static boolean entityBlockLoaded(WorldClient world, Entity entity) {
+        if (BLOCK_LOADED && Vulkan.active() && world != null && entity != null
+                && world.getClass() == WorldClient.class) {
+            BlockPos.MutableBlockPos pos = POSITION.func_181079_c(
+                    MathHelper.func_76128_c(entity.field_70165_t),
+                    MathHelper.func_76128_c(entity.field_70163_u),
+                    MathHelper.func_76128_c(entity.field_70161_v));
+            boolean loaded = world.func_175667_e(pos);
+            if (Vulkan.audit()) {
+                if (loaded != world.func_175667_e(new BlockPos(entity)))
+                    throw new AssertionError("Entity block-loaded check diverged");
+                ++blockLoadedAudited;
+            }
+            ++blockLoadedFast;
+            return loaded;
+        }
+        return world.func_175667_e(new BlockPos(entity));
+    }
+
     static long tintSkipped() { return tintSkipped; }
     static long lightFast() { return lightFast; }
+    static long blockLoadedFast() { return blockLoadedFast; }
 
     static void report() {
-        if (tintSkipped + tintAudited + lightFast + lightAudited != 0)
+        if (tintSkipped + tintAudited + lightFast + lightAudited + blockLoadedFast + blockLoadedAudited != 0)
             System.out.println("[Native Terrain] entity light tintSkipped=" + tintSkipped + " eyeFast=" + lightFast
-                    + (tintAudited + lightAudited != 0 ? " audited=" + tintAudited + "/" + lightAudited : ""));
-        tintSkipped = tintAudited = lightFast = lightAudited = 0;
+                    + " blockLoaded=" + blockLoadedFast
+                    + (tintAudited + lightAudited + blockLoadedAudited != 0
+                            ? " audited=" + tintAudited + "/" + lightAudited + "/" + blockLoadedAudited : ""));
+        tintSkipped = tintAudited = lightFast = lightAudited = blockLoadedFast = blockLoadedAudited = 0;
     }
 }
