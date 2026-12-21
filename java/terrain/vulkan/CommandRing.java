@@ -2,6 +2,7 @@ package terrain.vulkan;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import terrain.client.SpikeProf;
 
 /**
  * Direct ByteBuffer binary command ring that batches hot draw and state-delta
@@ -12,6 +13,16 @@ import java.nio.ByteOrder;
 final class CommandRing {
     static final int CAPACITY = 512 * 1024;
     static final int MAX_INLINE_QUADS = 49152;
+
+    static final int FLUSH_OTHER  = SpikeProf.FLUSH_OTHER;
+    static final int FLUSH_RING   = SpikeProf.FLUSH_RING;
+    static final int FLUSH_MESH   = SpikeProf.FLUSH_MESH;
+    static final int FLUSH_DRAW   = SpikeProf.FLUSH_DRAW;
+    static final int FLUSH_TEX    = SpikeProf.FLUSH_TEX;
+    static final int FLUSH_LIST   = SpikeProf.FLUSH_LIST;
+    static final int FLUSH_FRAME  = SpikeProf.FLUSH_FRAME;
+    static final int FLUSH_SHADOW = SpikeProf.FLUSH_SHADOW;
+    static final int FLUSH_COUNT  = SpikeProf.FLUSH_COUNT;
 
     static final int OP_STATE_DELTA = 1;
     static final int OP_MV_PARENT   = 2;
@@ -110,7 +121,7 @@ final class CommandRing {
     }
 
     static void stop() {
-        if (ready) flush();
+        if (ready) flush(FLUSH_FRAME);
         ready = false;
         synced = false;
         pos = 0;
@@ -142,14 +153,27 @@ final class CommandRing {
     }
 
     static void flush() {
+        flush(FLUSH_OTHER);
+    }
+
+    static void flush(int reason) {
         int written = pos;
         if (written == 0) return;
         pos = 0;
-        sink.submit(buf, written);
+        if (!SpikeProf.enabled) {
+            sink.submit(buf, written);
+            return;
+        }
+        long t0 = System.nanoTime();
+        try {
+            sink.submit(buf, written);
+        } finally {
+            SpikeProf.recordFlush(System.nanoTime() - t0, reason);
+        }
     }
 
     private static void ensureSpace(int needed) {
-        if (pos + needed > capacity) flush();
+        if (pos + needed > capacity) flush(FLUSH_RING);
     }
 
     private static void emitStateAndMv(boolean needMv) {

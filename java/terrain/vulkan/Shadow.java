@@ -1147,7 +1147,7 @@ public final class Shadow {
                     return;
                 }
             }
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_SHADOW);
             syncTextureToGL();
             if (tracked) {
                 recordTexParam(id, name, value);
@@ -1161,7 +1161,7 @@ public final class Shadow {
     public static void glTexParameterf(int target, int name, float value) {
         lastTexParamNoOp = false;
         if (!off()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_SHADOW);
             syncTextureToGL();
             filtersChanged(target);
         }
@@ -1171,7 +1171,7 @@ public final class Shadow {
     public static void glTexParameter(int target, int name, FloatBuffer values) {
         lastTexParamNoOp = false;
         if (!off()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_SHADOW);
             syncTextureToGL();
             filtersChanged(target);
         }
@@ -1181,7 +1181,7 @@ public final class Shadow {
     public static void glTexParameter(int target, int name, IntBuffer values) {
         lastTexParamNoOp = false;
         if (!off()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_SHADOW);
             syncTextureToGL();
             filtersChanged(target);
         }
@@ -1579,7 +1579,7 @@ public final class Shadow {
      */
     public static void syncToGL() {
         if (!skip || headless || compiling || Thread.currentThread() != thread) return;
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_SHADOW);
         ++syncs;
         int dirty = glDirty;
         glDirty = 0;

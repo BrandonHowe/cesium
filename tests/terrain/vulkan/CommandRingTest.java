@@ -1,10 +1,13 @@
 package terrain.vulkan;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import terrain.client.SpikeProf;
 
 /**
  * Headless unit tests for CommandRing binary encoding, fine-grained state deltas,
@@ -549,6 +552,60 @@ public final class CommandRingTest {
         }
     }
 
+    private static void testFlushReasonTagging() {
+        File tempDir = null;
+        try {
+            tempDir = Files.createTempDirectory("nt-ring-flush-test").toFile();
+            SpikeProf.setLogDirForTest(tempDir);
+            SpikeProf.resetForTest();
+            Shadow.headless();
+            RecordingSink sink = new RecordingSink();
+            CommandRing.startTest(sink, 1024);
+            SpikeProf.start(0);
+            SpikeProf.frameStart();
+            // Empty flush must not count.
+            CommandRing.flush(CommandRing.FLUSH_MESH);
+            same(0, sink.flushes, "Empty tagged flush is a no-op");
+
+            // Ring overflow -> FLUSH_RING.
+            for (int i = 0; i < 40; ++i) {
+                CommandRing.enqueuePose(i, 0f, 0f, 0f, 0f, 0f, 0f);
+            }
+            require(sink.flushes >= 1, "Expected ring overflow flush");
+            int ringFlushes = sink.flushes;
+
+            // Explicit tagged flushes.
+            CommandRing.enqueuePlay(1);
+            CommandRing.flush(CommandRing.FLUSH_MESH);
+            CommandRing.enqueuePlay(2);
+            CommandRing.flush(CommandRing.FLUSH_TEX);
+            CommandRing.enqueuePlay(3);
+            CommandRing.flush(); // FLUSH_OTHER
+
+            SpikeProf.frameEnd(4_000_000L);
+            String[] lines = SpikeProf.stop();
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < lines.length; i++) sb.append(lines[i]).append('\n');
+            String summary = sb.toString();
+            String expected = "(" + (ringFlushes + 3) + ":ring=" + ringFlushes + ",mesh=1,tex=1,oth=1)";
+            require(summary.contains(expected), "Missing tagged flush breakdown " + expected + " in:\n" + summary);
+            SpikeProf.awaitFlush();
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        } finally {
+            CommandRing.stopTest();
+            SpikeProf.resetForTest();
+            SpikeProf.setLogDirForTest(null);
+            if (tempDir != null) {
+                File[] files = tempDir.listFiles();
+                if (files != null) {
+                    for (File f : files) f.delete();
+                }
+                tempDir.delete();
+            }
+        }
+    }
+
     public static void main(String[] args) {
         testInitialAndDedup();
         testFineGrainedDeltasAndMatrices();
@@ -556,6 +613,7 @@ public final class CommandRingTest {
         testOverflowAndOrdering();
         testWarmPlates();
         testTexParamDedupeAvoidsRingFlush();
+        testFlushReasonTagging();
         System.out.println("CommandRingTest: " + checks + " checks passed");
     }
 }

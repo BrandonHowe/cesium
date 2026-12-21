@@ -57,20 +57,6 @@ public final class Vulkan {
     private static final boolean CACHE = !Boolean.getBoolean("nativeterrain.noStateCache");
     private static final boolean DIRECT_TEX_INIT = !Boolean.getBoolean("nativeterrain.noDirectTexInit");
     private static final boolean FLUSH_BEFORE_CULL = Boolean.getBoolean("nativeterrain.flushBeforeCull");
-    private static final CommandRing.Sink TIMED_RING_SINK = new CommandRing.Sink() {
-        @Override public void submit(ByteBuffer buffer, int bytes) {
-            if (!SpikeProf.enabled) {
-                submitRing(bytes);
-                return;
-            }
-            long t0 = System.nanoTime();
-            try {
-                submitRing(bytes);
-            } finally {
-                SpikeProf.recordFlush(System.nanoTime() - t0);
-            }
-        }
-    };
     // These bits correspond to the inexpensive per-model updates in state.cpp.
     // All other changes invalidate the complete snapshot.
     private static final boolean HINTS = !Boolean.getBoolean("nativeterrain.noStateHints");
@@ -142,7 +128,7 @@ public final class Vulkan {
                 CommandRing.enqueueFilters(id, min, mag);
                 return;
             }
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_TEX);
             Shadow.syncTextureToGL();
             filters(id, min, mag, AUDIT);
             Shadow.filtersSet(min, mag, true);
@@ -156,7 +142,7 @@ public final class Vulkan {
     private static native void filters(int id, int min, int mag, boolean audit);
     public static void samplerChanged() {
         if (!active() || Shadow.consumeTexParamNoOp()) return;
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_TEX);
         int id = Shadow.boundTexture();
         CommandRing.invalidatePlateTexture(id);
         resetSampler(id);
@@ -185,7 +171,7 @@ public final class Vulkan {
     // Every draw passes through here just before the native renderer reads
     // the shadow block (or OpenGL when shadow is disabled).
     private static int state() {
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_DRAW);
         if (Shadow.verify) Shadow.verifyAgainstGL();
         else if (Shadow.live()) {
             Shadow.flush();
@@ -246,12 +232,12 @@ public final class Vulkan {
         boolean main = buffer == Minecraft.func_71410_x().func_147110_a();
         int id = main ? 0 : buffer.field_147617_g;
         if (main && primary != buffer.field_147617_g) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_FRAME);
             primary = buffer.field_147617_g;
             primaryTexture(primary);
         }
         if (id == boundTarget) return;
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_FRAME);
         target(id, buffer.field_147622_a, buffer.field_147620_b, buffer.field_147619_e);
         boundTarget = id;
         changed();
@@ -259,7 +245,7 @@ public final class Vulkan {
 
     public static void unbindFramebuffer() {
         if (!active() || boundTarget == 0) return;
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_FRAME);
         target(0, 0, 0, false);
         boundTarget = 0;
         changed();
@@ -313,7 +299,6 @@ public final class Vulkan {
             if (Shadow.live()) {
                 initShadow(Shadow.buffer(), AUDIT);
                 CommandRing.start();
-                if (CommandRing.isReady()) CommandRing.startTest(TIMED_RING_SINK, CommandRing.CAPACITY);
             }
             Events.beginFrame();
             System.out.println("[Native Terrain] Vulkan active " + device + (AUDIT ? " (audit)" : ""));
@@ -336,7 +321,7 @@ public final class Vulkan {
             long nextWindow = display.handle();
             boolean vsync = Minecraft.func_71410_x().field_71474_y.field_74352_v;
             if (nextWindow != window || synchronizedDisplay != vsync) {
-                CommandRing.flush();
+                CommandRing.flush(CommandRing.FLUSH_FRAME);
                 reconfigure(display.display(), nextWindow, vsync);
                 window = nextWindow;
                 synchronizedDisplay = vsync;
@@ -345,7 +330,7 @@ public final class Vulkan {
             // the presented image while input remains queued, including a
             // quick press and release entirely between ticks.
             display.poll();
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_FRAME);
             present(Keyboard.isCreated() && Keyboard.getNumKeyboardEvents() > 0);
             if (++frames == 1) System.out.println("[Native Terrain] Vulkan presented first frame");
         } catch (ReflectiveOperationException e) {
@@ -399,13 +384,13 @@ public final class Vulkan {
     private static final boolean KEEP_TERRAIN = !Boolean.getBoolean("nativeterrain.noTerrainReuse");
     public static void beginSky() {
         if (!LATE_SKY || !active()) return;
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_FRAME);
         inSky = true;
         sky(true, KEEP_TERRAIN);
     }
     public static void endSky() {
         if (!LATE_SKY || !active()) return;
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_FRAME);
         inSky = false;
         sky(false, KEEP_TERRAIN);
     }
@@ -414,7 +399,7 @@ public final class Vulkan {
 
     public static void glClear(int mask) {
         if (active()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_FRAME);
             boolean shadowed = Shadow.clearShadowValid();
             if (shadowed && Shadow.verify) Shadow.verifyAgainstGL();
             clear(mask, shadowed);
@@ -672,10 +657,10 @@ public final class Vulkan {
     }
 
     public static void endModel() { if (active()) ModelMeshes.finish(); }
-    static void beginMesh(int id) { CommandRing.flush(); CommandRing.invalidatePlateList(id); listBegin(id); }
-    static void endMesh() { CommandRing.flush(); listEnd(); }
+    static void beginMesh(int id) { CommandRing.flush(CommandRing.FLUSH_MESH); CommandRing.invalidatePlateList(id); listBegin(id); }
+    static void endMesh() { CommandRing.flush(CommandRing.FLUSH_MESH); listEnd(); }
     static void recordMesh(int mode, int first, int count) {
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_MESH);
         arrays(mode, first, count, 0);
     }
 
@@ -696,7 +681,7 @@ public final class Vulkan {
         EntityCull.clear();
     }
     static void recordItem(int id, int mode, int count) {
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_MESH);
         CommandRing.invalidatePlateList(id);
         listBegin(id);
         try {
@@ -710,16 +695,17 @@ public final class Vulkan {
             consumeRingState();
             CommandRing.enqueuePlay(id);
         } else {
+            CommandRing.flush(CommandRing.FLUSH_LIST);
             listPlay(id, state());
         }
     }
     static void releaseLabels(int id, int count) {
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_MESH);
         CommandRing.invalidatePlateRange(id, count);
         listDelete(id, count);
     }
     static void deleteItems(int count) {
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_MESH);
         CommandRing.invalidatePlateRange(-count, count);
         listDelete(-count, count);
     }
@@ -870,7 +856,7 @@ public final class Vulkan {
         int id = Labels.capture();
         if (id == 0) id = Signs.capture();
         if (id != 0) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_MESH);
             CommandRing.invalidatePlateList(id);
             listBegin(id);
         }
@@ -882,7 +868,7 @@ public final class Vulkan {
                     consumeRingState();
                     CommandRing.enqueueFontQuads(strip, count);
                 } else {
-                    if (id == 0) CommandRing.flush();
+                    if (id == 0) CommandRing.flush(CommandRing.FLUSH_DRAW);
                     immediate(GL11.GL_QUADS, strip, count, id != 0 ? 0 : state(), true);
                 }
             }
@@ -935,7 +921,7 @@ public final class Vulkan {
 
     public static void glNewList(int id, int mode) {
         if (active()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_LIST);
             CommandRing.invalidatePlateList(id);
             listBegin(id);
             gameList = true;
@@ -948,7 +934,7 @@ public final class Vulkan {
     }
     public static void glEndList() {
         if (active()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_LIST);
             gameList = false;
             listEnd();
         }
@@ -970,7 +956,7 @@ public final class Vulkan {
     }
     public static void glDeleteLists(int id, int count) {
         if (active()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_LIST);
             CommandRing.invalidatePlateRange(id, count);
             listDelete(id, count);
         }
@@ -980,13 +966,13 @@ public final class Vulkan {
 
     public static void vboChanged() {
         if (active()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_OTHER);
             forgetBuffer(0);
         }
     }
     public static void vboDeleted(int id) {
         if (active() && id != 0) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_OTHER);
             forgetBuffer(id);
         }
     }
@@ -994,7 +980,7 @@ public final class Vulkan {
 
     public static void glDeleteTextures(int id) {
         if (active()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_TEX);
             if (id == boundTarget) unbindFramebuffer();
             if (id == primary) {
                 primary = 0;
@@ -1009,7 +995,7 @@ public final class Vulkan {
 
     public static void glTexImage2D(int target, int level, int internal, int width, int height, int border,
                                     int format, int type, IntBuffer data) {
-        if (active()) CommandRing.flush();
+        if (active()) CommandRing.flush(CommandRing.FLUSH_TEX);
         long t0 = SpikeProf.enabled ? System.nanoTime() : 0L;
         try {
             Shadow.syncTextureToGL();
@@ -1032,7 +1018,7 @@ public final class Vulkan {
 
     public static void glTexImage2D(int target, int level, int internal, int width, int height, int border,
                                     int format, int type, ByteBuffer data) {
-        if (active()) CommandRing.flush();
+        if (active()) CommandRing.flush(CommandRing.FLUSH_TEX);
         long t0 = SpikeProf.enabled ? System.nanoTime() : 0L;
         try {
             Shadow.syncTextureToGL();
@@ -1055,7 +1041,7 @@ public final class Vulkan {
 
     public static void glTexSubImage2D(int target, int level, int x, int y, int width, int height,
                                        int format, int type, IntBuffer data) {
-        if (active()) CommandRing.flush();
+        if (active()) CommandRing.flush(CommandRing.FLUSH_TEX);
         long t0 = SpikeProf.enabled ? System.nanoTime() : 0L;
         try {
             Shadow.syncTextureToGL();
@@ -1075,7 +1061,7 @@ public final class Vulkan {
 
     public static void glCopyTexSubImage2D(int target, int level, int xOffset, int yOffset,
                                            int x, int y, int width, int height) {
-        if (active()) CommandRing.flush();
+        if (active()) CommandRing.flush(CommandRing.FLUSH_TEX);
         long t0 = SpikeProf.enabled ? System.nanoTime() : 0L;
         try {
             if (active()) {
@@ -1111,7 +1097,7 @@ public final class Vulkan {
 
     public static void useProgram(int id) {
         if (active()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_OTHER);
             activeProgram = id;
             changed();
             PostEffects.use(id);
@@ -1119,7 +1105,7 @@ public final class Vulkan {
     }
     public static void deleteProgram(int id) {
         if (active()) {
-            CommandRing.flush();
+            CommandRing.flush(CommandRing.FLUSH_OTHER);
             if (activeProgram == id) activeProgram = 0;
             PostEffects.delete(id);
         }
@@ -1132,7 +1118,7 @@ public final class Vulkan {
     public static String timings() { return TIMING && active() ? timing(false) : ""; }
 
     public static String stages() { return TIMING && active() ? timing(true) : ""; }
-    public static void stage(int id) { if (TIMING && active()) { CommandRing.flush(); mark(id); } }
+    public static void stage(int id) { if (TIMING && active()) { CommandRing.flush(CommandRing.FLUSH_OTHER); mark(id); } }
     private static native String timing(boolean details);
     private static native void mark(int stage);
     private static native String open(long display, long window, boolean vsync, boolean threaded, boolean timed,
@@ -1144,7 +1130,7 @@ public final class Vulkan {
     private static native void reconfigure(long display, long window, boolean vsync);
     private static native void close();
     private static native void present(boolean retain);
-    public static void drain() { CommandRing.flush(); nativeDrain(); }
+    public static void drain() { CommandRing.flush(CommandRing.FLUSH_FRAME); nativeDrain(); }
     private static native void nativeDrain();
     private static native void clear(int mask, boolean shadowed);
     private static native void arrays(int mode, int first, int count, int changes);
@@ -1166,18 +1152,18 @@ public final class Vulkan {
                                         IntBuffer data, int position);
     private static native void copyImage(int id, int level, int dx, int dy, int x, int y, int width, int height);
     public static void read(int x, int y, int width, int height, int format, ByteBuffer result) {
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_FRAME);
         nativeRead(x, y, width, height, format, result);
     }
     private static native void nativeRead(int x, int y, int width, int height, int format, ByteBuffer result);
     public static boolean upload(int id, int capacity, int offset, ByteBuffer source, int size, long budget, int coverage) {
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_OTHER);
         return nativeUpload(id, capacity, offset, source, size, budget, coverage);
     }
     private static native boolean nativeUpload(int id, int capacity, int offset, ByteBuffer source, int size, long budget, int coverage);
     public static boolean uploadFallbackBuffer(int id, ByteBuffer source, int bytes) {
         if (!active() || id == 0 || source == null || bytes <= 0) return false;
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_MESH);
         return nativeUploadFallback(id, source, bytes);
     }
     public static boolean drawFallbackBuffer(int id) {
@@ -1192,7 +1178,7 @@ public final class Vulkan {
     }
     public static void discardFallbackBuffer(int id) {
         if (!active() || id == 0) return;
-        CommandRing.flush();
+        CommandRing.flush(CommandRing.FLUSH_MESH);
         nativeDiscardFallback(id);
     }
     private static native boolean nativeUploadFallback(int id, ByteBuffer source, int bytes);
@@ -1207,13 +1193,13 @@ public final class Vulkan {
         pages.clear();
     }
     private static native void drawLayer(IntBuffer pages, int words, boolean ordered, int changes);
-    public static void discard(int id) { CommandRing.flush(); nativeDiscard(id); }
+    public static void discard(int id) { CommandRing.flush(CommandRing.FLUSH_OTHER); nativeDiscard(id); }
     private static native void nativeDiscard(int id);
     public static void draw(int id, int[] ranges, int count) { drawPage(id, ranges, count, state()); }
     private static native void drawPage(int id, int[] ranges, int count, int changes);
     public static void cullBoxes(FloatBuffer boxes, ByteBuffer flags, ByteBuffer outVis,
                                  int count, float[] viewProj16) {
-        if (FLUSH_BEFORE_CULL) CommandRing.flush();
+        if (FLUSH_BEFORE_CULL) CommandRing.flush(CommandRing.FLUSH_OTHER);
         nativeCullBoxes(boxes, flags, outVis, count, viewProj16);
     }
     private static native void nativeCullBoxes(FloatBuffer boxes, ByteBuffer flags, ByteBuffer outVis,

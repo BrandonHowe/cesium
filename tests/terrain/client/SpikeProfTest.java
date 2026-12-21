@@ -9,6 +9,13 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
+import com.google.common.util.concurrent.ListenableFuture;
+import net.minecraft.network.INetHandler;
+import net.minecraft.network.Packet;
+import net.minecraft.network.PacketBuffer;
+import net.minecraft.network.PacketThreadUtil;
+import net.minecraft.network.ThreadQuickExitException;
+import net.minecraft.util.IThreadListener;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -55,13 +62,30 @@ public final class SpikeProfTest {
             SpikeProf.beginTerrain();
             SpikeProf.endTerrain();
             SpikeProf.beginEntities();
+            SpikeProf.beginEntity(new FakeEntityPlayer());
+            SpikeProf.endEntity();
+            SpikeProf.beginTileEntity(new FakeTileSkull());
+            SpikeProf.endTileEntity();
             SpikeProf.endEntities();
+            SpikeProf.beginParticles();
+            SpikeProf.endParticles();
+            SpikeProf.beginSky();
+            SpikeProf.endSky();
+            SpikeProf.beginHand();
+            SpikeProf.endHand();
+            SpikeProf.beginLightmap();
+            SpikeProf.endLightmap();
             SpikeProf.beginHud();
             SpikeProf.endHud();
+            SpikeProf.beginGui();
+            SpikeProf.endGui();
+            SpikeProf.beginFb();
+            SpikeProf.endFb();
             SpikeProf.beginPresent();
             SpikeProf.endPresent();
             SpikeProf.recordEntityCull(123_456L);
             SpikeProf.recordFlush(234_567L);
+            SpikeProf.recordFlush(234_567L, SpikeProf.FLUSH_RING);
             SpikeProf.recordTex(345_678L);
             SpikeProf.recordScheduledTask(5_000_000L, null, null);
             long ret = SpikeProf.frameEnd(1_234_567L);
@@ -226,8 +250,20 @@ public final class SpikeProfTest {
         SpikeProf.endTerrain();
         SpikeProf.beginEntities();
         SpikeProf.endEntities();
+        SpikeProf.beginParticles();
+        SpikeProf.endParticles();
+        SpikeProf.beginSky();
+        SpikeProf.endSky();
+        SpikeProf.beginHand();
+        SpikeProf.endHand();
+        SpikeProf.beginLightmap();
+        SpikeProf.endLightmap();
         SpikeProf.beginHud();
         SpikeProf.endHud();
+        SpikeProf.beginGui();
+        SpikeProf.endGui();
+        SpikeProf.beginFb();
+        SpikeProf.endFb();
         SpikeProf.beginPresent();
         SpikeProf.endPresent();
         SpikeProf.recordEntityCull(410_000L);
@@ -253,14 +289,211 @@ public final class SpikeProfTest {
         String joined = join(summary);
         require(SpikeProf.totalFramesForTest() == 1L, "expected 1 recorded frame");
         require(joined.contains("(2)") && joined.contains("2.50ms"), "missing tick count or frame ms: " + joined);
-        require(joined.contains("cull=0.41") && joined.contains("fl=1.20(2)")
-                && joined.contains("tex=0.05") && joined.contains("pkts=3/max=8.20ms[SpikeProfTest$FakeSlowPacketTask]"),
+        require(joined.contains("cull=0.41") && joined.contains("fl=1.20(2:oth=2)")
+                && joined.contains("tex=0.05")
+                && joined.contains("pkts=3/max=8.20ms[SpikeProfTest$FakeSlowPacketTask]/top=1x(8.20ms)[SpikeProfTest$FakeSlowPacketTask]"),
                 "missing sub-phase attribution in summary:\n" + joined);
         SpikeProf.awaitFlush();
     }
 
     private static final class FakeSlowPacketTask implements Runnable {
         @Override public void run() {}
+    }
+
+    private static final class FakeEntityPlayer {}
+    private static final class FakeEntityArmorStand {}
+    private static final class FakeEntityItem {}
+    private static final class FakeTileSkull {}
+    private static final class FakeTileSign {}
+
+    private static class FakePacketBase implements Packet<INetHandler> {
+        @Override public void func_148837_a(PacketBuffer buf) {}
+        @Override public void func_148840_b(PacketBuffer buf) {}
+        @Override public void func_148833_a(INetHandler handler) {}
+    }
+    private static final class FakeChunkPacket extends FakePacketBase {}
+    private static final class FakeTeleportPacket extends FakePacketBase {}
+
+    private static final class FakeOptiFinePacketRunnable implements Runnable {
+        final Packet<?> val$packetIn;
+        FakeOptiFinePacketRunnable(Packet<?> pkt) { this.val$packetIn = pkt; }
+        @Override public void run() {}
+    }
+
+    private static void testEntityAndTileBreakdownAndOverflow(File tempDir) {
+        SpikeProf.setLogDirForTest(tempDir);
+        SpikeProf.resetForTest();
+        SpikeProf.start(0);
+        SpikeProf.frameStart();
+
+        // Top-2 entity attribution + nested beginEntity must NOT double-count.
+        SpikeProf.beginEntity(new FakeEntityPlayer());
+        SpikeProf.beginEntity(new FakeEntityArmorStand()); // nested draw inside player
+        SpikeProf.endEntity();
+        SpikeProf.endEntity();
+        SpikeProf.endEntity(); // stray unbalanced exit is harmless
+
+        SpikeProf.recordEntitySample(FakeEntityPlayer.class, 4_810_000L);
+        SpikeProf.recordEntitySample(FakeEntityArmorStand.class, 1_120_000L);
+        SpikeProf.recordEntitySample(FakeEntityArmorStand.class, 500_000L);
+        SpikeProf.recordEntitySample(FakeEntityItem.class, 200_000L);
+
+        // Tile entity attribution + nested beginTileEntity safety.
+        SpikeProf.beginTileEntity(new FakeTileSkull());
+        SpikeProf.beginTileEntity(new FakeTileSign());
+        SpikeProf.endTileEntity();
+        SpikeProf.endTileEntity();
+        SpikeProf.recordTileEntitySample(FakeTileSkull.class, 710_000L);
+        SpikeProf.recordTileEntitySample(FakeTileSign.class, 140_000L);
+
+        SpikeProf.frameEnd(9_000_000L);
+        String s1 = join(SpikeProf.stop());
+        // Total entities = 1 (nested outer player) + 1 (player) + 2 (armor stand) + 1 (item) = 5.
+        require(s1.contains("eEnt=") && s1.contains("(5:SpikeProfTest$FakeEntityPlayer=")
+                && s1.contains("/2,SpikeProfTest$FakeEntityArmorStand=1.62/2)"),
+                "entity breakdown wrong:\n" + s1);
+        require(s1.contains("eTe=") && s1.contains("(3:SpikeProfTest$FakeTileSkull=")
+                && s1.contains("/2)"),
+                "tile entity breakdown wrong:\n" + s1);
+        SpikeProf.awaitFlush();
+
+        // Overflow (>16 distinct classes) goes into 17th OTHER bucket cleanly.
+        SpikeProf.resetForTest();
+        SpikeProf.start(0);
+        SpikeProf.frameStart();
+        Class<?>[] sixteen = {
+                Byte.class, Short.class, Integer.class, Long.class, Float.class, Double.class,
+                Boolean.class, Character.class, String.class, Object.class, Number.class,
+                Void.class, Thread.class, StringBuilder.class, StringBuffer.class, Math.class
+        };
+        for (int i = 0; i < sixteen.length; i++) {
+            SpikeProf.recordEntitySample(sixteen[i], 10_000L);
+            SpikeProf.recordTileEntitySample(sixteen[i], 10_000L);
+        }
+        // 17th & 18th classes overflow into OTHER with heavy duration so OTHER wins top slot!
+        SpikeProf.recordEntitySample(FakeEntityPlayer.class, 2_000_000L);
+        SpikeProf.recordEntitySample(FakeEntityArmorStand.class, 1_500_000L);
+        SpikeProf.recordTileEntitySample(FakeTileSkull.class, 1_200_000L);
+        SpikeProf.recordTileEntitySample(FakeTileSign.class, 800_000L);
+        SpikeProf.frameEnd(6_000_000L);
+        String s2 = join(SpikeProf.stop());
+        require(s2.contains("eEnt=3.66(18:OTHER=3.50/2,"), "entity overflow OTHER wrong:\n" + s2);
+        require(s2.contains("eTe=2.16(18:OTHER=2.00/2)"), "tile entity overflow OTHER wrong:\n" + s2);
+        SpikeProf.awaitFlush();
+    }
+
+    private static void testFlushReasonBreakdown(File tempDir) {
+        SpikeProf.setLogDirForTest(tempDir);
+        SpikeProf.resetForTest();
+        SpikeProf.start(0);
+        SpikeProf.frameStart();
+
+        for (int i = 0; i < 12; i++) SpikeProf.recordFlush(5_000L, SpikeProf.FLUSH_RING);
+        for (int i = 0; i < 4; i++) SpikeProf.recordFlush(10_000L, SpikeProf.FLUSH_MESH);
+        SpikeProf.recordFlush(10_000L, SpikeProf.FLUSH_DRAW);
+        SpikeProf.recordFlush(10_000L, SpikeProf.FLUSH_TEX);
+        SpikeProf.recordFlush(10_000L, SpikeProf.FLUSH_TEX);
+        SpikeProf.recordFlush(10_000L, SpikeProf.FLUSH_LIST);
+        SpikeProf.recordFlush(10_000L, SpikeProf.FLUSH_FRAME);
+        SpikeProf.recordFlush(10_000L, SpikeProf.FLUSH_SHADOW);
+        SpikeProf.recordFlush(10_000L, SpikeProf.FLUSH_OTHER);
+        SpikeProf.recordFlush(10_000L, 999); // invalid reason -> FLUSH_OTHER
+
+        SpikeProf.frameEnd(5_000_000L);
+        String summary = join(SpikeProf.stop());
+        require(summary.contains("fl=0.18(24:ring=12,mesh=4,draw=1,tex=2,list=1,fr=1,shd=1,oth=2)"),
+                "flush reason breakdown wrong:\n" + summary);
+        SpikeProf.awaitFlush();
+    }
+
+    private static void testPacketUnwrappingAndFloodTop(File tempDir) {
+        SpikeProf.setLogDirForTest(tempDir);
+        SpikeProf.resetForTest();
+        SpikeProf.start(0);
+        SpikeProf.frameStart();
+
+        // Capture a real net.minecraft.network.PacketThreadUtil$1 instance!
+        final Runnable[] captured = new Runnable[1];
+        IThreadListener listener = new IThreadListener() {
+            @Override public ListenableFuture<Object> func_152344_a(Runnable r) {
+                captured[0] = r;
+                return null;
+            }
+            @Override public boolean func_152345_ab() { return false; }
+        };
+        try {
+            PacketThreadUtil.func_180031_a(new FakeChunkPacket(), null, listener);
+        } catch (ThreadQuickExitException expected) {
+            // Expected control-flow throw from PacketThreadUtil.
+        }
+        require(captured[0] != null, "failed to capture PacketThreadUtil$1");
+        require("net.minecraft.network.PacketThreadUtil$1".equals(captured[0].getClass().getName()),
+                "unexpected runnable class: " + captured[0].getClass().getName());
+
+        // Verify live runScheduledTask unwraps FutureTask -> RunnableAdapter -> PacketThreadUtil$1 -> FakeChunkPacket.
+        Logger logger = LogManager.getLogger(SpikeProfTest.class);
+        FutureTask<Object> ft = new FutureTask<>(Executors.callable(captured[0]));
+        SpikeProf.runScheduledTask(ft, logger);
+        // Verify OptiFine-style val$packetIn synthetic runnable also unwraps via type scan!
+        Object ofCallable = Executors.callable(new FakeOptiFinePacketRunnable(new FakeTeleportPacket()));
+        Class<?> unwrappedOf = SpikeProf.unwrapTaskClass(ofCallable, null);
+        require(unwrappedOf == FakeTeleportPacket.class,
+                "OptiFine-style packet runnable failed to unwrap: " + unwrappedOf);
+
+        // Simulate 1 slow chunk packet (3.01ms) + 142 flood teleport packets (total 4.12ms).
+        SpikeProf.recordScheduledTask(3_010_000L, Executors.callable(captured[0]), null);
+        for (int i = 0; i < 142; i++) {
+            long dt = i < 141 ? 29_000L : 31_000L; // 141*29000 + 31000 = 4,120,000 ns = 4.12 ms
+            SpikeProf.recordScheduledTask(dt, ofCallable, null);
+        }
+
+        SpikeProf.frameEnd(10_000_000L);
+        String summary = join(SpikeProf.stop());
+        require(summary.contains("pkts=144/max=3.01ms[SpikeProfTest$FakeChunkPacket]/top=142x(4.12ms)[SpikeProfTest$FakeTeleportPacket]"),
+                "packet unwrapping/flood top wrong:\n" + summary);
+        SpikeProf.awaitFlush();
+    }
+
+    private static void testOthSubPhaseNonOverlapping(File tempDir) {
+        SpikeProf.setLogDirForTest(tempDir);
+        SpikeProf.resetForTest();
+        SpikeProf.start(0);
+        SpikeProf.frameStart();
+
+        // Populate sub-phases inside ent (entCull/eEnt/eTe) and side-costs (fl/tex):
+        // NONE of those should be subtracted from oth!
+        SpikeProf.recordEntityCull(400_000L);
+        SpikeProf.recordEntitySample(FakeEntityPlayer.class, 1_500_000L);
+        SpikeProf.recordTileEntitySample(FakeTileSkull.class, 500_000L);
+        SpikeProf.recordFlush(200_000L, SpikeProf.FLUSH_RING);
+        SpikeProf.recordTex(300_000L);
+
+        // 14 non-overlapping top-level phases summing to 13.50 ms out of 15.00 ms -> oth must be exactly 1.50 ms!
+        SpikeProf.recordFrame(15_000_000L,
+                1_000_000L, 2_000_000L, 1,   // pkt=1.00, tick=2.00(1)
+                500_000L, 500_000L,          // setup=0.50, upl=0.50
+                1_000_000L, 3_000_000L,      // ter=1.00, ent=3.00
+                1_200_000L, 800_000L,        // part=1.20, sky=0.80
+                400_000L, 300_000L,          // hand=0.40, lmap=0.30
+                700_000L, 600_000L,          // hud=0.70, gui=0.60
+                500_000L, 1_000_000L,        // fb=0.50, pres=1.00
+                400_000L, 200_000L, 1, 300_000L,
+                0, 0L, null);
+
+        // Second frame where sum > frameNs: oth must clamp cleanly at 0.00!
+        SpikeProf.recordFrame(2_000_000L,
+                1_000_000L, 1_000_000L, 1,
+                500_000L, 500_000L, 500_000L, 500_000L,
+                500_000L, 500_000L, 500_000L, 500_000L,
+                500_000L, 500_000L, 500_000L, 500_000L,
+                0L, 0L, 0, 0L, 0, 0L, null);
+
+        String summary = join(SpikeProf.stop());
+        require(summary.contains("part=1.20 sky=0.80 hand=0.40 lmap=0.30 hud=0.70 gui=0.60 fb=0.50 pres=1.00 oth=1.50"),
+                "sub-phase oth attribution wrong:\n" + summary);
+        require(summary.contains("#2 @1s 2.00ms:") && summary.contains("oth=0.00"),
+                "clamped oth=0.00 missing:\n" + summary);
+        SpikeProf.awaitFlush();
     }
 
     private static void testFormattingAndHistogram() {
@@ -290,6 +523,10 @@ public final class SpikeProfTest {
             testCommandValidationAndToggle(tempDir);
             testRecordingAttributionAndAutoShutoff(tempDir);
             testRealHooksAndReentrancy(tempDir);
+            testEntityAndTileBreakdownAndOverflow(tempDir);
+            testFlushReasonBreakdown(tempDir);
+            testPacketUnwrappingAndFloodTop(tempDir);
+            testOthSubPhaseNonOverlapping(tempDir);
         } catch (Exception e) {
             throw new AssertionError(e);
         } finally {
