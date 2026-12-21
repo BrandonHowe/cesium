@@ -216,6 +216,7 @@ public final class DirectTest implements Opcodes {
     public static void run() {
         sites(true);
         sites(false);
+        OptiFineHooksTest.run();
         System.out.println("PASS direct Forge call sites");
     }
 

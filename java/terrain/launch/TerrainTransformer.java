@@ -50,15 +50,19 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
         boolean centers = world && !Boolean.getBoolean("nativeterrain.noCenters");
         boolean light = world && !Boolean.getBoolean("nativeterrain.noLightPath");
         boolean tile = VULKAN && TileHooks.targets(mappedName);
+        boolean debox = VULKAN && OptiFineSupport.installed()
+                && !Boolean.getBoolean("nativeterrain.noOptiFineDebox");
+        boolean optifine = debox && OptiFineHooks.targets(mappedName);
         // Independent of the renderer in use. Skipped entirely on request.
         boolean memory = "net.minecraft.client.Minecraft".equals(mappedName)
                 && !Boolean.getBoolean("nativeterrain.keepWorldGc");
-        if (!section && !info && !global && !intercept && !sky && !occupancy && !watcher && !centers && !light && !memory && !tile)
+        if (!section && !info && !global && !intercept && !sky && !occupancy && !watcher && !centers && !light && !memory && !tile && !optifine)
             return bytes;
         if (OptiFineSupport.installed() && !OptiFineSupport.compatible()) return bytes;
 
         ClassNode type = new ClassNode(ASM5);
         new ClassReader(bytes).accept(type, 0);
+        if (optifine) return OptiFineHooks.patch(type) ? write(type) : bytes;
         if (world) {
             boolean changed = centers && VisibilityHooks.centers(type);
             if (light && !refersTo(type, "combinedLight")) changed |= VulkanHooks.worldLight(type);
@@ -124,6 +128,7 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
         if (section && VULKAN && !Boolean.getBoolean("nativeterrain.objectStamps"))
             VisibilityHooks.stamps(type);
         if (section && m5) M5Hooks.section(type);
+        if (section && debox) OptiFineHooks.patchSection(type);
         return write(type);
     }
 

@@ -184,5 +184,6 @@ final class WalkTest {
         }
         System.out.println("PASS 288 independent and 888 consecutive grid walks, material order, frame stamps, routes and clipping");
         System.out.println("PASS 288 M5 grid walks with fog, height bounds, child and parent frustum planes");
+        M5BulkTest.run();
     }
 }

@@ -154,6 +154,8 @@ public final class SectionSearch {
         if (value) updateVersion.incrementAndGet();
     }
 
+    static long updateVersion() { return updateVersion.get(); }
+
     public static List<?> rebuilds(List<?> source, Set<?> prior) {
         SectionSearch search = lookup(source);
         if (search == null || search.nativeWalk == null || search.nativeWalk.stamps == null
