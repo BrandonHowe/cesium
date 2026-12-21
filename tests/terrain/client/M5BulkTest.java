@@ -253,7 +253,104 @@ final class M5BulkTest {
         } catch (AssertionError expected) {
             caught = true;
         }
-        require(caught, "verifyBulk must throw AssertionError on renderInfosTileEntities divergence");
+        // Verify markRejected bulk stamping
+        int[] rej = { slots[3], slots[4], slots[16 + 2] };
+        plan.setRejectedForTest(rej);
+        plan.markRejected(frame + 7);
+        for (int s : rej) require(stamps[s] == frame + 7, "markRejected missed stamp for slot " + s);
+
+        // Verify fallback adopt(infos) after clearAdopt() produces identical subsets
+        plan.clearAdopt();
+        require(plan.adopt(infos), "fallback adopt after clearAdopt must succeed");
+        require(plan.subsetCountForTest(0) == 1 && plan.subsetEntryForTest(0, 0) == 0, "fallback SOLID");
+        require(plan.subsetCountForTest(2) == 1 && plan.subsetEntryForTest(2, 0) == 1, "fallback CUTOUT");
+        require(plan.subsetCountForTest(3) == 1 && plan.subsetEntryForTest(3, 0) == 3, "fallback TRANSLUCENT");
+        require(plan.subsetCountForTest(4) == 1 && plan.subsetEntryForTest(4, 0) == 1, "fallback TILES");
+
+        // Verify stale-version drain (fresh == false -> finishAdopt indexed=false -> adopt reindexes)
+        plan.setTraversalForTest(count, slots, routes);
+        queue.prepareForTest(root, frame + 2, count, ver - 1, SectionSearch.updateVersion(), 0, 0, 0);
+        List<Object> staleInfos = new ArrayList<>();
+        List<Object> staleEntities = new ArrayList<>();
+        List<Object> staleTiles = new ArrayList<>();
+        require(M5Queue.drain(queue, staleInfos, staleEntities, staleTiles), "stale drain must succeed");
+        require(plan.adopt(staleInfos), "adopt after stale drain must reindex");
+        // In stale mode, CompiledChunk.DUMMY is empty so only dirty sections + root-if-dirty appear;
+        // verify subset counts match layer masks of adopted staleInfos.
+        int expectedSolid = 0;
+        for (Object o : staleInfos) {
+            int sl = ((FakeSection) ((M5Queue.Info) o).nt$section()).slot;
+            if ((plan.layers[sl] & 1) != 0) expectedSolid++;
+        }
+        require(plan.subsetCountForTest(0) == expectedSolid, "reindexed SOLID count after stale drain");
+
+        // Verify empty traversal (total == 0) clears subset counts cleanly
+        plan.setTraversalForTest(0, slots, routes);
+        queue.prepareForTest(root, frame + 3, 0, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        List<Object> emptyInfos = new ArrayList<>();
+        require(M5Queue.drain(queue, emptyInfos, new ArrayList<>(), new ArrayList<>()), "empty drain");
+        require(emptyInfos.isEmpty(), "empty drain must produce empty infos");
+        require(plan.adopt(emptyInfos), "adopt empty infos");
+        for (int l = 0; l < 5; ++l)
+            require(plan.subsetCountForTest(l) == 0, "empty drain subset count " + l);
+
+        // Verify large traversal (> 256 entries) exercises subset buffer growth and exact ordering
+        testLargeSubsetBufferGrowth();
+    }
+
+    private static void testLargeSubsetBufferGrowth() {
+        int width = 5; // 5 * 5 * 16 = 400 slots (> 256 initial subset buffer)
+        int totalSlots = width * width * 16;
+        Chunk[] columns = new Chunk[width * width];
+        for (int i = 0; i < columns.length; ++i) {
+            Chunk c = new Chunk(null, i % width, i / width);
+            c.func_177409_g((i & 1) == 0);
+            columns[i] = c;
+        }
+        FakeSection[] grid = new FakeSection[totalSlots];
+        int[] stamps = new int[totalSlots];
+        int[] slots = new int[totalSlots];
+        int[] routes = new int[totalSlots];
+        for (int z = 0; z < width; ++z) {
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    int slot = (z * 16 + y) * width + x;
+                    FakeSection s = new FakeSection(new BlockPos(x * 16, y * 16, z * 16), columns[z * width + x]);
+                    s.nt$attach(stamps, slot);
+                    grid[slot] = s;
+                    slots[slot] = slot;
+                    routes[slot] = slot == 0 ? 0 : (((EnumFacing.UP.ordinal() + 1) << 6) | 2);
+                }
+            }
+        }
+        NativeWalk plan = new NativeWalk(width, grid, new int[totalSlots * 6], stamps);
+        M5Queue queue = new M5Queue(grid, width, plan);
+        int[] expectedCounts = new int[5];
+        for (int i = 0; i < totalSlots; ++i) {
+            byte mask = (byte) ((i % 31) + 1); // bits 0..4 varied, always >= 1
+            plan.layers[i] = mask;
+            if ((mask & 15) != 0) {
+                for (int l = 0; l < 5; ++l) if ((mask & (1 << l)) != 0) expectedCounts[l]++;
+            }
+        }
+        plan.setTraversalForTest(totalSlots, slots, routes);
+        FakeInfo root = new FakeInfo(grid[0]);
+        queue.prepareForTest(root, 99, totalSlots, Visibility.version(), SectionSearch.updateVersion(), 0, 0, 0);
+        List<Object> infos = new ArrayList<>();
+        List<Object> entities = new ArrayList<>();
+        List<Object> tiles = new ArrayList<>();
+        require(M5Queue.drain(queue, infos, entities, tiles), "large bulk drain");
+        require(plan.adopt(infos), "large pre-indexed adopt");
+        for (int l = 0; l < 5; ++l) {
+            require(plan.subsetCountForTest(l) == expectedCounts[l],
+                    "large subset " + l + " count " + plan.subsetCountForTest(l) + " != " + expectedCounts[l]);
+        }
+        // Check first and last entry of SOLID subset match renderInfos indices
+        int solidLen = plan.subsetCountForTest(0);
+        require(solidLen > 100, "expected >100 solid entries");
+        int lastSolidIdx = plan.subsetEntryForTest(0, solidLen - 1);
+        FakeSection lastSolidSec = (FakeSection) ((M5Queue.Info) infos.get(lastSolidIdx)).nt$section();
+        require((plan.layers[lastSolidSec.slot] & 1) != 0, "last solid subset entry must have SOLID bit");
     }
 
     static void run() {

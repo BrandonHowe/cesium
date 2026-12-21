@@ -20,8 +20,10 @@ import net.minecraft.client.renderer.chunk.RenderChunk;
 import net.minecraft.client.renderer.culling.ClippingHelper;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.culling.ICamera;
+import net.minecraft.entity.DataWatcher;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLiving;
+import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.monster.EntityGuardian;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.projectile.EntityWitherSkull;
@@ -39,6 +41,7 @@ import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.ClassInheritanceMultiMap;
 import net.minecraft.world.chunk.Chunk;
+import terrain.client.M5Queue;
 import terrain.client.SectionEntry;
 
 /**
@@ -91,6 +94,8 @@ public final class EntityCull {
     private static final MethodHandle MULTI_MAP_VALUES;
     private static final MethodHandle INFO_SECTION;
     private static final MethodHandle TILE_RENDER_BOX;
+    private static final MethodHandle WATCHER_MIRROR;
+    private static final MethodHandle WATCHER_STAMP;
     private static final AxisAlignedBB INFINITE_AABB;
 
     static {
@@ -131,6 +136,26 @@ public final class EntityCull {
         }
         TILE_RENDER_BOX = tileBox;
         INFINITE_AABB = infiniteBox;
+
+        MethodHandle wMirror = null;
+        MethodHandle wStamp = null;
+        try {
+            Field mf = DataWatcher.class.getDeclaredField("terrain$mirror");
+            Field sf = DataWatcher.class.getDeclaredField("terrain$stamp");
+            if (mf.getType() == DataWatcher.WatchableObject[].class && sf.getType() == int.class) {
+                mf.setAccessible(true);
+                sf.setAccessible(true);
+                wMirror = lookup.unreflectGetter(mf)
+                        .asType(MethodType.methodType(DataWatcher.WatchableObject[].class, DataWatcher.class));
+                wStamp = lookup.unreflectGetter(sf)
+                        .asType(MethodType.methodType(int.class, DataWatcher.class));
+            }
+        } catch (ReflectiveOperationException | SecurityException ignored) {
+            wMirror = null;
+            wStamp = null;
+        }
+        WATCHER_MIRROR = wMirror;
+        WATCHER_STAMP = wStamp;
     }
 
     private static MethodHandle findGetter(MethodHandles.Lookup lookup, Class<?> owner, String name, Class<?> type) {
@@ -143,18 +168,55 @@ public final class EntityCull {
         }
     }
 
-    private static final ClassValue<Boolean> STOCK_ENTITY = new ClassValue<Boolean>() {
-        @Override protected Boolean computeValue(Class<?> type) {
-            return type.getName().startsWith("net.minecraft.");
+    private static final int CF_PROTECTED = 1;
+    private static final int CF_LIVING = 2;
+    private static final int CF_GUARDIAN = 4;
+    private static final int CF_PLAYER = 8;
+    private static final int CF_WATCHER_NAME = 16;
+
+    private static final ClassValue<Integer> ENTITY_FLAGS = new ClassValue<Integer>() {
+        @Override protected Integer computeValue(Class<?> type) {
+            int flags = 0;
+            boolean stock = type.getName().startsWith("net.minecraft.");
+            if (!stock || EntityWitherSkull.class.isAssignableFrom(type)) flags |= CF_PROTECTED;
+            if (EntityLiving.class.isAssignableFrom(type)) flags |= CF_LIVING;
+            if (EntityGuardian.class.isAssignableFrom(type)) flags |= CF_GUARDIAN;
+            if (EntityPlayer.class.isAssignableFrom(type)) flags |= CF_PLAYER;
+            if (stock && (flags & CF_PLAYER) == 0 && usesStockWatcherName(type)) {
+                flags |= CF_WATCHER_NAME;
+            }
+            return flags;
         }
     };
 
-    // Reusable direct native buffers (never reallocated in steady state).
+    private static boolean usesStockWatcherName(Class<?> type) {
+        try {
+            if (type.getMethod("func_145818_k_").getDeclaringClass() != Entity.class) return false;
+            if (type.getMethod("func_174833_aM").getDeclaringClass() != Entity.class) return false;
+            Class<?> forRender = type.getMethod("func_94059_bO").getDeclaringClass();
+            return forRender == Entity.class || forRender == EntityLivingBase.class;
+        } catch (ReflectiveOperationException | SecurityException e) {
+            return false;
+        }
+    }
+
+    // Reusable direct native buffers and flat Java staging mirrors (never reallocated in steady state).
     private static int boxCapacity = INITIAL_CAP;
     private static FloatBuffer boxesBuf = allocateFloatBuffer(INITIAL_CAP * 6);
     private static ByteBuffer flagsBuf = allocateByteBuffer(INITIAL_CAP);
     private static ByteBuffer outVisBuf = allocateByteBuffer(INITIAL_CAP);
+    private static float[] boxesArr = new float[INITIAL_CAP * 6];
+    private static byte[] flagsArr = new byte[INITIAL_CAP];
+    private static byte[] outVisArr = new byte[INITIAL_CAP];
     private static double[] auditBoxes;
+
+    // Pass-local chunk column cache for non-M5Queue.Node sections (cleared before prepareEntities returns).
+    private static final int CHUNK_CACHE_SIZE = 256;
+    private static final int CHUNK_CACHE_MASK = CHUNK_CACHE_SIZE - 1;
+    private static final long[] chunkCacheKeys = new long[CHUNK_CACHE_SIZE];
+    private static final int[] chunkCacheEpoch = new int[CHUNK_CACHE_SIZE];
+    private static final Chunk[] chunkCacheVals = new Chunk[CHUNK_CACHE_SIZE];
+    private static int chunkEpoch;
 
     // Reusable candidate staging arrays (shared between entities & tiles passes, which are sequential).
     private static Object[] candItems = new Object[INITIAL_CAP];
@@ -186,7 +248,7 @@ public final class EntityCull {
 
     // Reusable 6-plane unit-normal frustum extracted once per pass from ClippingHelper.clippingMatrix.
     private static final float[] frustumPlanes = new float[24];
-    private static final float[] frustumAbs = new float[18];
+    private static final float[] frustumAbsSum = new float[6];
 
     // Audit / diagnostic counters.
     private static long tested, frustumCulled, wallCulled;
@@ -212,12 +274,17 @@ public final class EntityCull {
         boxesBuf = allocateFloatBuffer(next * 6);
         flagsBuf = allocateByteBuffer(next);
         outVisBuf = allocateByteBuffer(next);
-        if (auditBoxes != null) auditBoxes = new double[next * 6];
+        boxesArr = Arrays.copyOf(boxesArr, next * 6);
+        flagsArr = Arrays.copyOf(flagsArr, next);
+        outVisArr = new byte[next];
+        if (auditBoxes != null) auditBoxes = Arrays.copyOf(auditBoxes, next * 6);
     }
 
     private static void ensureAuditBoxes(int needed) {
-        if (auditBoxes == null || auditBoxes.length < needed * 6) {
+        if (auditBoxes == null) {
             auditBoxes = new double[Math.max(boxCapacity, needed) * 6];
+        } else if (auditBoxes.length < needed * 6) {
+            auditBoxes = Arrays.copyOf(auditBoxes, Math.max(boxCapacity, needed) * 6);
         }
     }
 
@@ -313,13 +380,17 @@ public final class EntityCull {
     }
 
     static boolean isProtectedEntity(Entity e, Entity viewEntity, Entity localPlayer) {
+        return isProtectedEntityFast(e, ENTITY_FLAGS.get(e.getClass()), viewEntity, localPlayer);
+    }
+
+    private static boolean isProtectedEntityFast(Entity e, int cf, Entity viewEntity, Entity localPlayer) {
         if (e == viewEntity) return true;
-        if (localPlayer != null && e.field_70153_n == localPlayer) return true;
+        if (e.field_70153_n != null && e.field_70153_n == localPlayer) return true;
         if (e.field_70158_ak) return true; // ignoreFrustumCheck
-        if (e instanceof EntityWitherSkull) return true;
-        if (e instanceof EntityLiving && ((EntityLiving) e).func_110167_bD()) return true; // leashed
-        if (e instanceof EntityGuardian && ((EntityGuardian) e).func_175474_cn()) return true; // beam target
-        return !STOCK_ENTITY.get(e.getClass());
+        if ((cf & (CF_PROTECTED | CF_LIVING | CF_GUARDIAN)) == 0) return false;
+        if ((cf & CF_PROTECTED) != 0) return true;
+        if ((cf & CF_LIVING) != 0 && ((EntityLiving) e).func_110167_bD()) return true; // leashed
+        return (cf & CF_GUARDIAN) != 0 && ((EntityGuardian) e).func_175474_cn(); // beam target
     }
 
     static boolean canRenderName(Entity e, Entity pointedEntity) {
@@ -328,6 +399,59 @@ public final class EntityCull {
                 || e.func_174833_aM()   // getAlwaysRenderNameTag()
                 || e.func_94059_bO()    // getAlwaysRenderNameTagForRender()
                 || e == pointedEntity;
+    }
+
+    private static boolean canRenderNameFast(Entity e, int cf, Entity pointedEntity, boolean auditing) {
+        boolean result;
+        if ((cf & CF_PLAYER) != 0 || e == pointedEntity) {
+            result = true;
+        } else if ((cf & CF_WATCHER_NAME) != 0) {
+            result = watcherHasName(e);
+        } else {
+            result = e.func_145818_k_() || e.func_174833_aM() || e.func_94059_bO();
+        }
+        if (auditing) {
+            boolean expected = canRenderName(e, pointedEntity);
+            if (result != expected) {
+                throw new AssertionError("EntityCull fast canRenderName diverged for " + e.getClass().getName()
+                        + ": got " + result + " expected " + expected);
+            }
+        }
+        return result;
+    }
+
+    private static boolean watcherHasName(Entity e) {
+        if (WATCHER_MIRROR != null && WATCHER_STAMP != null) {
+            DataWatcher dw = e.func_70096_w();
+            if (dw != null) {
+                try {
+                    // Single volatile acquire load establishes happens-before with writer updates.
+                    int stamp = (int) WATCHER_STAMP.invokeExact(dw);
+                    if (stamp != Integer.MIN_VALUE || WATCHER_MIRROR != null) {
+                        DataWatcher.WatchableObject[] mirror =
+                                (DataWatcher.WatchableObject[]) WATCHER_MIRROR.invokeExact(dw);
+                        if (mirror != null && mirror.length > 3) {
+                            DataWatcher.WatchableObject w2 = mirror[2];
+                            DataWatcher.WatchableObject w3 = mirror[3];
+                            if (w2 != null && w3 != null) {
+                                Object o2 = w2.func_75669_b();
+                                if (o2 instanceof String) {
+                                    if (!((String) o2).isEmpty()) return true;
+                                    Object o3 = w3.func_75669_b();
+                                    if (o3 instanceof Byte) {
+                                        return ((Byte) o3).byteValue() == 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // Fall through to standard getters below.
+                }
+            }
+        }
+        // Stock entities with CF_WATCHER_NAME never have func_94059_bO() true unless func_174833_aM() is true.
+        return e.func_145818_k_() || e.func_174833_aM();
     }
 
     /**
@@ -372,10 +496,7 @@ public final class EntityCull {
         frustumPlanes[pOff + 1] = ny;
         frustumPlanes[pOff + 2] = nz;
         frustumPlanes[pOff + 3] = d;
-        int aOff = idx * 3;
-        frustumAbs[aOff] = Math.abs(nx);
-        frustumAbs[aOff + 1] = Math.abs(ny);
-        frustumAbs[aOff + 2] = Math.abs(nz);
+        frustumAbsSum[idx] = Math.abs(nx) + Math.abs(ny) + Math.abs(nz);
         return true;
     }
 
@@ -388,14 +509,15 @@ public final class EntityCull {
      * inside all 6 planes with >0.05 block margin.
      */
     static int classifySectionBox(float cx, float cy, float cz, float padOutside) {
+        final float[] planes = frustumPlanes;
+        final float[] absSums = frustumAbsSum;
         float outsideExtent = 8.0f + padOutside;
         boolean allInside = true;
         for (int p = 0; p < 6; ++p) {
-            int pOff = p * 4;
-            int aOff = p * 3;
-            float dist = frustumPlanes[pOff] * cx + frustumPlanes[pOff + 1] * cy
-                    + frustumPlanes[pOff + 2] * cz + frustumPlanes[pOff + 3];
-            float absSum = frustumAbs[aOff] + frustumAbs[aOff + 1] + frustumAbs[aOff + 2];
+            int pOff = p << 2;
+            float dist = planes[pOff] * cx + planes[pOff + 1] * cy
+                    + planes[pOff + 2] * cz + planes[pOff + 3];
+            float absSum = absSums[p];
             if (dist + outsideExtent * absSum < -0.05f) return SEC_OUTSIDE;
             if (dist - 8.0f * absSum <= 0.05f) allInside = false;
         }
@@ -413,11 +535,20 @@ public final class EntityCull {
     }
 
     private static void runNativeCull(int count, float[] viewProj16) {
+        boxesBuf.clear();
+        boxesBuf.put(boxesArr, 0, count * 6);
+        boxesBuf.rewind();
+        flagsBuf.clear();
+        flagsBuf.put(flagsArr, 0, count);
+        flagsBuf.rewind();
+        outVisBuf.clear();
         if (testBackend != null) {
             testBackend.cull(boxesBuf, flagsBuf, outVisBuf, count, viewProj16);
         } else {
             Vulkan.cullBoxes(boxesBuf, flagsBuf, outVisBuf, count, viewProj16);
         }
+        outVisBuf.clear();
+        outVisBuf.get(outVisArr, 0, count);
     }
 
     /**
@@ -464,109 +595,190 @@ public final class EntityCull {
         int secCount = 0;
         long passInside = 0, passOutside = 0, passSecAudit = 0;
 
-        for (int i = 0, n = sections.size(); i < n; ++i) {
-            Object info = sections.get(i);
-            RenderChunk section = renderChunkOf(info);
-            if (section == null) return sections;
-            BlockPos pos = section.func_178568_j();
-            if (pos == null) return sections;
-            Chunk chunk = world.func_175726_f(pos);
-            if (chunk == null) continue;
-            ClassInheritanceMultiMap<Entity>[] lists = chunk.func_177429_s();
-            int yIndex = pos.func_177956_o() >> 4;
-            if (yIndex < 0 || yIndex >= lists.length) continue;
-            ClassInheritanceMultiMap<Entity> map = lists[yIndex];
-            if (map == null || map.isEmpty()) continue;
+        final ArrayList<?> secArr = sections.getClass() == ArrayList.class ? (ArrayList<?>) sections : null;
+        int lastCx = Integer.MIN_VALUE, lastCz = Integer.MIN_VALUE;
+        Chunk lastChunk = null;
+        boolean usedChunkCache = false;
+        int cEpoch = 0;
+        Class<?> lastCls = null;
+        int lastCf = 0;
 
-            int sx = pos.func_177958_n(), sy = pos.func_177956_o(), sz = pos.func_177952_p();
-            int secClass = hasPlanes
-                    ? classifySectionBox((float) (sx + 8.0D - camX), (float) (sy + 8.0D - camY),
-                            (float) (sz + 8.0D - camZ), 4.0F)
-                    : SEC_INTERSECT;
+        try {
+            for (int i = 0, n = secArr != null ? secArr.size() : sections.size(); i < n; ++i) {
+                Object info = secArr != null ? secArr.get(i) : sections.get(i);
+                RenderChunk section = (info instanceof SectionEntry)
+                        ? ((SectionEntry) info).nt$section() : renderChunkOf(info);
+                if (section == null) return sections;
+                BlockPos pos = section.func_178568_j();
+                if (pos == null) return sections;
+                int sx = pos.func_177958_n(), sy = pos.func_177956_o(), sz = pos.func_177952_p();
+                int yIndex = sy >> 4;
+                if (yIndex < 0) continue;
 
-            int start = candCount;
-            List<?> rawList = valuesOf(map);
-            if (rawList != null) {
-                for (int j = 0, m = rawList.size(); j < m; ++j) {
-                    Object obj = rawList.get(j);
-                    if (!(obj instanceof Entity)) continue;
-                    Entity e = (Entity) obj;
-                    int bi;
-                    if (secClass == SEC_INSIDE && inSection(e.field_70165_t, e.field_70163_u, e.field_70161_v, sx, sy, sz)) {
-                        if (canRenderName(e, pointedEntity)) {
-                            if (auditing) {
-                                if (!frustum.func_78548_b(e.field_70165_t, e.field_70163_u, e.field_70161_v,
-                                        e.field_70165_t, e.field_70163_u, e.field_70161_v)) {
-                                    throw new AssertionError("Section-inside entity point outside vanilla Frustum");
-                                }
-                                passSecAudit++;
+                int cx = sx >> 4, cz = sz >> 4;
+                Chunk chunk;
+                if (cx == lastCx && cz == lastCz) {
+                    chunk = lastChunk;
+                } else {
+                    chunk = null;
+                    if (section instanceof M5Queue.Node) {
+                        Chunk c = ((M5Queue.Node) section).nt$chunk();
+                        if (c != null && c.field_76635_g == cx && c.field_76647_h == cz) {
+                            chunk = c;
+                        }
+                    }
+                    if (chunk == null) {
+                        if (!usedChunkCache) {
+                            usedChunkCache = true;
+                            cEpoch = ++chunkEpoch;
+                            if (cEpoch == 0) {
+                                Arrays.fill(chunkCacheEpoch, 0);
+                                cEpoch = ++chunkEpoch;
                             }
-                            passInside++;
-                            bi = -1;
+                        }
+                        long key = (((long) cx) << 32) | (cz & 0xffffffffL);
+                        int slot = (cx * 31 + cz) & CHUNK_CACHE_MASK;
+                        if (chunkCacheEpoch[slot] == cEpoch && chunkCacheKeys[slot] == key) {
+                            chunk = chunkCacheVals[slot];
                         } else {
-                            bi = stageEntity(e, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
-                                    boxCount, auditing, true);
+                            chunk = world.func_175726_f(pos);
+                            chunkCacheKeys[slot] = key;
+                            chunkCacheEpoch[slot] = cEpoch;
+                            chunkCacheVals[slot] = chunk;
+                        }
+                    }
+                    lastCx = cx;
+                    lastCz = cz;
+                    lastChunk = chunk;
+                }
+                if (chunk == null) continue;
+                ClassInheritanceMultiMap<Entity>[] lists = chunk.func_177429_s();
+                if (yIndex >= lists.length) continue;
+                ClassInheritanceMultiMap<Entity> map = lists[yIndex];
+                if (map == null) continue;
+                List<?> rawList = valuesOf(map);
+                if (rawList != null) {
+                    if (rawList.isEmpty()) continue;
+                } else if (map.isEmpty()) {
+                    continue;
+                }
+
+                int secClass = hasPlanes
+                        ? classifySectionBox((float) (sx + 8.0D - camX), (float) (sy + 8.0D - camY),
+                                (float) (sz + 8.0D - camZ), 4.0F)
+                        : SEC_INTERSECT;
+
+                int start = candCount;
+                if (rawList != null) {
+                    ArrayList<?> entArr = rawList.getClass() == ArrayList.class ? (ArrayList<?>) rawList : null;
+                    int m = entArr != null ? entArr.size() : rawList.size();
+                    ensureCandCapacity(candCount + m);
+                    ensureBoxCapacity(boxCount + m);
+                    if (auditing) ensureAuditBoxes(boxCount + m);
+                    for (int j = 0; j < m; ++j) {
+                        Object obj = entArr != null ? entArr.get(j) : rawList.get(j);
+                        if (!(obj instanceof Entity)) continue;
+                        Entity e = (Entity) obj;
+                        Class<?> cls = e.getClass();
+                        int cf;
+                        if (cls == lastCls) {
+                            cf = lastCf;
+                        } else {
+                            lastCls = cls;
+                            cf = lastCf = ENTITY_FLAGS.get(cls);
+                        }
+                        int bi;
+                        if (secClass == SEC_INSIDE
+                                && inSection(e.field_70165_t, e.field_70163_u, e.field_70161_v, sx, sy, sz)) {
+                            if (canRenderNameFast(e, cf, pointedEntity, auditing)) {
+                                if (auditing) {
+                                    if (!frustum.func_78548_b(e.field_70165_t, e.field_70163_u, e.field_70161_v,
+                                            e.field_70165_t, e.field_70163_u, e.field_70161_v)) {
+                                        throw new AssertionError("Section-inside entity point outside vanilla Frustum");
+                                    }
+                                    passSecAudit++;
+                                }
+                                passInside++;
+                                bi = -1;
+                            } else {
+                                bi = stageEntity(e, cf, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
+                                        boxCount, auditing, true, true);
+                                if (bi == boxCount) boxCount++;
+                            }
+                        } else if (secClass == SEC_OUTSIDE && canFastDropOutsideEntity(e, cf, viewEntity, localPlayer,
+                                sx, sy, sz, frustum, auditing)) {
+                            passOutside++;
+                            if (auditing) passSecAudit++;
+                            continue;
+                        } else {
+                            bi = stageEntity(e, cf, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
+                                    boxCount, auditing, false, false);
                             if (bi == boxCount) boxCount++;
                         }
-                    } else if (secClass == SEC_OUTSIDE && canFastDropOutsideEntity(e, viewEntity, localPlayer,
-                            sx, sy, sz, frustum, auditing)) {
-                        passOutside++;
-                        if (auditing) passSecAudit++;
-                        continue;
-                    } else {
-                        bi = stageEntity(e, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
-                                boxCount, auditing, false);
-                        if (bi == boxCount) boxCount++;
+                        candItems[candCount] = e;
+                        candBoxIdx[candCount] = bi;
+                        candCount++;
                     }
-                    ensureCandCapacity(candCount + 1);
-                    candItems[candCount] = e;
-                    candBoxIdx[candCount] = bi;
-                    candCount++;
-                }
-            } else {
-                for (Entity e : map) {
-                    if (e == null) continue;
-                    int bi;
-                    if (secClass == SEC_INSIDE && inSection(e.field_70165_t, e.field_70163_u, e.field_70161_v, sx, sy, sz)) {
-                        if (canRenderName(e, pointedEntity)) {
-                            if (auditing) {
-                                if (!frustum.func_78548_b(e.field_70165_t, e.field_70163_u, e.field_70161_v,
-                                        e.field_70165_t, e.field_70163_u, e.field_70161_v)) {
-                                    throw new AssertionError("Section-inside entity point outside vanilla Frustum");
-                                }
-                                passSecAudit++;
-                            }
-                            passInside++;
-                            bi = -1;
+                } else {
+                    for (Entity e : map) {
+                        if (e == null) continue;
+                        Class<?> cls = e.getClass();
+                        int cf;
+                        if (cls == lastCls) {
+                            cf = lastCf;
                         } else {
-                            bi = stageEntity(e, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
-                                    boxCount, auditing, true);
+                            lastCls = cls;
+                            cf = lastCf = ENTITY_FLAGS.get(cls);
+                        }
+                        int bi;
+                        if (secClass == SEC_INSIDE
+                                && inSection(e.field_70165_t, e.field_70163_u, e.field_70161_v, sx, sy, sz)) {
+                            if (canRenderNameFast(e, cf, pointedEntity, auditing)) {
+                                if (auditing) {
+                                    if (!frustum.func_78548_b(e.field_70165_t, e.field_70163_u, e.field_70161_v,
+                                            e.field_70165_t, e.field_70163_u, e.field_70161_v)) {
+                                        throw new AssertionError("Section-inside entity point outside vanilla Frustum");
+                                    }
+                                    passSecAudit++;
+                                }
+                                passInside++;
+                                bi = -1;
+                            } else {
+                                ensureBoxCapacity(boxCount + 1);
+                                if (auditing) ensureAuditBoxes(boxCount + 1);
+                                bi = stageEntity(e, cf, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
+                                        boxCount, auditing, true, true);
+                                if (bi == boxCount) boxCount++;
+                            }
+                        } else if (secClass == SEC_OUTSIDE && canFastDropOutsideEntity(e, cf, viewEntity, localPlayer,
+                                sx, sy, sz, frustum, auditing)) {
+                            passOutside++;
+                            if (auditing) passSecAudit++;
+                            continue;
+                        } else {
+                            ensureBoxCapacity(boxCount + 1);
+                            if (auditing) ensureAuditBoxes(boxCount + 1);
+                            bi = stageEntity(e, cf, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
+                                    boxCount, auditing, false, false);
                             if (bi == boxCount) boxCount++;
                         }
-                    } else if (secClass == SEC_OUTSIDE && canFastDropOutsideEntity(e, viewEntity, localPlayer,
-                            sx, sy, sz, frustum, auditing)) {
-                        passOutside++;
-                        if (auditing) passSecAudit++;
-                        continue;
-                    } else {
-                        bi = stageEntity(e, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
-                                boxCount, auditing, false);
-                        if (bi == boxCount) boxCount++;
+                        ensureCandCapacity(candCount + 1);
+                        candItems[candCount] = e;
+                        candBoxIdx[candCount] = bi;
+                        candCount++;
                     }
-                    ensureCandCapacity(candCount + 1);
-                    candItems[candCount] = e;
-                    candBoxIdx[candCount] = bi;
-                    candCount++;
+                }
+                if (candCount > start) {
+                    ensureSecCapacity(secCount + 1);
+                    secInfos[secCount] = info;
+                    secSources[secCount] = map;
+                    secStarts[secCount] = start;
+                    secEnds[secCount] = candCount;
+                    secCount++;
                 }
             }
-            if (candCount > start) {
-                ensureSecCapacity(secCount + 1);
-                secInfos[secCount] = info;
-                secSources[secCount] = map;
-                secStarts[secCount] = start;
-                secEnds[secCount] = candCount;
-                secCount++;
-            }
+        } finally {
+            if (usedChunkCache) Arrays.fill(chunkCacheVals, null);
         }
 
         sectionInsideSkipped += passInside;
@@ -588,9 +800,12 @@ public final class EntityCull {
         }
 
         filteredEntitySections.clear();
+        filteredEntitySections.ensureCapacity(secCount);
+        ensureEntitySurvCapacity(candCount, secCount);
         int survCount = 0;
         int survSecs = 0;
         long passTested = 0, passFrustum = 0, passWall = 0;
+        final byte[] visArr = outVisArr;
 
         for (int s = 0; s < secCount; ++s) {
             int secSurvStart = survCount;
@@ -599,7 +814,7 @@ public final class EntityCull {
                 int bi = candBoxIdx[k];
                 if (bi >= 0) {
                     passTested++;
-                    byte vis = outVisBuf.get(bi);
+                    byte vis = visArr[bi];
                     if (vis == VIS_FRUSTUM_CULLED) {
                         if (auditing) {
                             int off = bi * 6;
@@ -616,11 +831,9 @@ public final class EntityCull {
                         continue;
                     }
                 }
-                ensureEntitySurvCapacity(survCount + 1, survSecs + 1);
                 entitySurvivors[survCount++] = candItems[k];
             }
             if (survCount > secSurvStart) {
-                ensureEntitySurvCapacity(survCount, survSecs + 1);
                 filteredEntitySections.add(secInfos[s]);
                 entitySurvivingMaps[survSecs] = secSources[s];
                 entitySurvivingStarts[survSecs] = secSurvStart;
@@ -645,30 +858,37 @@ public final class EntityCull {
         return filteredEntitySections;
     }
 
-    private static boolean canFastDropOutsideEntity(Entity e, Entity viewEntity, Entity localPlayer,
+    private static boolean canFastDropOutsideEntity(Entity e, int cf, Entity viewEntity, Entity localPlayer,
                                                     int sx, int sy, int sz, Frustum frustum, boolean auditing) {
-        if (isProtectedEntity(e, viewEntity, localPlayer)) return false;
+        if (isProtectedEntityFast(e, cf, viewEntity, localPlayer)) return false;
         if (!inSection(e.field_70165_t, e.field_70163_u, e.field_70161_v, sx, sy, sz)) return false;
-        if (Math.abs(e.field_70165_t - e.field_70142_S) > 1.0D
-                || Math.abs(e.field_70163_u - e.field_70137_T) > 1.0D
-                || Math.abs(e.field_70161_v - e.field_70136_U) > 1.0D) {
+        if (!(Math.abs(e.field_70165_t - e.field_70142_S) <= 1.0D
+                && Math.abs(e.field_70163_u - e.field_70137_T) <= 1.0D
+                && Math.abs(e.field_70161_v - e.field_70136_U) <= 1.0D)) {
             return false;
         }
         AxisAlignedBB box = e.func_174813_aQ();
         if (box == null) return false;
-        double minX, minY, minZ, maxX, maxY, maxZ;
-        if (box.func_181656_b() || box.func_72320_b() == 0.0D) {
-            minX = e.field_70165_t - 2.0D; minY = e.field_70163_u - 2.0D; minZ = e.field_70161_v - 2.0D;
-            maxX = e.field_70165_t + 2.0D; maxY = e.field_70163_u + 2.0D; maxZ = e.field_70161_v + 2.0D;
-        } else {
-            minX = box.field_72340_a; minY = box.field_72338_b; minZ = box.field_72339_c;
-            maxX = box.field_72336_d; maxY = box.field_72337_e; maxZ = box.field_72334_f;
-            if (!isFiniteBox(minX, minY, minZ, maxX, maxY, maxZ)) return false;
-            if (minX < sx - 2.0D || maxX > sx + 18.0D
+        double minX = box.field_72340_a, minY = box.field_72338_b, minZ = box.field_72339_c;
+        double maxX = box.field_72336_d, maxY = box.field_72337_e, maxZ = box.field_72334_f;
+        if (minX <= maxX && minY <= maxY && minZ <= maxZ) {
+            double edgeSum = (maxX - minX) + (maxY - minY) + (maxZ - minZ);
+            if (edgeSum == 0.0D) {
+                minX = e.field_70165_t - 2.0D; minY = e.field_70163_u - 2.0D; minZ = e.field_70161_v - 2.0D;
+                maxX = e.field_70165_t + 2.0D; maxY = e.field_70163_u + 2.0D; maxZ = e.field_70161_v + 2.0D;
+            } else if (!Double.isFinite(edgeSum) || !Double.isFinite(minX) || !Double.isFinite(minY)
+                    || !Double.isFinite(minZ) || !Double.isFinite(maxX) || !Double.isFinite(maxY)
+                    || !Double.isFinite(maxZ)
+                    || minX < sx - 2.0D || maxX > sx + 18.0D
                     || minY < sy - 2.0D || maxY > sy + 18.0D
                     || minZ < sz - 2.0D || maxZ > sz + 18.0D) {
                 return false;
             }
+        } else if (box.func_181656_b() || box.func_72320_b() == 0.0D) {
+            minX = e.field_70165_t - 2.0D; minY = e.field_70163_u - 2.0D; minZ = e.field_70161_v - 2.0D;
+            maxX = e.field_70165_t + 2.0D; maxY = e.field_70163_u + 2.0D; maxZ = e.field_70161_v + 2.0D;
+        } else {
+            return false;
         }
         if (auditing && frustum.func_78548_b(minX, minY, minZ, maxX, maxY, maxZ)) {
             throw new AssertionError("Section-outside entity fast-drop diverged from vanilla Frustum");
@@ -676,29 +896,40 @@ public final class EntityCull {
         return true;
     }
 
-    private static int stageEntity(Entity e, Entity viewEntity, Entity localPlayer, Entity pointedEntity,
+    private static int stageEntity(Entity e, int cf, Entity viewEntity, Entity localPlayer, Entity pointedEntity,
                                    double camX, double camY, double camZ, int boxIndex, boolean auditing,
-                                   boolean ignoreFrustum) {
-        if (isProtectedEntity(e, viewEntity, localPlayer)) return -1;
+                                   boolean ignoreFrustum, boolean knownNoName) {
+        if (isProtectedEntityFast(e, cf, viewEntity, localPlayer)) return -1;
         AxisAlignedBB box = e.func_174813_aQ();
         if (box == null) return -1;
 
-        double origMinX, origMinY, origMinZ, origMaxX, origMaxY, origMaxZ;
-        if (box.func_181656_b() || box.func_72320_b() == 0.0D) {
+        double origMinX = box.field_72340_a, origMinY = box.field_72338_b, origMinZ = box.field_72339_c;
+        double origMaxX = box.field_72336_d, origMaxY = box.field_72337_e, origMaxZ = box.field_72334_f;
+        if (origMinX <= origMaxX && origMinY <= origMaxY && origMinZ <= origMaxZ) {
+            double edgeSum = (origMaxX - origMinX) + (origMaxY - origMinY) + (origMaxZ - origMinZ);
+            if (edgeSum == 0.0D) {
+                double px = e.field_70165_t, py = e.field_70163_u, pz = e.field_70161_v;
+                origMinX = px - 2.0D; origMinY = py - 2.0D; origMinZ = pz - 2.0D;
+                origMaxX = px + 2.0D; origMaxY = py + 2.0D; origMaxZ = pz + 2.0D;
+                if (!isFiniteBox(origMinX, origMinY, origMinZ, origMaxX, origMaxY, origMaxZ)) return -1;
+            } else if (!Double.isFinite(edgeSum) || !Double.isFinite(origMinX) || !Double.isFinite(origMinY)
+                    || !Double.isFinite(origMinZ) || !Double.isFinite(origMaxX)
+                    || !Double.isFinite(origMaxY) || !Double.isFinite(origMaxZ)) {
+                return -1;
+            }
+        } else if (box.func_181656_b() || box.func_72320_b() == 0.0D) {
             double px = e.field_70165_t, py = e.field_70163_u, pz = e.field_70161_v;
             origMinX = px - 2.0D; origMinY = py - 2.0D; origMinZ = pz - 2.0D;
             origMaxX = px + 2.0D; origMaxY = py + 2.0D; origMaxZ = pz + 2.0D;
+            if (!isFiniteBox(origMinX, origMinY, origMinZ, origMaxX, origMaxY, origMaxZ)) return -1;
         } else {
-            origMinX = box.field_72340_a; origMinY = box.field_72338_b; origMinZ = box.field_72339_c;
-            origMaxX = box.field_72336_d; origMaxY = box.field_72337_e; origMaxZ = box.field_72334_f;
+            return -1;
         }
-        if (!isFiniteBox(origMinX, origMinY, origMinZ, origMaxX, origMaxY, origMaxZ)) return -1;
 
         double dx = Math.abs(e.field_70165_t - e.field_70142_S);
         double dy = Math.abs(e.field_70163_u - e.field_70137_T);
         double dz = Math.abs(e.field_70161_v - e.field_70136_U);
-        if (!Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)
-                || dx > 16.0D || dy > 16.0D || dz > 16.0D) {
+        if (!(dx <= 16.0D && dy <= 16.0D && dz <= 16.0D)) {
             return -1;
         }
 
@@ -711,21 +942,20 @@ public final class EntityCull {
         double minY = origMinY - padBot, maxY = origMaxY + padTop;
         double minZ = origMinZ - padZ, maxZ = origMaxZ + padZ;
 
-        ensureBoxCapacity(boxIndex + 1);
         int off = boxIndex * 6;
-        boxesBuf.put(off, (float) ((minX + maxX) * 0.5D - camX));
-        boxesBuf.put(off + 1, (float) ((minY + maxY) * 0.5D - camY));
-        boxesBuf.put(off + 2, (float) ((minZ + maxZ) * 0.5D - camZ));
-        boxesBuf.put(off + 3, (float) ((maxX - minX) * 0.5D));
-        boxesBuf.put(off + 4, (float) ((maxY - minY) * 0.5D));
-        boxesBuf.put(off + 5, (float) ((maxZ - minZ) * 0.5D));
+        float[] boxes = boxesArr;
+        boxes[off] = (float) ((minX + maxX) * 0.5D - camX);
+        boxes[off + 1] = (float) ((minY + maxY) * 0.5D - camY);
+        boxes[off + 2] = (float) ((minZ + maxZ) * 0.5D - camZ);
+        boxes[off + 3] = (float) ((maxX - minX) * 0.5D);
+        boxes[off + 4] = (float) ((maxY - minY) * 0.5D);
+        boxes[off + 5] = (float) ((maxZ - minZ) * 0.5D);
 
-        byte flag = canRenderName(e, pointedEntity) ? (byte) 0 : FLAG_ALLOW_WALL;
+        byte flag = (knownNoName || !canRenderNameFast(e, cf, pointedEntity, auditing)) ? FLAG_ALLOW_WALL : (byte) 0;
         if (ignoreFrustum) flag |= FLAG_IGNORE_FRUSTUM;
-        flagsBuf.put(boxIndex, flag);
+        flagsArr[boxIndex] = flag;
 
         if (auditing) {
-            ensureAuditBoxes(boxIndex + 1);
             auditBoxes[off] = origMinX;
             auditBoxes[off + 1] = origMinY;
             auditBoxes[off + 2] = origMinZ;
@@ -789,9 +1019,11 @@ public final class EntityCull {
         int secCount = 0;
         long passTileOutside = 0, passTileAudit = 0;
 
-        for (int i = 0, n = sections.size(); i < n; ++i) {
-            Object info = sections.get(i);
-            RenderChunk section = renderChunkOf(info);
+        final ArrayList<?> secArr = sections.getClass() == ArrayList.class ? (ArrayList<?>) sections : null;
+        for (int i = 0, n = secArr != null ? secArr.size() : sections.size(); i < n; ++i) {
+            Object info = secArr != null ? secArr.get(i) : sections.get(i);
+            RenderChunk section = (info instanceof SectionEntry)
+                    ? ((SectionEntry) info).nt$section() : renderChunkOf(info);
             if (section == null) return sections;
             CompiledChunk compiled = section.func_178571_g();
             if (compiled == null) continue;
@@ -810,34 +1042,39 @@ public final class EntityCull {
             }
 
             int start = candCount;
-            for (int j = 0, m = tiles.size(); j < m; ++j) {
+            int m = tiles.size();
+            ensureCandCapacity(candCount + m);
+            ensureBoxCapacity(boxCount + m);
+            if (auditing) ensureAuditBoxes(boxCount + m);
+            for (int j = 0; j < m; ++j) {
                 TileEntity te = tiles.get(j);
                 if (te == null) continue;
-                if (secClass == SEC_OUTSIDE && isBoundedStockTile(te.getClass())) {
-                    BlockPos p = te.func_174877_v();
-                    if (p != null && inSection(p.func_177958_n(), p.func_177956_o(), p.func_177952_p(), sx, sy, sz)) {
-                        if (auditing) {
-                            double tx = p.func_177958_n(), ty = p.func_177956_o(), tz = p.func_177952_p();
-                            if (frustum.func_78548_b(tx - 1.0D, ty - 1.0D, tz - 1.0D,
-                                    tx + 2.0D, ty + 2.25D, tz + 2.0D)) {
-                                throw new AssertionError("Section-outside tile fast-drop diverged from vanilla Frustum");
+                Class<?> cls = te.getClass();
+                BlockPos pos = null;
+                boolean bounded = false;
+                if (secClass != SEC_INTERSECT) {
+                    bounded = isBoundedStockTile(cls);
+                    if (bounded) {
+                        pos = te.func_174877_v();
+                        if (secClass == SEC_OUTSIDE && pos != null
+                                && inSection(pos.func_177958_n(), pos.func_177956_o(), pos.func_177952_p(), sx, sy, sz)) {
+                            if (auditing) {
+                                double tx = pos.func_177958_n(), ty = pos.func_177956_o(), tz = pos.func_177952_p();
+                                if (frustum.func_78548_b(tx - 1.0D, ty - 1.0D, tz - 1.0D,
+                                        tx + 2.0D, ty + 2.25D, tz + 2.0D)) {
+                                    throw new AssertionError("Section-outside tile fast-drop diverged from vanilla Frustum");
+                                }
+                                passTileAudit++;
                             }
-                            passTileAudit++;
+                            passTileOutside++;
+                            continue;
                         }
-                        passTileOutside++;
-                        continue;
                     }
                 }
-                boolean ignoreFrustum = false;
-                if (secClass == SEC_INSIDE && isBoundedStockTile(te.getClass())) {
-                    BlockPos p = te.func_174877_v();
-                    if (p != null && inSection(p.func_177958_n(), p.func_177956_o(), p.func_177952_p(), sx, sy, sz)) {
-                        ignoreFrustum = true;
-                    }
-                }
-                int bi = stageTile(te, camX, camY, camZ, boxCount, auditing, ignoreFrustum);
+                boolean ignoreFrustum = secClass == SEC_INSIDE && bounded && pos != null
+                        && inSection(pos.func_177958_n(), pos.func_177956_o(), pos.func_177952_p(), sx, sy, sz);
+                int bi = stageTile(te, cls, pos, camX, camY, camZ, boxCount, auditing, ignoreFrustum);
                 if (bi == boxCount) boxCount++;
-                ensureCandCapacity(candCount + 1);
                 candItems[candCount] = te;
                 candBoxIdx[candCount] = bi;
                 candCount++;
@@ -870,9 +1107,12 @@ public final class EntityCull {
         }
 
         filteredTileSections.clear();
+        filteredTileSections.ensureCapacity(secCount);
+        ensureTileSurvCapacity(candCount, secCount);
         int survCount = 0;
         int survSecs = 0;
         long passTested = 0, passFrustum = 0, passWall = 0;
+        final byte[] visArr = outVisArr;
 
         for (int s = 0; s < secCount; ++s) {
             int secSurvStart = survCount;
@@ -881,7 +1121,7 @@ public final class EntityCull {
                 int bi = candBoxIdx[k];
                 if (bi >= 0) {
                     passTested++;
-                    byte vis = outVisBuf.get(bi);
+                    byte vis = visArr[bi];
                     if (vis == VIS_FRUSTUM_CULLED) {
                         if (auditing) {
                             int off = bi * 6;
@@ -898,11 +1138,9 @@ public final class EntityCull {
                         continue;
                     }
                 }
-                ensureTileSurvCapacity(survCount + 1, survSecs + 1);
                 tileSurvivors[survCount++] = candItems[k];
             }
             if (survCount > secSurvStart) {
-                ensureTileSurvCapacity(survCount, survSecs + 1);
                 filteredTileSections.add(secInfos[s]);
                 tileSurvivingLists[survSecs] = secSources[s];
                 tileSurvivingStarts[survSecs] = secSurvStart;
@@ -927,49 +1165,49 @@ public final class EntityCull {
         return filteredTileSections;
     }
 
-    private static int stageTile(TileEntity te, double camX, double camY, double camZ,
+    private static int stageTile(TileEntity te, Class<?> cls, BlockPos cachedPos,
+                                 double camX, double camY, double camZ,
                                  int boxIndex, boolean auditing, boolean ignoreFrustum) {
-        Class<?> cls = te.getClass();
         if (cls == TileEntityBeacon.class || cls == TileEntityEndPortal.class || cls == TileEntityPiston.class) {
             return -1;
         }
         double minX, minY, minZ, maxX, maxY, maxZ;
         if (cls == TileEntitySign.class) {
-            BlockPos p = te.func_174877_v();
+            BlockPos p = cachedPos != null ? cachedPos : te.func_174877_v();
             if (p == null) return -1;
             double x = p.func_177958_n(), y = p.func_177956_o(), z = p.func_177952_p();
             // Generous margin covers rotated standing signs and overflowing sign text.
             minX = x - 0.5D; minY = y - 0.25D; minZ = z - 0.5D;
             maxX = x + 1.5D; maxY = y + 1.5D;  maxZ = z + 1.5D;
         } else if (cls == TileEntityBanner.class) {
-            BlockPos p = te.func_174877_v();
+            BlockPos p = cachedPos != null ? cachedPos : te.func_174877_v();
             if (p == null) return -1;
             double x = p.func_177958_n(), y = p.func_177956_o(), z = p.func_177952_p();
             // Covers both 2-block standing banners and hanging wall banners with cloth sway.
             minX = x - 0.25D; minY = y - 1.0D;  minZ = z - 0.25D;
             maxX = x + 1.25D; maxY = y + 2.25D; maxZ = z + 1.25D;
         } else if (cls == TileEntitySkull.class) {
-            BlockPos p = te.func_174877_v();
+            BlockPos p = cachedPos != null ? cachedPos : te.func_174877_v();
             if (p == null) return -1;
             double x = p.func_177958_n(), y = p.func_177956_o(), z = p.func_177952_p();
             minX = x - 0.1D; minY = y - 0.1D; minZ = z - 0.1D;
             maxX = x + 1.1D; maxY = y + 1.1D; maxZ = z + 1.1D;
         } else if (cls == TileEntityEnchantmentTable.class) {
-            BlockPos p = te.func_174877_v();
+            BlockPos p = cachedPos != null ? cachedPos : te.func_174877_v();
             if (p == null) return -1;
             double x = p.func_177958_n(), y = p.func_177956_o(), z = p.func_177952_p();
             // Covers floating rotating book above the table.
             minX = x - 0.1D; minY = y - 0.1D;  minZ = z - 0.1D;
             maxX = x + 1.1D; maxY = y + 1.75D; maxZ = z + 1.1D;
         } else if (cls == TileEntityChest.class) {
-            BlockPos p = te.func_174877_v();
+            BlockPos p = cachedPos != null ? cachedPos : te.func_174877_v();
             if (p == null) return -1;
             double x = p.func_177958_n(), y = p.func_177956_o(), z = p.func_177952_p();
             // Covers double chests and open lids (matches Forge's [x-1..x+2, y..y+2, z-1..z+2]).
             minX = x - 1.0D; minY = y - 0.1D; minZ = z - 1.0D;
             maxX = x + 2.0D; maxY = y + 2.0D; maxZ = z + 2.0D;
         } else if (cls == TileEntityEnderChest.class) {
-            BlockPos p = te.func_174877_v();
+            BlockPos p = cachedPos != null ? cachedPos : te.func_174877_v();
             if (p == null) return -1;
             double x = p.func_177958_n(), y = p.func_177956_o(), z = p.func_177952_p();
             minX = x - 0.1D; minY = y - 0.1D; minZ = z - 0.1D;
@@ -985,18 +1223,17 @@ public final class EntityCull {
             maxX = bb.field_72336_d + 0.25D; maxY = bb.field_72337_e + 0.5D; maxZ = bb.field_72334_f + 0.25D;
         }
 
-        ensureBoxCapacity(boxIndex + 1);
         int off = boxIndex * 6;
-        boxesBuf.put(off, (float) ((minX + maxX) * 0.5D - camX));
-        boxesBuf.put(off + 1, (float) ((minY + maxY) * 0.5D - camY));
-        boxesBuf.put(off + 2, (float) ((minZ + maxZ) * 0.5D - camZ));
-        boxesBuf.put(off + 3, (float) ((maxX - minX) * 0.5D));
-        boxesBuf.put(off + 4, (float) ((maxY - minY) * 0.5D));
-        boxesBuf.put(off + 5, (float) ((maxZ - minZ) * 0.5D));
-        flagsBuf.put(boxIndex, ignoreFrustum ? (byte) (FLAG_ALLOW_WALL | FLAG_IGNORE_FRUSTUM) : FLAG_ALLOW_WALL);
+        float[] boxes = boxesArr;
+        boxes[off] = (float) ((minX + maxX) * 0.5D - camX);
+        boxes[off + 1] = (float) ((minY + maxY) * 0.5D - camY);
+        boxes[off + 2] = (float) ((minZ + maxZ) * 0.5D - camZ);
+        boxes[off + 3] = (float) ((maxX - minX) * 0.5D);
+        boxes[off + 4] = (float) ((maxY - minY) * 0.5D);
+        boxes[off + 5] = (float) ((maxZ - minZ) * 0.5D);
+        flagsArr[boxIndex] = ignoreFrustum ? (byte) (FLAG_ALLOW_WALL | FLAG_IGNORE_FRUSTUM) : FLAG_ALLOW_WALL;
 
         if (auditing) {
-            ensureAuditBoxes(boxIndex + 1);
             auditBoxes[off] = minX;
             auditBoxes[off + 1] = minY;
             auditBoxes[off + 2] = minZ;

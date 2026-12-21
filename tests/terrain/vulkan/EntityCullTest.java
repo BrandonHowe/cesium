@@ -15,6 +15,7 @@ import net.minecraft.client.renderer.culling.ClippingHelper;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.item.EntityItem;
+import net.minecraft.entity.item.EntityMinecartEmpty;
 import net.minecraft.entity.projectile.EntityWitherSkull;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.tileentity.TileEntityBanner;
@@ -35,6 +36,7 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
+import terrain.client.M5Queue;
 import terrain.client.SectionEntry;
 import terrain.launch.TerrainTransformer;
 
@@ -394,10 +396,183 @@ public final class EntityCullTest implements Opcodes {
         }
     }
 
+    private static final class StubNodeRenderChunk extends RenderChunk implements M5Queue.Node {
+        private final BlockPos pos;
+        private final CompiledChunk compiled;
+        private final Chunk chunk;
+        int chunkGets;
+
+        StubNodeRenderChunk(BlockPos pos, CompiledChunk compiled, Chunk chunk) {
+            super(null, null, pos, 0);
+            this.pos = pos;
+            this.compiled = compiled;
+            this.chunk = chunk;
+        }
+
+        @Override public BlockPos func_178568_j() { return pos; }
+        @Override public CompiledChunk func_178571_g() { return compiled; }
+        @Override public Object nt$info() { return null; }
+        @Override public Chunk nt$chunk() {
+            chunkGets++;
+            return chunk;
+        }
+    }
+
+    private static final class CountingStubWorld extends WorldClient {
+        private final Chunk chunk;
+        int chunkLookups;
+
+        private CountingStubWorld(Chunk chunk) {
+            super(null, null, 0, null, null);
+            this.chunk = chunk;
+        }
+
+        @Override public Chunk func_175726_f(BlockPos pos) {
+            chunkLookups++;
+            return chunk;
+        }
+    }
+
+    private static StubNodeRenderChunk allocateNodeRenderChunk(BlockPos pos, CompiledChunk compiled, Chunk chunk)
+            throws Exception {
+        StubNodeRenderChunk rc = (StubNodeRenderChunk) allocateInstance(StubNodeRenderChunk.class);
+        java.lang.reflect.Field pf = StubNodeRenderChunk.class.getDeclaredField("pos");
+        pf.setAccessible(true);
+        pf.set(rc, pos);
+        java.lang.reflect.Field cf = StubNodeRenderChunk.class.getDeclaredField("compiled");
+        cf.setAccessible(true);
+        cf.set(rc, compiled);
+        java.lang.reflect.Field chf = StubNodeRenderChunk.class.getDeclaredField("chunk");
+        chf.setAccessible(true);
+        chf.set(rc, chunk);
+        return rc;
+    }
+
+    private static CountingStubWorld allocateCountingWorld(Chunk chunk) throws Exception {
+        CountingStubWorld w = (CountingStubWorld) allocateInstance(CountingStubWorld.class);
+        java.lang.reflect.Field cf = CountingStubWorld.class.getDeclaredField("chunk");
+        cf.setAccessible(true);
+        cf.set(w, chunk);
+        return w;
+    }
+
+    private static void testWave6CFastPaths() throws Exception {
+        ClippingHelper helper = new ClippingHelper();
+        helper.field_78554_d[0] = 0.01f;
+        helper.field_78554_d[5] = 0.01f;
+        helper.field_78554_d[10] = 0.01f;
+        helper.field_78554_d[15] = 1.0f;
+        Frustum frustum = new Frustum(helper);
+        frustum.func_78547_a(8.0D, 64.0D, 8.0D);
+
+        // 1. Verify M5Queue.Node.nt$chunk() bypasses World.getChunkFromBlockCoords AND
+        //    consecutive same-column sections reuse lastChunk without calling nt$chunk() twice!
+        EntityItem hologram = newNamedItem(8.0, 66.0, 8.0, "Hypixel Lobby", true);
+        hologram.func_174826_a(new AxisAlignedBB(8.0, 66.0, 8.0, 8.0, 66.0, 8.0)); // zero-size marker box!
+
+        EntityItem alwaysTagOnly = newNamedItem(7.0, 66.0, 7.0, null, true); // slot 3 = 1, slot 2 = ""
+
+        EntityItem unnamedEntity = newItem(6.0, 66.0, 6.0);
+
+        EntityMinecartEmpty namedCart = new EntityMinecartEmpty(null, 10.0, 66.0, 10.0);
+        namedCart.field_70142_S = 10.0; namedCart.field_70137_T = 66.0; namedCart.field_70136_U = 10.0;
+        namedCart.func_96094_a("NamedCart");
+        namedCart.func_174826_a(new AxisAlignedBB(9.5, 66.0, 9.5, 10.5, 67.0, 10.5));
+
+        ClassInheritanceMultiMap<Entity> map4 = new ClassInheritanceMultiMap<>(Entity.class);
+        map4.add(hologram);
+        map4.add(alwaysTagOnly);
+        map4.add(unnamedEntity);
+        map4.add(namedCart);
+
+        StubChunk chunk00 = (StubChunk) allocateStubChunk(map4);
+        // Set Chunk.field_76635_g = 0, field_76647_h = 0 (already 0 from allocateInstance).
+        CountingStubWorld world = allocateCountingWorld(chunk00);
+
+        StubCompiled emptyCompiled = new StubCompiled(Collections.<TileEntity>emptyList());
+        StubNodeRenderChunk rcY4 = allocateNodeRenderChunk(new BlockPos(0, 64, 0), emptyCompiled, chunk00);
+        StubNodeRenderChunk rcY5 = allocateNodeRenderChunk(new BlockPos(0, 80, 0), emptyCompiled, chunk00);
+        List<Object> nodeSections = new ArrayList<>();
+        nodeSections.add(new StubSection(rcY4));
+        nodeSections.add(new StubSection(rcY5));
+
+        final int[] count = new int[1];
+        final byte[] flags = new byte[2048];
+        final float[] firstAndLast = new float[2];
+        EntityCull.testBackend = new EntityCull.CullBackend() {
+            @Override public void cull(FloatBuffer boxes, ByteBuffer fl, ByteBuffer outVis, int n, float[] vp) {
+                count[0] = n;
+                for (int i = 0; i < n; ++i) {
+                    flags[i] = fl.get(i);
+                    outVis.put(i, EntityCull.VIS_VISIBLE);
+                }
+                if (n > 0) {
+                    firstAndLast[0] = boxes.get(0);
+                    firstAndLast[1] = boxes.get((n - 1) * 6);
+                }
+            }
+        };
+
+        try {
+            EntityCull.report();
+            EntityCull.prepareEntities(nodeSections, world, frustum, null, 0.0F);
+            if (world.chunkLookups != 0)
+                throw new AssertionError("M5Queue.Node fast path must not call World.getChunkFromBlockCoords, got "
+                        + world.chunkLookups);
+            if (rcY4.chunkGets != 1 || rcY5.chunkGets != 0)
+                throw new AssertionError("Expected 1 nt$chunk() call for same-column sections, got "
+                        + rcY4.chunkGets + "/" + rcY5.chunkGets);
+            // Section (0,64,0) is SEC_INSIDE: hologram & namedCart have names -> bypassed; only unnamedStand sent!
+            if (count[0] != 1)
+                throw new AssertionError("Expected 1 box (hologram + named minecart bypassed in SEC_INSIDE), got "
+                        + count[0]);
+            if (flags[0] != (EntityCull.FLAG_ALLOW_WALL | EntityCull.FLAG_IGNORE_FRUSTUM))
+                throw new AssertionError("Unnamed stand in SEC_INSIDE must have ALLOW_WALL|IGNORE_FRUSTUM");
+
+            // 2. Non-Node fallback: 2 Y-slices in same column must only call world.func_175726_f ONCE!
+            world.chunkLookups = 0;
+            RenderChunk plainY4 = allocateStubRenderChunk(new BlockPos(0, 64, 0), emptyCompiled);
+            RenderChunk plainY5 = allocateStubRenderChunk(new BlockPos(0, 80, 0), emptyCompiled);
+            List<Object> plainSections = new ArrayList<>();
+            plainSections.add(new StubSection(plainY4));
+            plainSections.add(new StubSection(plainY5));
+            EntityCull.prepareEntities(plainSections, world, frustum, null, 0.0F);
+            if (world.chunkLookups != 1)
+                throw new AssertionError("Expected 1 chunk lookup across 2 sections in same column, got "
+                        + world.chunkLookups);
+
+            // 3. Test mid-pass boxCapacity growth (> 1024 boxes) preserves staged coordinates & flags!
+            ClassInheritanceMultiMap<Entity> bigMap = new ClassInheritanceMultiMap<>(Entity.class);
+            // Put section on frustum boundary (SEC_INTERSECT: x=96) so all 1100 items go to native backend.
+            for (int k = 0; k < 1100; ++k) {
+                bigMap.add(newItem(96.0 + (k & 7) * 0.5, 66.0, 8.0));
+            }
+            StubChunk bigChunk = (StubChunk) allocateStubChunk(bigMap);
+            CountingStubWorld bigWorld = allocateCountingWorld(bigChunk);
+            RenderChunk bigRc = allocateStubRenderChunk(new BlockPos(96, 64, 0), emptyCompiled);
+            EntityCull.prepareEntities(Collections.<Object>singletonList(new StubSection(bigRc)),
+                    bigWorld, frustum, null, 0.0F);
+            if (count[0] != 1100)
+                throw new AssertionError("Expected 1100 boxes after capacity growth, got " + count[0]);
+            // Box 0 centerX = 96.0 - 8.0 = 88.0; must NOT be zeroed by buffer reallocation!
+            if (Math.abs(firstAndLast[0] - 88.0f) > 1e-3f)
+                throw new AssertionError("Box 0 clobbered during mid-pass growth: " + firstAndLast[0]);
+            if (flags[0] != EntityCull.FLAG_ALLOW_WALL || flags[1099] != EntityCull.FLAG_ALLOW_WALL)
+                throw new AssertionError("Flags clobbered during mid-pass growth");
+
+            EntityCull.finish();
+            EntityCull.report();
+        } finally {
+            EntityCull.testBackend = null;
+            EntityCull.finish();
+        }
+    }
+
     public static void run() throws Exception {
         testBytecodeHooks();
         testEntityAndTileCulling();
-        System.out.println("PASS EntityCullTest (Forge+M5 hooks, nameplate protection, entity/tile bulk culling)");
+        testWave6CFastPaths();
+        System.out.println("PASS EntityCullTest (Forge+M5 hooks, nameplate protection, entity/tile bulk culling, Wave 6C fast paths)");
     }
 
     public static void main(String[] args) throws Exception {

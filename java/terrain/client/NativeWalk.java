@@ -24,11 +24,14 @@ final class NativeWalk {
             || Boolean.getBoolean("nativeterrain.audit");
     private final ByteBuffer grid, camera = Geometry.direct(27 * 8);
     private final ByteBuffer order;
+    private final IntBuffer orderInts;
     private final Subset[] subsets = new Subset[5];
     private final RenderChunk[] original;
     private List<?> source, adoptedSource;
     private int adoptedCount;
     private boolean adoptedIndexed;
+    private int[] stepBuf;
+    int[] subBuf0, subBuf1, subBuf2, subBuf3, subBuf4;
     private final int width;
     private final RenderChunk[] chunks;
     private final ArrayList<RenderChunk> changed = new ArrayList<>();
@@ -56,6 +59,7 @@ final class NativeWalk {
         grid = Geometry.direct(chunks.length * NODE);
         original = chunks.clone();
         order = Geometry.direct(chunks.length * 13 + (chunks.length + 1) * subsets.length * Integer.BYTES);
+        orderInts = order.asIntBuffer();
         for (int i = 0; i < subsets.length; ++i) subsets[i] = new Subset(i);
         layers = new byte[chunks.length];
         this.stamps = stamps;
@@ -68,18 +72,18 @@ final class NativeWalk {
     // A subset lives only as long as the matching visibility snapshot.
     // RenderGlobal retains the canonical list of real section info objects.
     private final class Subset extends AbstractList<Object> implements RandomAccess {
-        final int offset;
+        final int intOffset;
         int length;
 
         Subset(int layer) {
-            offset = 12*chunks.length + Integer.BYTES*(subsets.length + layer*chunks.length);
+            intOffset = 3 * chunks.length + subsets.length + layer * chunks.length;
         }
 
         @Override public int size() { return length; }
 
         @Override public Object get(int i) {
             if (i < 0 || i >= length) throw new IndexOutOfBoundsException();
-            return source.get(order.getInt(offset+i*Integer.BYTES));
+            return source.get(orderInts.get(intOffset + i));
         }
     }
 
@@ -87,9 +91,10 @@ final class NativeWalk {
 
     void publish(List<?> source, List<List<Object>> layers, List<Object> tiles) {
         this.source = source;
+        int countBase = 3 * chunks.length;
         for (int i = 0; i < subsets.length; ++i) {
             Subset list = subsets[i];
-            list.length = order.getInt(12*chunks.length + Integer.BYTES*i);
+            list.length = orderInts.get(countBase + i);
             if (!VERIFY) continue;
             List<?> expected = i < layers.size() ? layers.get(i) : tiles;
             if (expected.size() != list.length) throw new AssertionError("Material size " + i);
@@ -187,31 +192,68 @@ final class NativeWalk {
         adoptedIndexed = false;
     }
 
-    void beginAdopt() {
-        clearAdopt();
-        for (Subset list : subsets) list.length = 0;
+    private int[] stepBuffer() {
+        int[] buf = stepBuf;
+        if (buf == null) buf = stepBuf = new int[chunks.length << 1];
+        return buf;
     }
 
-    // Record each renderInfos entry as M5Queue drains into it. Because the
-    // output index never exceeds the traversal read index, slot writes never
-    // clobber unread entries in order.
-    void addAdopted(int outIndex, int slot, int mask) {
-        order.putInt(outIndex * 8, slot);
-        for (int bits = mask & 31; bits != 0; bits &= bits - 1) {
-            Subset list = subsets[Integer.numberOfTrailingZeros(bits)];
-            order.putInt(list.offset + list.length++ * Integer.BYTES, outIndex);
+    int[] readSteps(int total) {
+        int[] buf = stepBuffer();
+        if (total > 0) {
+            orderInts.position(0);
+            orderInts.get(buf, 0, total << 1);
+        }
+        return buf;
+    }
+
+    void prepareSubsetBuffers(int maxLen) {
+        if (maxLen <= 0) return;
+        int cap = Math.min(chunks.length, maxLen);
+        if (subBuf0 == null || subBuf0.length < cap) {
+            int next = subBuf0 == null
+                    ? Math.min(chunks.length, Math.max(256, Integer.highestOneBit(cap - 1) << 1))
+                    : Math.min(chunks.length, Math.max(cap, subBuf0.length << 1));
+            subBuf0 = new int[next];
+            subBuf1 = new int[next];
+            subBuf2 = new int[next];
+            subBuf3 = new int[next];
+            subBuf4 = new int[next];
         }
     }
 
-    void finishAdopt(List<?> source, int length, boolean indexed) {
+    private void writeSubsets(int n0, int n1, int n2, int n3, int n4) {
+        int countBase = 3 * chunks.length;
+        orderInts.put(countBase, n0);
+        orderInts.put(countBase + 1, n1);
+        orderInts.put(countBase + 2, n2);
+        orderInts.put(countBase + 3, n3);
+        orderInts.put(countBase + 4, n4);
+        subsets[0].length = n0;
+        subsets[1].length = n1;
+        subsets[2].length = n2;
+        subsets[3].length = n3;
+        subsets[4].length = n4;
+        if (n0 > 0) { orderInts.position(subsets[0].intOffset); orderInts.put(subBuf0, 0, n0); }
+        if (n1 > 0) { orderInts.position(subsets[1].intOffset); orderInts.put(subBuf1, 0, n1); }
+        if (n2 > 0) { orderInts.position(subsets[2].intOffset); orderInts.put(subBuf2, 0, n2); }
+        if (n3 > 0) { orderInts.position(subsets[3].intOffset); orderInts.put(subBuf3, 0, n3); }
+        if (n4 > 0) { orderInts.position(subsets[4].intOffset); orderInts.put(subBuf4, 0, n4); }
+    }
+
+    // Flush the compacted renderInfos slots and five layer index arrays into
+    // the direct order buffer in bulk via IntBuffer.put(int[], off, len).
+    void finishAdopt(List<?> source, int length, boolean indexed,
+                     int n0, int n1, int n2, int n3, int n4) {
         count = length;
         adoptedSource = source;
         adoptedCount = length;
         adoptedIndexed = indexed;
-        if (indexed) {
-            for (int i = 0; i < subsets.length; ++i)
-                order.putInt(12 * chunks.length + Integer.BYTES * i, subsets[i].length);
+        if (length > 0) {
+            orderInts.position(0);
+            orderInts.put(stepBuf, 0, length << 1);
         }
+        if (indexed) writeSubsets(n0, n1, n2, n3, n4);
     }
 
     // The M5 render list is a subset of the queue. Once the visibility pass
@@ -229,30 +271,63 @@ final class NativeWalk {
         clearAdopt();
         if (pending) update();
         if (!supported) return false;
-        count = source.size();
-        for (int i = 0; i < count; ++i) {
+        int n = source.size();
+        if (n == 0) {
+            count = 0;
+            writeSubsets(0, 0, 0, 0, 0);
+            return true;
+        }
+        int[] steps = stepBuffer();
+        prepareSubsetBuffers(n);
+        int[] s0 = subBuf0, s1 = subBuf1, s2 = subBuf2, s3 = subBuf3, s4 = subBuf4;
+        byte[] layerMasks = layers;
+        RenderChunk[] chunkArr = chunks;
+        int n0 = 0, n1 = 0, n2 = 0, n3 = 0, n4 = 0;
+        for (int i = 0; i < n; ++i) {
             Object info = source.get(i);
             if (!(info instanceof M5Queue.Info)) return false;
             RenderChunk chunk = ((M5Queue.Info) info).nt$section();
             if (!(chunk instanceof SectionStamp)) return false;
             int slot = ((SectionStamp) chunk).nt$slot();
-            if (slot < 0 || slot >= chunks.length || chunks[slot] != chunk) return false;
-            order.putInt(i * 8, slot);
+            if (slot < 0 || slot >= chunkArr.length || chunkArr[slot] != chunk) return false;
+            steps[i << 1] = slot;
+            int mask = layerMasks[slot] & 31;
+            if (mask != 0) {
+                if ((mask & 1) != 0) s0[n0++] = i;
+                if ((mask & 2) != 0) s1[n1++] = i;
+                if ((mask & 4) != 0) s2[n2++] = i;
+                if ((mask & 8) != 0) s3[n3++] = i;
+                if ((mask & 16) != 0) s4[n4++] = i;
+            }
         }
-        indexLayers();
+        count = n;
+        orderInts.position(0);
+        orderInts.put(steps, 0, n << 1);
+        writeSubsets(n0, n1, n2, n3, n4);
         return true;
     }
 
     private void indexLayers() {
-        for (Subset list : subsets) list.length = 0;
-        for (int i = 0; i < count; ++i) {
-            for (int mask = layers[slot(i)]; mask != 0; mask &= mask - 1) {
-                Subset list = subsets[Integer.numberOfTrailingZeros(mask)];
-                order.putInt(list.offset + list.length++ * Integer.BYTES, i);
-            }
+        int n = count;
+        if (n <= 0) {
+            writeSubsets(0, 0, 0, 0, 0);
+            return;
         }
-        for (int i = 0; i < subsets.length; ++i)
-            order.putInt(12*chunks.length + Integer.BYTES*i, subsets[i].length);
+        int[] steps = readSteps(n);
+        prepareSubsetBuffers(n);
+        int[] s0 = subBuf0, s1 = subBuf1, s2 = subBuf2, s3 = subBuf3, s4 = subBuf4;
+        byte[] layerMasks = layers;
+        int n0 = 0, n1 = 0, n2 = 0, n3 = 0, n4 = 0;
+        for (int i = 0; i < n; ++i) {
+            int mask = layerMasks[steps[i << 1]] & 31;
+            if (mask == 0) continue;
+            if ((mask & 1) != 0) s0[n0++] = i;
+            if ((mask & 2) != 0) s1[n1++] = i;
+            if ((mask & 4) != 0) s2[n2++] = i;
+            if ((mask & 8) != 0) s3[n3++] = i;
+            if ((mask & 16) != 0) s4[n4++] = i;
+        }
+        writeSubsets(n0, n1, n2, n3, n4);
     }
 
     boolean search(ICamera view, BlockPos origin, int root, boolean smart) {
@@ -282,8 +357,8 @@ final class NativeWalk {
     }
 
     int size() { return count; }
-    int slot(int i) { return order.getInt(i * 8); }
-    int route(int i) { return order.getInt(i * 8 + 4); }
+    int slot(int i) { return orderInts.get(i << 1); }
+    int route(int i) { return orderInts.get((i << 1) + 1); }
 
     void setTraversalForTest(int total, int[] slots, int[] routes) {
         count = total;
@@ -292,15 +367,23 @@ final class NativeWalk {
         rebuild = false;
         supported = true;
         for (int i = 0; i < total; ++i) {
-            order.putInt(i * 8, slots[i]);
-            order.putInt(i * 8 + 4, routes[i]);
+            orderInts.put(i << 1, slots[i]);
+            orderInts.put((i << 1) + 1, routes[i]);
         }
     }
 
-    int subsetCountForTest(int layer) { return order.getInt(12 * chunks.length + Integer.BYTES * layer); }
+    void setRejectedForTest(int[] rejectedSlots) {
+        rejected = rejectedSlots.length;
+        if (rejected > 0) {
+            orderInts.position(chunks.length << 1);
+            orderInts.put(rejectedSlots, 0, rejected);
+        }
+    }
+
+    int subsetCountForTest(int layer) { return orderInts.get(3 * chunks.length + layer); }
 
     int subsetEntryForTest(int layer, int index) {
-        return order.getInt(subsets[layer].offset + index * Integer.BYTES);
+        return orderInts.get(subsets[layer].intOffset + index);
     }
 
     boolean gather(IntBuffer out, int layer, int expected, double x, double y, double z, double guard,
@@ -310,10 +393,17 @@ final class NativeWalk {
     }
 
     void markRejected(int frame) {
-        for (int i = 0; i < rejected; ++i) {
-            int slot = order.getInt(chunks.length * 8 + i * 4);
-            if (stamps == null) chunks[slot].func_178577_a(frame);
-            else stamps[slot] = frame;
+        int n = rejected;
+        if (n <= 0) return;
+        int[] buf = stepBuffer();
+        orderInts.position(chunks.length << 1);
+        orderInts.get(buf, 0, n);
+        int[] st = stamps;
+        if (st != null) {
+            for (int i = 0; i < n; ++i) st[buf[i]] = frame;
+        } else {
+            RenderChunk[] chunkArr = chunks;
+            for (int i = 0; i < n; ++i) chunkArr[buf[i]].func_178577_a(frame);
         }
     }
 
@@ -332,8 +422,9 @@ final class NativeWalk {
         if (stamps != null) {
             for (int i = 1; i < found; ++i)
                 if (stamps[slot(i)] != frame) throw new AssertionError("Missing visible stamp " + i);
+            int base = chunks.length << 1;
             for (int i = 0; i < rejected; ++i)
-                if (stamps[order.getInt(chunks.length * 8 + i * 4)] != frame)
+                if (stamps[orderInts.get(base + i)] != frame)
                     throw new AssertionError("Missing rejected stamp " + i);
         }
         ++checked;

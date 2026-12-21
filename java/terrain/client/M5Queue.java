@@ -37,9 +37,9 @@ public final class M5Queue extends ArrayDeque<Object> {
     private final int width;
     private final NativeWalk plan;
     private final short[] slotCol;
-    private final int[] colEpoch;
-    private final byte[] colHasEntities;
-    private final long[] cleanAt;
+    private final int[] colState;
+    private final int[] cleanAt;
+    private long cleanEpochHi;
     private int drainEpoch;
     private int frame, checked, version;
     private int index, end;
@@ -88,9 +88,8 @@ public final class M5Queue extends ArrayDeque<Object> {
         this.width = width;
         this.plan = plan;
         int columns = width * width;
-        colEpoch = new int[columns];
-        colHasEntities = new byte[columns];
-        cleanAt = new long[grid.length];
+        colState = new int[columns];
+        cleanAt = new int[grid.length];
         slotCol = new short[grid.length];
         int stride = width * 16;
         for (int s = 0; s < grid.length; ++s)
@@ -174,6 +173,27 @@ public final class M5Queue extends ArrayDeque<Object> {
         return false;
     }
 
+    private int nextColEpoch() {
+        int epoch2 = (drainEpoch += 2);
+        if (epoch2 == 0) {
+            Arrays.fill(colState, 0);
+            epoch2 = (drainEpoch = 2);
+        }
+        return epoch2;
+    }
+
+    private int resolveDirtyKey(boolean trackDirty, long dirtyVer) {
+        if (!trackDirty || dirtyVer == 0L) return 0;
+        long hi = dirtyVer >>> 31;
+        int lo = (int) (dirtyVer & 0x7fffffffL);
+        if (lo == 0) return 0;
+        if (hi != cleanEpochHi) {
+            Arrays.fill(cleanAt, 0);
+            cleanEpochHi = hi;
+        }
+        return lo;
+    }
+
     boolean drainAll(List<Object> infos, List<Object> entities, List<Object> tiles) {
         if (CHUNK_ENTITIES == null || grid.length == 0 || !(grid[0] instanceof Node)) return false;
         final int total = end;
@@ -182,9 +202,24 @@ public final class M5Queue extends ArrayDeque<Object> {
         final int[] stamps = plan.stamps;
         final int frame = this.frame;
         final boolean trackDirty = grid[0] instanceof SectionStamp.Updates;
-        final long dirtyVer = trackDirty ? SectionSearch.updateVersion() : 0L;
+        final int dirtyKey = resolveDirtyKey(trackDirty, trackDirty ? SectionSearch.updateVersion() : 0L);
         final boolean preindex = plan.canPreindex() && infos.isEmpty();
+        final boolean fresh = version == Visibility.version();
 
+        if (total <= 0) {
+            first = null;
+            index = 0;
+            lastInfos = infos.size();
+            lastEntities = entities.size();
+            lastTiles = tiles.size();
+            if (preindex) plan.finishAdopt(infos, 0, fresh && version == Visibility.version(), 0, 0, 0, 0, 0);
+            ++bulkApplied;
+            return true;
+        }
+
+        final ArrayList<Object> infoArr = infos.getClass() == ArrayList.class ? (ArrayList<Object>) infos : null;
+        final ArrayList<Object> entArr = entities.getClass() == ArrayList.class ? (ArrayList<Object>) entities : null;
+        final ArrayList<Object> tileArr = tiles.getClass() == ArrayList.class ? (ArrayList<Object>) tiles : null;
         if (infos instanceof ArrayList && lastInfos > 16)
             ((ArrayList<?>) infos).ensureCapacity(Math.min(total, lastInfos + (lastInfos >>> 3) + 16));
         if (entities instanceof ArrayList && lastEntities > 16)
@@ -192,73 +227,201 @@ public final class M5Queue extends ArrayDeque<Object> {
         if (tiles instanceof ArrayList && lastTiles > 16)
             ((ArrayList<?>) tiles).ensureCapacity(Math.min(total, lastTiles + (lastTiles >>> 3) + 16));
 
-        int epoch = ++drainEpoch;
-        if (epoch == 0) {
-            Arrays.fill(colEpoch, 0);
-            epoch = ++drainEpoch;
-        }
-        if (preindex) plan.beginAdopt();
+        final int epoch2 = nextColEpoch();
+        final int[] steps = plan.readSteps(total);
+        final short[] slotCol = this.slotCol;
+        final int[] colState = this.colState;
+        final int[] cleanAt = this.cleanAt;
+        final EnumFacing[] faces = FACES;
 
-        final boolean fresh = version == Visibility.version();
-        int ri = 0;
-        for (int i = 0; i < total; ++i) {
-            final int slot = plan.slot(i);
-            final int route = i == 0 ? 0 : plan.route(i);
-            if (i > 0) {
-                if (stamps != null) stamps[slot] = frame;
-                else grid[slot].func_178577_a(frame);
-            }
-
-            int mask;
-            RenderChunk section = null;
+        int[] sub0 = null, sub1 = null, sub2 = null, sub3 = null, sub4 = null;
+        if (preindex) {
+            plan.clearAdopt();
             if (fresh) {
-                mask = layers[slot] & 31;
-            } else {
-                section = grid[slot];
-                CompiledChunk compiled = section.func_178571_g();
-                mask = (compiled.func_178489_a() ? 0 : 1) | (compiled.func_178485_b().isEmpty() ? 0 : 16);
+                plan.prepareSubsetBuffers(total);
+                sub0 = plan.subBuf0;
+                sub1 = plan.subBuf1;
+                sub2 = plan.subBuf2;
+                sub3 = plan.subBuf3;
+                sub4 = plan.subBuf4;
             }
+        }
 
-            boolean addInfo = (mask & 15) != 0;
-            if (!addInfo) {
-                if (!trackDirty || dirtyVer == 0L || cleanAt[slot] != dirtyVer) {
-                    if (section == null) section = grid[slot];
+        int ri = 0, n0 = 0, n1 = 0, n2 = 0, n3 = 0, n4 = 0;
+
+        // Peel i == 0 (root): no frame stamp, reuse original Info without nt$initialize.
+        {
+            final int slot0 = steps[0];
+            int mask0;
+            RenderChunk sec0 = null;
+            if (fresh) {
+                mask0 = layers[slot0] & 31;
+            } else {
+                sec0 = grid[slot0];
+                CompiledChunk compiled = sec0.func_178571_g();
+                mask0 = (compiled.func_178489_a() ? 0 : 1) | (compiled.func_178485_b().isEmpty() ? 0 : 16);
+            }
+            boolean addInfo0 = (mask0 & 15) != 0;
+            if (!addInfo0 && (dirtyKey == 0 || cleanAt[slot0] != dirtyKey)) {
+                if (sec0 == null) sec0 = grid[slot0];
+                if (sec0.func_178569_m()) addInfo0 = true;
+                else if (dirtyKey != 0) cleanAt[slot0] = dirtyKey;
+            }
+            final int col0 = slotCol[slot0];
+            if (sec0 == null) sec0 = grid[slot0];
+            final boolean addEnt0 = chunkHasEntities(((Node) sec0).nt$chunk());
+            colState[col0] = epoch2 | (addEnt0 ? 1 : 0);
+            final boolean addTile0 = (mask0 & 16) != 0;
+            if (addInfo0 | addEnt0 | addTile0) {
+                final Info root = first;
+                if (addInfo0) {
+                    if (infoArr != null) infoArr.add(root);
+                    else infos.add(root);
+                    if (preindex) {
+                        steps[0] = slot0;
+                        if (fresh && mask0 != 0) {
+                            if ((mask0 & 1) != 0) sub0[n0++] = 0;
+                            if ((mask0 & 2) != 0) sub1[n1++] = 0;
+                            if ((mask0 & 4) != 0) sub2[n2++] = 0;
+                            if ((mask0 & 8) != 0) sub3[n3++] = 0;
+                            if ((mask0 & 16) != 0) sub4[n4++] = 0;
+                        }
+                        ri = 1;
+                    }
+                }
+                if (addEnt0) {
+                    if (entArr != null) entArr.add(root);
+                    else entities.add(root);
+                }
+                if (addTile0) {
+                    if (tileArr != null) tileArr.add(root);
+                    else tiles.add(root);
+                }
+            }
+        }
+
+        if (fresh && stamps != null) {
+            for (int i = 1; i < total; ++i) {
+                final int slot = steps[i << 1];
+                stamps[slot] = frame;
+                final int mask = layers[slot] & 31;
+
+                boolean addInfo = (mask & 15) != 0;
+                RenderChunk section = null;
+                if (!addInfo && (dirtyKey == 0 || cleanAt[slot] != dirtyKey)) {
+                    section = grid[slot];
                     if (section.func_178569_m()) {
                         addInfo = true;
-                    } else if (trackDirty && dirtyVer != 0L) {
-                        cleanAt[slot] = dirtyVer;
+                    } else if (dirtyKey != 0) {
+                        cleanAt[slot] = dirtyKey;
+                    }
+                }
+
+                final int col = slotCol[slot];
+                final int cs = colState[col];
+                final boolean addEnt;
+                if ((cs & ~1) == epoch2) {
+                    addEnt = (cs & 1) != 0;
+                } else {
+                    if (section == null) section = grid[slot];
+                    addEnt = chunkHasEntities(((Node) section).nt$chunk());
+                    colState[col] = epoch2 | (addEnt ? 1 : 0);
+                }
+
+                final boolean addTile = (mask & 16) != 0;
+                if (addInfo | addEnt | addTile) {
+                    if (section == null) section = grid[slot];
+                    final Info info = (Info) ((Node) section).nt$info();
+                    final int route = steps[(i << 1) + 1];
+                    info.nt$initialize(faces[(route >> 6) - 1], route & 63);
+                    if (addInfo) {
+                        if (infoArr != null) infoArr.add(info);
+                        else infos.add(info);
+                        if (preindex) {
+                            steps[ri << 1] = slot;
+                            if (mask != 0) {
+                                if ((mask & 1) != 0) sub0[n0++] = ri;
+                                if ((mask & 2) != 0) sub1[n1++] = ri;
+                                if ((mask & 4) != 0) sub2[n2++] = ri;
+                                if ((mask & 8) != 0) sub3[n3++] = ri;
+                                if ((mask & 16) != 0) sub4[n4++] = ri;
+                            }
+                            ri++;
+                        }
+                    }
+                    if (addEnt) {
+                        if (entArr != null) entArr.add(info);
+                        else entities.add(info);
+                    }
+                    if (addTile) {
+                        if (tileArr != null) tileArr.add(info);
+                        else tiles.add(info);
                     }
                 }
             }
+        } else {
+            for (int i = 1; i < total; ++i) {
+                final int slot = steps[i << 1];
+                RenderChunk section = null;
+                if (stamps != null) stamps[slot] = frame;
+                else {
+                    section = grid[slot];
+                    section.func_178577_a(frame);
+                }
 
-            final int col = slotCol[slot];
-            final boolean addEnt;
-            if (colEpoch[col] == epoch) {
-                addEnt = colHasEntities[col] != 0;
-            } else {
-                if (section == null) section = grid[slot];
-                addEnt = chunkHasEntities(((Node) section).nt$chunk());
-                colEpoch[col] = epoch;
-                colHasEntities[col] = addEnt ? (byte) 1 : (byte) 0;
-            }
-
-            final boolean addTile = (mask & 16) != 0;
-
-            if (addInfo | addEnt | addTile) {
-                final Info info;
-                if (i == 0) {
-                    info = first;
+                int mask;
+                if (fresh) {
+                    mask = layers[slot] & 31;
                 } else {
                     if (section == null) section = grid[slot];
-                    info = (Info) ((Node) section).nt$info();
-                    info.nt$initialize(FACES[(route >> 6) - 1], route & 63);
+                    CompiledChunk compiled = section.func_178571_g();
+                    mask = (compiled.func_178489_a() ? 0 : 1) | (compiled.func_178485_b().isEmpty() ? 0 : 16);
                 }
-                if (addInfo) {
-                    infos.add(info);
-                    if (preindex) plan.addAdopted(ri++, slot, fresh ? mask : (layers[slot] & 31));
+
+                boolean addInfo = (mask & 15) != 0;
+                if (!addInfo && (dirtyKey == 0 || cleanAt[slot] != dirtyKey)) {
+                    if (section == null) section = grid[slot];
+                    if (section.func_178569_m()) {
+                        addInfo = true;
+                    } else if (dirtyKey != 0) {
+                        cleanAt[slot] = dirtyKey;
+                    }
                 }
-                if (addEnt) entities.add(info);
-                if (addTile) tiles.add(info);
+
+                final int col = slotCol[slot];
+                final int cs = colState[col];
+                final boolean addEnt;
+                if ((cs & ~1) == epoch2) {
+                    addEnt = (cs & 1) != 0;
+                } else {
+                    if (section == null) section = grid[slot];
+                    addEnt = chunkHasEntities(((Node) section).nt$chunk());
+                    colState[col] = epoch2 | (addEnt ? 1 : 0);
+                }
+
+                final boolean addTile = (mask & 16) != 0;
+                if (addInfo | addEnt | addTile) {
+                    if (section == null) section = grid[slot];
+                    final Info info = (Info) ((Node) section).nt$info();
+                    final int route = steps[(i << 1) + 1];
+                    info.nt$initialize(faces[(route >> 6) - 1], route & 63);
+                    if (addInfo) {
+                        if (infoArr != null) infoArr.add(info);
+                        else infos.add(info);
+                        if (preindex) {
+                            steps[ri << 1] = slot;
+                            ri++;
+                        }
+                    }
+                    if (addEnt) {
+                        if (entArr != null) entArr.add(info);
+                        else entities.add(info);
+                    }
+                    if (addTile) {
+                        if (tileArr != null) tileArr.add(info);
+                        else tiles.add(info);
+                    }
+                }
             }
         }
         first = null;
@@ -266,7 +429,7 @@ public final class M5Queue extends ArrayDeque<Object> {
         lastInfos = infos.size();
         lastEntities = entities.size();
         lastTiles = tiles.size();
-        if (preindex) plan.finishAdopt(infos, ri, fresh && version == Visibility.version());
+        if (preindex) plan.finishAdopt(infos, ri, fresh && version == Visibility.version(), n0, n1, n2, n3, n4);
         ++bulkApplied;
         return true;
     }
@@ -337,11 +500,8 @@ public final class M5Queue extends ArrayDeque<Object> {
         auditInfos.clear();
         auditEntities.clear();
         auditTiles.clear();
-        int epoch = ++drainEpoch;
-        if (epoch == 0) {
-            Arrays.fill(colEpoch, 0);
-            epoch = ++drainEpoch;
-        }
+        final int epoch2 = nextColEpoch();
+        final int dirtyKey = resolveDirtyKey(trackDirty, auditDirtyVer);
         final int total = plan.size();
         final byte[] layers = plan.layers;
         for (int i = 0; i < total; ++i) {
@@ -350,21 +510,21 @@ public final class M5Queue extends ArrayDeque<Object> {
             final int mask = layers[slot] & 31;
             boolean addInfo = (mask & 15) != 0;
             if (!addInfo) {
-                boolean cachedClean = trackDirty && auditDirtyVer != 0L && cleanAt[slot] == auditDirtyVer;
+                boolean cachedClean = dirtyKey != 0 && cleanAt[slot] == dirtyKey;
                 boolean dirty = section.func_178569_m();
                 if (cachedClean && dirty)
                     throw new AssertionError("M5 bulk cleanAt missed dirty flag at slot " + slot);
                 addInfo = dirty;
-                if (!dirty && trackDirty && auditDirtyVer != 0L) cleanAt[slot] = auditDirtyVer;
+                if (!dirty && dirtyKey != 0) cleanAt[slot] = dirtyKey;
             }
             final int col = slotCol[slot];
+            final int cs = colState[col];
             final boolean addEnt;
-            if (colEpoch[col] == epoch) {
-                addEnt = colHasEntities[col] != 0;
+            if ((cs & ~1) == epoch2) {
+                addEnt = (cs & 1) != 0;
             } else {
                 addEnt = chunkHasEntities(((Node) section).nt$chunk());
-                colEpoch[col] = epoch;
-                colHasEntities[col] = addEnt ? (byte) 1 : (byte) 0;
+                colState[col] = epoch2 | (addEnt ? 1 : 0);
             }
             final boolean addTile = (mask & 16) != 0;
             if (addInfo | addEnt | addTile) {
