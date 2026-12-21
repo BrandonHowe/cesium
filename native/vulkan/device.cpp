@@ -304,7 +304,7 @@ std::string Renderer::init(Display *display, Window window, bool synchronized, b
     if (clipTerrain) std::fprintf(stderr, "[TerrainVK] terrain clipping enabled\n");
     for (auto &f : frames) {
         createFrame(f);
-        f.multi.resize(65536);
+        f.multi.resize(131072);
         if (entityReady) {
             f.poseTasks.resize(MAX_INSTANCES);
             f.poseParents.resize(16384);
@@ -529,7 +529,17 @@ void Renderer::cleanup() {
         if (skyLayers) std::fprintf(stderr, "[TerrainVK] deferred sky layers=%llu\n", (unsigned long long)skyLayers);
         if (switches) std::fprintf(stderr, "[TerrainVK] cached streams frames=%llu switches=%llu\n",
                 (unsigned long long)hostFrames, (unsigned long long)switches);
-        destroy(terrainHeap);
+        if (terrainSlabs.slabAllocs() || fallbackUploads || glBufferReadbacks)
+            std::fprintf(stderr, "[TerrainVK] terrain slabs peak=%u (%.1f MiB) allocs=%llu frees=%llu"
+                         " fallback uploads=%llu draws=%llu peakSlabs=%u (%.1f MiB) glReadbacks=%llu\n",
+                         terrainSlabs.peakSlabs(), double(terrainSlabs.peakBytes()) / 1048576.0,
+                         (unsigned long long)terrainSlabs.slabAllocs(),
+                         (unsigned long long)terrainSlabs.slabFrees(),
+                         (unsigned long long)fallbackUploads, (unsigned long long)fallbackDraws,
+                         fallbackSlabs.peakSlabs(), double(fallbackSlabs.peakBytes()) / 1048576.0,
+                         (unsigned long long)glBufferReadbacks);
+        terrainSlabs.clear([this](Buffer b) { destroy(b); });
+        fallbackSlabs.clear([this](Buffer b) { destroy(b); });
         destroy(dictionary);
         destroy(meshPool.buffer);
         for (auto &p : targets) {

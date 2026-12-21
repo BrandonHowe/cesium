@@ -196,7 +196,7 @@ def main():
     parser.add_argument("--stutter", metavar="NAME",
                         help="record long frame-time tails, collections and allocation in chunk travel, the crowded "
                              "hub and world changes, then save build/stutter/NAME.log")
-    parser.add_argument("--stutter-distance", type=int, choices=(16, 24),
+    parser.add_argument("--stutter-distance", type=int, choices=(16, 24, 32),
                         help="render distance for --stutter, in chunks (default 16)")
     parser.add_argument("--flight-only", action="store_true",
                         help="with --stutter, stop after recording the initial flight")
@@ -363,7 +363,7 @@ def main():
                 from vulkan import packages
                 subprocess.run([sys.executable, ROOT / "tests/vulkan/ResultsTest.py"], check=True)
                 subprocess.run([sys.executable, ROOT / "tests/vulkan/StutterTest.py"], check=True)
-                for case in ("PackingTest", "StreamTest", "RingTest"):
+                for case in ("PackingTest", "SlabTest", "StreamTest", "RingTest"):
                     check = Path(tmp) / case
                     subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-Wall", "-Wextra",
                                     "-I" + str(ROOT / "native/vulkan"), ROOT / "tests/vulkan" / (case + ".cpp"),

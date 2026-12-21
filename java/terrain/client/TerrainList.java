@@ -47,7 +47,7 @@ public final class TerrainList extends VboRenderList {
     }
     private final IntBuffer commands = Geometry.direct(Geometry.MAX_BATCH * 20).asIntBuffer();
     // Native side validates and splits at the device's indirect draw limit.
-    private final IntBuffer layerData = Geometry.direct(128 * 1024).asIntBuffer();
+    private final IntBuffer layerData = Geometry.direct(256 * 1024).asIntBuffer();
     private final IntBuffer starts = Geometry.direct(Geometry.MAX_BATCH * 4).asIntBuffer();
     private final IntBuffer lengths = Geometry.direct(Geometry.MAX_BATCH * 4).asIntBuffer();
 
@@ -148,15 +148,26 @@ public final class TerrainList extends VboRenderList {
             for (int i = 0; i < count; i++) {
                 RenderChunk section = staged == null ? visible.get(i) : ((SectionEntry) staged.get(i)).nt$section();
                 VertexBuffer vbo = section.func_178565_b(layer.ordinal());
-                if (!(vbo instanceof TerrainBuffer)
-                        || !((TerrainBuffer) vbo).queue(batches, cull, x, y, z, guard))
-                    fallback.add(section);
+                if (vbo instanceof TerrainBuffer) {
+                    TerrainBuffer tb = (TerrainBuffer) vbo;
+                    if (tb.queue(batches, cull, x, y, z, guard)) continue;
+                    if (tb.currentPage() != null && !batches.isEmpty()) {
+                        drawBatches();
+                        NativeTerrain.groups += batches.size();
+                        for (int b = 0; b < batches.size(); b++) batches.get(b).count = 0;
+                        batches.clear();
+                        if (tb.queue(batches, cull, x, y, z, guard)) continue;
+                    }
+                }
+                fallback.add(section);
             }
             if (!batches.isEmpty()) drawBatches();
             NativeTerrain.batched += count - fallback.size();
             NativeTerrain.vanilla += fallback.size();
             NativeTerrain.groups += batches.size();
-            if (!fallback.isEmpty() || batches.isEmpty()) {
+            if (!fallback.isEmpty()) {
+                drawFallbacks(layer);
+            } else if (batches.isEmpty()) {
                 field_178009_a = fallback;
                 super.func_178001_a(layer);
             }
@@ -172,69 +183,141 @@ public final class TerrainList extends VboRenderList {
         }
     }
 
+    private void drawFallbackSection(RenderChunk section, VertexBuffer vbo) {
+        GlStateManager.func_179094_E();
+        try {
+            func_178003_a(section);
+            section.func_178572_f();
+            if (Vulkan.direct() && vbo instanceof TerrainBuffer) {
+                int id = ((TerrainBuffer) vbo).fallbackId();
+                if (id != 0 && Vulkan.drawFallbackBuffer(id)) return;
+            }
+            vbo.func_177359_a();
+            setPointers();
+            vbo.func_177358_a(GL11.GL_QUADS);
+        } finally {
+            GlStateManager.func_179121_F();
+        }
+    }
+
+    private void drawFallbacks(EnumWorldBlockLayer layer) {
+        if (!Vulkan.direct()) {
+            field_178009_a = fallback;
+            super.func_178001_a(layer);
+            return;
+        }
+        int ordinal = layer.ordinal();
+        for (int i = 0; i < fallback.size(); ++i) {
+            RenderChunk section = fallback.get(i);
+            drawFallbackSection(section, section.func_178565_b(ordinal));
+        }
+        OpenGlHelper.func_176072_g(OpenGlHelper.field_176089_P, 0);
+        GlStateManager.func_179117_G();
+        Shadow.drew();
+    }
+
     // Water and glass must stay in the game's exact back-to-front order. Check
     // every range before drawing anything, then merge only adjacent page runs.
+    // On Vulkan, handle mixed cached and fallback translucent sections in exact
+    // order so one uncached section never forces cached sections through GL.
     private boolean drawOrdered(EnumWorldBlockLayer layer) {
         List<RenderChunk> visible = field_178009_a;
-        if (visible.size() < 2) return false;
-        boolean drawing = false;
-        try {
-            for (int i = 0; i < visible.size(); i++) {
-                VertexBuffer buffer = visible.get(i).func_178565_b(layer.ordinal());
-                if (!(buffer instanceof TerrainBuffer)) return false;
-                TerrainBuffer terrain = (TerrainBuffer) buffer;
-                if (terrain.currentPage() == null) return false;
-                ordered.add(terrain);
-            }
-            drawing = true;
-            boolean layers = Vulkan.layers();
-            if (layers) layerData.clear();
-            int i = 0;
-            while (i < ordered.size()) {
-                RegionCache.Page page = ordered.get(i).currentPage();
-                starts.clear();
-                lengths.clear();
-                int count = 0;
-                do {
-                    TerrainBuffer buffer = ordered.get(i++);
-                    if (Vulkan.active()) {
-                        page.ranges[2 * count] = buffer.first;
-                        page.ranges[2 * count + 1] = buffer.quads;
-                        count++;
-                    }
-                    if (!Vulkan.active()) {
+        if (visible.isEmpty()) return false;
+        if (!Vulkan.active()) {
+            if (visible.size() < 2) return false;
+            boolean drawing = false;
+            try {
+                for (int i = 0; i < visible.size(); i++) {
+                    VertexBuffer buffer = visible.get(i).func_178565_b(layer.ordinal());
+                    if (!(buffer instanceof TerrainBuffer)) return false;
+                    TerrainBuffer terrain = (TerrainBuffer) buffer;
+                    if (terrain.currentPage() == null) return false;
+                    ordered.add(terrain);
+                }
+                drawing = true;
+                int i = 0;
+                while (i < ordered.size()) {
+                    RegionCache.Page page = ordered.get(i).currentPage();
+                    starts.clear();
+                    lengths.clear();
+                    do {
+                        TerrainBuffer buffer = ordered.get(i++);
                         starts.put(buffer.first * 4);
                         lengths.put(buffer.quads * 4);
+                        NativeTerrain.meshQuads += buffer.quads;
+                    } while (i < ordered.size() && starts.hasRemaining()
+                            && ordered.get(i).currentPage() == page);
+                    GlStateManager.func_179094_E();
+                    try {
+                        bind(page);
+                        drawQuads();
+                    } finally {
+                        GlStateManager.func_179121_F();
                     }
-                    NativeTerrain.meshQuads += buffer.quads;
-                } while (i < ordered.size() && count < Geometry.MAX_BATCH && starts.hasRemaining()
-                        && ordered.get(i).currentPage() == page);
+                    NativeTerrain.groups++;
+                }
+                NativeTerrain.batched += visible.size();
+                visible.clear();
+                return true;
+            } finally {
+                if (drawing) {
+                    GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
+                    GlStateManager.func_179117_G();
+                    Shadow.drew();
+                }
+                ordered.clear();
+            }
+        }
+        int ordinal = layer.ordinal();
+        boolean layers = Vulkan.layers();
+        if (layers) layerData.clear();
+        try {
+            int i = 0;
+            while (i < visible.size()) {
+                RenderChunk section = visible.get(i);
+                VertexBuffer vbo = section.func_178565_b(ordinal);
+                TerrainBuffer terrain = vbo instanceof TerrainBuffer ? (TerrainBuffer) vbo : null;
+                RegionCache.Page page = terrain != null ? terrain.currentPage() : null;
+                if (page == null) {
+                    if (layers && layerData.position() != 0) Vulkan.layer(layerData, true);
+                    drawFallbackSection(section, vbo);
+                    NativeTerrain.vanilla++;
+                    i++;
+                    continue;
+                }
+                int count = 0;
+                do {
+                    page.ranges[2 * count] = terrain.first;
+                    page.ranges[2 * count + 1] = terrain.quads;
+                    count++;
+                    NativeTerrain.meshQuads += terrain.quads;
+                    NativeTerrain.batched++;
+                    i++;
+                    if (i >= visible.size() || count >= Geometry.MAX_BATCH) break;
+                    VertexBuffer nextVbo = visible.get(i).func_178565_b(ordinal);
+                    terrain = nextVbo instanceof TerrainBuffer ? (TerrainBuffer) nextVbo : null;
+                } while (terrain != null && terrain.currentPage() == page);
                 if (layers) {
-                    queuePage(page, count);
+                    queuePage(page, count, true);
                     NativeTerrain.groups++;
                     continue;
                 }
                 GlStateManager.func_179094_E();
                 try {
                     bind(page);
-                    if (Vulkan.active()) Vulkan.draw(page.id, page.ranges, count);
-                    if (!Vulkan.active()) drawQuads();
+                    Vulkan.draw(page.id, page.ranges, count);
                 } finally {
                     GlStateManager.func_179121_F();
                 }
                 NativeTerrain.groups++;
             }
-            if (layers) Vulkan.layer(layerData);
-            NativeTerrain.batched += visible.size();
+            if (layers && layerData.position() != 0) Vulkan.layer(layerData, true);
             visible.clear();
             return true;
         } finally {
-            if (drawing) {
-                GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
-                GlStateManager.func_179117_G();
-                Shadow.drew();
-            }
-            ordered.clear();
+            GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
+            GlStateManager.func_179117_G();
+            Shadow.drew();
         }
     }
 
@@ -254,8 +337,8 @@ public final class TerrainList extends VboRenderList {
         Shadow.drew(); // The color array leaves the current color undefined.
     }
 
-    private void queuePage(RegionCache.Page page, int count) {
-        if (layerData.remaining() < 5 + 2 * count) Vulkan.layer(layerData);
+    private void queuePage(RegionCache.Page page, int count, boolean isOrdered) {
+        if (layerData.remaining() < 5 + 2 * count) Vulkan.layer(layerData, isOrdered);
         layerData.put(page.id).put(count)
                 .put(Float.floatToRawIntBits((float) (page.x - cameraX)))
                 .put(Float.floatToRawIntBits((float) (page.y - cameraY)))
@@ -272,7 +355,7 @@ public final class TerrainList extends VboRenderList {
                     throw new AssertionError("Native draw list differs from Java at " + i);
             ++LayerTable.checked;
         }
-        Vulkan.layer(layerData);
+        Vulkan.layer(layerData, false);
         GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, 0);
         GlStateManager.func_179117_G();
     }
@@ -282,7 +365,7 @@ public final class TerrainList extends VboRenderList {
             layerData.clear();
             for (int i = 0; i < batches.size(); ++i) {
                 RegionCache.Page page = batches.get(i);
-                queuePage(page, page.count);
+                queuePage(page, page.count, false);
             }
             sendLayer();
             return;

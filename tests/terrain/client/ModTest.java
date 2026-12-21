@@ -252,6 +252,20 @@ public final class ModTest {
         require(RegionCache.key(-129, 0, 0) != RegionCache.key(-128, 0, 0), "signed region alias");
         require(RegionCache.key(0, 255, 0) != RegionCache.key(0, 256, 0), "vertical boundary");
         require(RegionCache.key(29999999, 0, 0) != RegionCache.key(-29999999, 0, 0), "far alias");
+        // Verify 64-bit terrain budget math up to 4096 MiB without signed 32-bit overflow.
+        require(RegionCache.budgetBytes(-1) == 0L, "negative budget clamped");
+        require(RegionCache.budgetBytes(0) == 0L, "zero budget");
+        require(RegionCache.budgetBytes(384) == 384L << 20, "384 MiB budget");
+        require(RegionCache.budgetBytes(2048) == 2048L << 20 && RegionCache.budgetBytes(2048) > 0L,
+                "2048 MiB budget must not overflow int");
+        require(RegionCache.budgetBytes(4096) == 4096L << 20 && RegionCache.budgetBytes(4096) > 0L,
+                "4096 MiB budget must not overflow int");
+        require(RegionCache.budgetBytes(8192) == 4096L << 20, "budget ceiling clamped at 4096 MiB");
+        require(!terrain.vulkan.Vulkan.uploadFallbackBuffer(1, Geometry.direct(112), 112),
+                "inactive fallback upload must return false");
+        require(!terrain.vulkan.Vulkan.drawFallbackBuffer(1),
+                "inactive fallback draw must return false");
+        terrain.vulkan.Vulkan.discardFallbackBuffer(1);
     }
 
     private static void frustum() {

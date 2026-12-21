@@ -1,6 +1,7 @@
 package terrain.client;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.List;
 import net.minecraft.client.renderer.chunk.RenderChunk;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
@@ -8,9 +9,12 @@ import net.minecraft.client.renderer.vertex.VertexBuffer;
 import net.minecraft.client.renderer.vertex.VertexFormat;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumWorldBlockLayer;
+import org.lwjgl.opengl.GL11;
+import terrain.vulkan.Vulkan;
 
 /** Retain the original VBO as an immediate fallback, even when a region is full. */
 public final class TerrainBuffer extends VertexBuffer {
+    private static int nextFallback;
     private final RenderChunk owner;
     private final VertexFormat format;
     private RegionCache.Page page;
@@ -20,6 +24,14 @@ public final class TerrainBuffer extends VertexBuffer {
     private int[] directions;
     private LayerTable table;
     private int slot;
+    private int fallbackId;
+
+    private static int nextFallbackId() {
+        int id = ++nextFallback;
+        return id == 0 ? ++nextFallback : id;
+    }
+
+    int fallbackId() { return fallbackId; }
 
     void connect(LayerTable table, int slot) {
         this.table = table;
@@ -47,13 +59,27 @@ public final class TerrainBuffer extends VertexBuffer {
         release();
         super.func_181722_a(data);
         boolean ordered = owner.func_178565_b(EnumWorldBlockLayer.TRANSLUCENT.ordinal()) == this;
-        if (!NativeTerrain.available || !Geometry.supported(data) || (ordered && !NativeTerrain.ordered)
-                || format != DefaultVertexFormats.field_176600_a
-                || format.func_177338_f() != Geometry.STRIDE || format.func_177345_h() != 4
-                || format.func_181720_d(0) != 0 || format.func_181720_d(1) != 12
-                || format.func_181720_d(2) != 16 || format.func_181720_d(3) != 24) return;
-        RegionCache.upload(this, owner.func_178568_j(), data, ordered,
-                owner.func_178565_b(EnumWorldBlockLayer.SOLID.ordinal()) == this);
+        boolean blockFormat = format == DefaultVertexFormats.field_176600_a
+                && format.func_177338_f() == Geometry.STRIDE && format.func_177345_h() == 4
+                && format.func_181720_d(0) == 0 && format.func_181720_d(1) == 12
+                && format.func_181720_d(2) == 16 && format.func_181720_d(3) == 24;
+        if (!blockFormat) return;
+        boolean stored = false;
+        if (NativeTerrain.available && Geometry.supported(data) && (!ordered || NativeTerrain.ordered)) {
+            stored = RegionCache.upload(this, owner.func_178568_j(), data, ordered,
+                    owner.func_178565_b(EnumWorldBlockLayer.SOLID.ordinal()) == this);
+        }
+        if (!stored && Vulkan.active() && data.isDirect() && data.order() == ByteOrder.nativeOrder()
+                && data.position() == 0 && data.limit() > 0 && (data.limit() % Geometry.QUAD_BYTES) == 0) {
+            int id = nextFallbackId();
+            if (Vulkan.uploadFallbackBuffer(id, data, data.limit())) fallbackId = id;
+        }
+    }
+
+    @Override public void func_177358_a(int mode) { // drawArrays
+        if (fallbackId != 0 && mode == GL11.GL_QUADS && Vulkan.active()
+                && Vulkan.drawFallbackBuffer(fallbackId)) return;
+        super.func_177358_a(mode);
     }
 
     void store(RegionCache.Page page, int first, int quads, BlockPos position, long split) {
@@ -108,6 +134,10 @@ public final class TerrainBuffer extends VertexBuffer {
     private void release() {
         if (table != null) table.remove(slot);
         if (page != null) page.release(first, quads);
+        if (fallbackId != 0) {
+            if (Vulkan.active()) Vulkan.discardFallbackBuffer(fallbackId);
+            fallbackId = 0;
+        }
         page = null;
         position = null;
         directions = null;

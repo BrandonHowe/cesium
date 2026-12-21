@@ -7,16 +7,17 @@
 
 namespace terrain {
 
-// The game accounts for 28-byte vertices. Budget about an eighth of a
-// discrete GPU's local heap at the actual stride, bounded by the original
-// default and the existing 1 GiB logical limit. Pages grow on demand.
+// The game accounts for 28-byte vertices. Budget about a quarter of a
+// discrete GPU's local heap at the actual stride, clamped to 384..2048 MiB
+// logical. Storage is allocated lazily in 64 MiB slabs, so lower render
+// distances still only commit the slabs they actually use.
 inline uint32_t terrainBudgetMiB(uint64_t localBytes, uint32_t stride) {
-    const uint64_t logical = (localBytes >> 20) * 28 / (8 * stride);
-    return uint32_t(std::clamp<uint64_t>(logical, 384, 1024));
+    const uint64_t logical = (localBytes >> 20) * 28 / (4 * stride);
+    return uint32_t(std::clamp<uint64_t>(logical, 384, 2048));
 }
 
-inline uint32_t terrainStorageBytes(uint32_t logical, uint32_t stride) {
-    return logical / 112 * (4 * stride);
+inline uint64_t terrainStorageBytes(uint64_t logical, uint32_t stride) {
+    return (logical / 112ull) * uint64_t(4u * stride);
 }
 
 // A vertex is four 16-bit dictionary indices (position and packed light), a

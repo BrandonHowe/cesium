@@ -77,7 +77,8 @@ final class Stutter {
     private boolean running, measuring;
     private int scene = -1, frame, count, quiet, step, loads;
     private java.lang.reflect.Field fallbacks, terrainBytes;
-    private int peakTerrain, fallbackFrames, peakFallbacks;
+    private long peakTerrain;
+    private int fallbackFrames, peakFallbacks;
     private long before, began, bytesBefore, collectionsBefore, sceneStart, stepStart, peakHeap, worldReady;
     private double x, y, z, homeX, homeY, homeZ;
     private static final boolean TRACE_WORLDS = Boolean.getBoolean("terrain.stutterWorlds");
@@ -153,7 +154,7 @@ final class Stutter {
                 terrainBytes.setAccessible(true);
                 fallbacks = Class.forName("terrain.client.NativeTerrain").getDeclaredField("vanilla");
                 System.out.println("NT_TEST terrain budget_mib="
-                        + ((Integer) cache.getDeclaredMethod("budget").invoke(null) >> 20));
+                        + (((Number) cache.getDeclaredMethod("budget").invoke(null)).longValue() >> 20));
             } catch (ReflectiveOperationException | SecurityException unavailable) {
                 fallbacks = null;
             }
@@ -223,7 +224,7 @@ final class Stutter {
                 int draws = fallbacks.getInt(null);
                 if (draws > 0) fallbackFrames++;
                 peakFallbacks = Math.max(peakFallbacks, draws);
-                peakTerrain = Math.max(peakTerrain, terrainBytes.getInt(null));
+                peakTerrain = Math.max(peakTerrain, ((Number) terrainBytes.get(null)).longValue());
             } catch (IllegalAccessException unavailable) {
                 fallbacks = null;
             }

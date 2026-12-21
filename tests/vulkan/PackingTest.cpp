@@ -10,17 +10,20 @@ int main() {
     using terrain::terrainBudgetMiB;
     using terrain::terrainStorageBytes;
     assert(terrainBudgetMiB(0, 16) == 384);
-    assert(terrainBudgetMiB(1ull << 30, 16) == 384);
-    assert(terrainBudgetMiB(4ull << 30, 16) == 896);
-    assert(terrainBudgetMiB(6ull << 30, 16) == 1024);
-    assert(terrainBudgetMiB(6ull << 30, 28) == 768);
-    assert(terrainBudgetMiB(24ull << 30, 28) == 1024);
-    for (uint32_t mib = 1; mib <= 1024; ++mib) {
-        uint32_t logical = mib << 20;
+    assert(terrainBudgetMiB(1ull << 30, 16) == 448);
+    assert(terrainBudgetMiB(1ull << 30, 28) == 384);
+    assert(terrainBudgetMiB(4ull << 30, 16) == 1792);
+    assert(terrainBudgetMiB(4ull << 30, 28) == 1024);
+    assert(terrainBudgetMiB(6ull << 30, 16) == 2048);
+    assert(terrainBudgetMiB(6ull << 30, 28) == 1536);
+    assert(terrainBudgetMiB(8ull << 30, 28) == 2048);
+    assert(terrainBudgetMiB(24ull << 30, 28) == 2048);
+    for (uint64_t mib = 1; mib <= 4096; ++mib) {
+        uint64_t logical = mib << 20;
         for (uint32_t stride : {16u, 28u}) {
-            uint32_t physical = terrainStorageBytes(logical, stride);
-            assert(physical <= logical && physical % (4 * stride) == 0);
-            assert(physical / (4 * stride) == logical / 112);
+            uint64_t physical = terrainStorageBytes(logical, stride);
+            assert(physical <= logical && physical % (4u * stride) == 0);
+            assert(physical / (4u * stride) == logical / 112ull);
         }
     }
     std::mt19937 random(189);

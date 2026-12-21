@@ -422,8 +422,8 @@ struct Row {
 static_assert(sizeof(Row) == 64);
 struct Range { int32_t first, count, next; };
 struct Group { const Row *row; int32_t head, tail, count; };
-constexpr int maxGroups = 512;
-constexpr int maxRanges = 16384;
+constexpr int maxGroups = 1024;
+constexpr int maxRanges = 65536;
 struct Batches {
     Group groups[maxGroups];
     Range ranges[maxRanges];
