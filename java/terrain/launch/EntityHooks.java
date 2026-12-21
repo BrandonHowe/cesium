@@ -10,6 +10,7 @@ import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
+import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.LookupSwitchInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
@@ -51,18 +52,47 @@ final class EntityHooks implements Opcodes {
     private static final String ENTITY_ITEM = "net/minecraft/entity/item/EntityItem";
     private static final String ENTITY_ITEM_INIT = "(Lnet/minecraft/world/World;DDDLnet/minecraft/item/ItemStack;)V";
     private static final String FRAMES = "terrain/vulkan/Frames";
+    private static final String ARMOR = "terrain/vulkan/Armor";
+    private static final String ITEM_MESHES = "terrain/vulkan/ItemMeshes";
+    private static final String PLAYERS = "terrain/vulkan/Players";
+    private static final String BRIGHTNESS = PLAYERS + "$Brightness";
+    private static final String ENTITY_LIGHT = "terrain/vulkan/EntityLight";
+    private static final String LAYER_ARMOR_BASE = "net/minecraft/client/renderer/entity/layers/LayerArmorBase";
+    private static final String LAYER_HELD_ITEM = "net/minecraft/client/renderer/entity/layers/LayerHeldItem";
+    private static final String RENDER_GLOBAL = "net/minecraft/client/renderer/RenderGlobal";
+    private static final String BLOCK_POS = "net/minecraft/util/BlockPos";
+    private static final String WORLD_CLIENT = "net/minecraft/client/multiplayer/WorldClient";
+    private static final String LAYER_DESC = "(Lnet/minecraft/entity/EntityLivingBase;FFFFFFF)V";
 
     private static final boolean NO_HOLOGRAMS = Boolean.getBoolean("nativeterrain.noHolograms");
     private static final boolean NO_EVENTS = Boolean.getBoolean("nativeterrain.noEventSkip");
     private static final boolean NO_PLAYER_EVENTS = Boolean.getBoolean("nativeterrain.noPlayerEventSkip");
     private static final boolean NO_FRAME_HOLDER = Boolean.getBoolean("nativeterrain.noFrameHolder");
+    private static final boolean NO_ARMOR_FAST = Boolean.getBoolean("nativeterrain.noArmorFast")
+            || Boolean.getBoolean("nativeterrain.noArmorCache");
+    private static final boolean NO_HELD_FAST = Boolean.getBoolean("nativeterrain.noHeldItemFast")
+            || Boolean.getBoolean("nativeterrain.noItems");
+    private static final boolean NO_LAYER_SKIP = Boolean.getBoolean("nativeterrain.noLayerSkip");
+    private static final boolean NO_BELOW_NAME = Boolean.getBoolean("nativeterrain.noBelowNameCache");
+    private static final boolean NO_ENTITY_BLOCK_POS = Boolean.getBoolean("nativeterrain.noEntityBlockPos");
 
     private EntityHooks() {}
 
     static boolean patch(ClassNode type) {
         if (ENTITY_RENDERER.equals(type.name)) return !NO_EVENTS && patchEntityRenderer(type);
-        if (LIVING_RENDERER.equals(type.name)) return !NO_EVENTS && patchLivingEvents(type);
-        if (RENDER_PLAYER.equals(type.name)) return !NO_EVENTS && !NO_PLAYER_EVENTS && patchPlayerEvents(type);
+        if (LIVING_RENDERER.equals(type.name)) {
+            boolean changed = !NO_EVENTS && patchLivingEvents(type);
+            if (!NO_LAYER_SKIP && patchLivingLayers(type)) changed = true;
+            return changed;
+        }
+        if (RENDER_PLAYER.equals(type.name)) {
+            boolean changed = !NO_EVENTS && !NO_PLAYER_EVENTS && patchPlayerEvents(type);
+            if (!NO_BELOW_NAME && patchPlayerBelowName(type)) changed = true;
+            return changed;
+        }
+        if (LAYER_ARMOR_BASE.equals(type.name)) return !NO_ARMOR_FAST && patchLayerArmorBase(type);
+        if (LAYER_HELD_ITEM.equals(type.name)) return !NO_HELD_FAST && patchLayerHeldItem(type);
+        if (RENDER_GLOBAL.equals(type.name)) return !NO_ENTITY_BLOCK_POS && patchRenderGlobal(type);
         if (ITEM_FRAME.equals(type.name)) return !NO_FRAME_HOLDER && patchItemFrame(type);
         if (RENDER_MANAGER.equals(type.name)) return !NO_HOLOGRAMS && patchRenderManager(type);
         if (RENDER.equals(type.name)) return !NO_HOLOGRAMS && patchRender(type);
@@ -381,5 +411,238 @@ final class EntityHooks implements Opcodes {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Hook LayerArmorBase.func_177141_a at entry to invoke Armor.renderLayer.
+     * Installed after VulkanHooks.armorLayer so fast returns exit before
+     * beginArmorLayer without leaving layerDepth unbalanced.
+     */
+    static boolean patchLayerArmorBase(ClassNode type) {
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_177141_a".equals(method.name) || !LAYER_DESC.equals(method.desc)
+                    || (method.access & ACC_STATIC) != 0) continue;
+            if (calls(method, ARMOR, "renderLayer")) return false;
+            LabelNode original = new LabelNode();
+            InsnList hook = new InsnList();
+            hook.add(new VarInsnNode(ALOAD, 0));
+            hook.add(new VarInsnNode(ALOAD, 1));
+            for (int v = 2; v <= 8; ++v) hook.add(new VarInsnNode(FLOAD, v));
+            hook.add(new MethodInsnNode(INVOKESTATIC, ARMOR, "renderLayer",
+                    "(L" + LAYER_ARMOR_BASE + ";Lnet/minecraft/entity/EntityLivingBase;FFFFFFF)Z", false));
+            hook.add(new JumpInsnNode(IFEQ, original));
+            hook.add(new InsnNode(RETURN));
+            hook.add(original);
+            hook.add(new FrameNode(F_SAME, 0, null, 0, null));
+            method.instructions.insert(hook);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Hook LayerHeldItem.func_177141_a at entry to invoke ItemMeshes.renderHeldItem.
+     */
+    static boolean patchLayerHeldItem(ClassNode type) {
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_177141_a".equals(method.name) || !LAYER_DESC.equals(method.desc)
+                    || (method.access & ACC_STATIC) != 0) continue;
+            if (calls(method, ITEM_MESHES, "renderHeldItem")) return false;
+            LabelNode original = new LabelNode();
+            InsnList hook = new InsnList();
+            hook.add(new VarInsnNode(ALOAD, 0));
+            hook.add(new VarInsnNode(ALOAD, 1));
+            hook.add(new MethodInsnNode(INVOKESTATIC, ITEM_MESHES, "renderHeldItem",
+                    "(L" + LAYER_HELD_ITEM + ";Lnet/minecraft/entity/EntityLivingBase;)Z", false));
+            hook.add(new JumpInsnNode(IFEQ, original));
+            hook.add(new InsnNode(RETURN));
+            hook.add(original);
+            hook.add(new FrameNode(F_SAME, 0, null, 0, null));
+            method.instructions.insert(hook);
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Implement Players$Brightness on RendererLivingEntity and hook
+     * func_177093_a (renderLayers) to fast-skip inert stock layers.
+     */
+    @SuppressWarnings("unchecked")
+    static boolean patchLivingLayers(ClassNode type) {
+        if (type.interfaces.contains(BRIGHTNESS)) return false;
+        MethodNode renderLayers = null;
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if ("func_177093_a".equals(method.name) && LAYER_DESC.equals(method.desc)
+                    && (method.access & ACC_STATIC) == 0) {
+                if (calls(method, PLAYERS, "renderLayers")) return false;
+                renderLayers = method;
+                break;
+            }
+        }
+        if (renderLayers == null) return false;
+
+        type.interfaces.add(BRIGHTNESS);
+
+        MethodNode setBright = new MethodNode(ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC,
+                "terrain$setBrightness", "(Lnet/minecraft/entity/EntityLivingBase;FZ)Z", null, null);
+        setBright.instructions.add(new VarInsnNode(ALOAD, 0));
+        setBright.instructions.add(new VarInsnNode(ALOAD, 1));
+        setBright.instructions.add(new VarInsnNode(FLOAD, 2));
+        setBright.instructions.add(new VarInsnNode(ILOAD, 3));
+        setBright.instructions.add(new MethodInsnNode(INVOKEVIRTUAL, type.name, "func_177092_a",
+                "(Lnet/minecraft/entity/EntityLivingBase;FZ)Z", false));
+        setBright.instructions.add(new InsnNode(IRETURN));
+        type.methods.add(setBright);
+
+        MethodNode unsetBright = new MethodNode(ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC,
+                "terrain$unsetBrightness", "()V", null, null);
+        unsetBright.instructions.add(new VarInsnNode(ALOAD, 0));
+        unsetBright.instructions.add(new MethodInsnNode(INVOKEVIRTUAL, type.name, "func_177091_f", "()V", false));
+        unsetBright.instructions.add(new InsnNode(RETURN));
+        type.methods.add(unsetBright);
+
+        MethodNode layers = new MethodNode(ACC_PUBLIC | ACC_FINAL | ACC_SYNTHETIC,
+                "terrain$layers", "()Ljava/util/List;", null, null);
+        layers.instructions.add(new VarInsnNode(ALOAD, 0));
+        layers.instructions.add(new FieldInsnNode(GETFIELD, type.name, "field_177097_h", "Ljava/util/List;"));
+        layers.instructions.add(new InsnNode(ARETURN));
+        type.methods.add(layers);
+
+        LabelNode original = new LabelNode();
+        InsnList hook = new InsnList();
+        hook.add(new VarInsnNode(ALOAD, 0));
+        hook.add(new VarInsnNode(ALOAD, 1));
+        for (int v = 2; v <= 8; ++v) hook.add(new VarInsnNode(FLOAD, v));
+        hook.add(new MethodInsnNode(INVOKESTATIC, PLAYERS, "renderLayers",
+                "(L" + LIVING_RENDERER + ";Lnet/minecraft/entity/EntityLivingBase;FFFFFFF)Z", false));
+        hook.add(new JumpInsnNode(IFEQ, original));
+        hook.add(new InsnNode(RETURN));
+        hook.add(original);
+        hook.add(new FrameNode(F_SAME, 0, null, 0, null));
+        renderLayers.instructions.insert(hook);
+        return true;
+    }
+
+    /**
+     * Replace RenderPlayer.func_177069_a's StringBuilder formatting of
+     * {@code score.func_96652_c() + " " + objective.func_96678_d()} with
+     * {@code Players.belowNameLabel(score.func_96652_c(), objective.func_96678_d())}.
+     */
+    static boolean patchPlayerBelowName(ClassNode type) {
+        boolean changed = false;
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_177069_a".equals(method.name)
+                    || !"(Lnet/minecraft/client/entity/AbstractClientPlayer;DDDLjava/lang/String;FD)V".equals(method.desc)) {
+                continue;
+            }
+            for (AbstractInsnNode n : method.instructions.toArray()) {
+                if (n.getOpcode() != NEW || !"java/lang/StringBuilder".equals(((TypeInsnNode) n).desc)) continue;
+                AbstractInsnNode dup = nextOp(n);
+                AbstractInsnNode init = dup == null ? null : nextOp(dup);
+                AbstractInsnNode loadScore = init == null ? null : nextOp(init);
+                AbstractInsnNode getPoints = loadScore == null ? null : nextOp(loadScore);
+                AbstractInsnNode appInt = getPoints == null ? null : nextOp(getPoints);
+                AbstractInsnNode space = appInt == null ? null : nextOp(appInt);
+                AbstractInsnNode appSpace = space == null ? null : nextOp(space);
+                AbstractInsnNode loadObj = appSpace == null ? null : nextOp(appSpace);
+                AbstractInsnNode getDisp = loadObj == null ? null : nextOp(loadObj);
+                AbstractInsnNode appDisp = getDisp == null ? null : nextOp(getDisp);
+                AbstractInsnNode toStr = appDisp == null ? null : nextOp(appDisp);
+                if (dup == null || dup.getOpcode() != DUP
+                        || init == null || init.getOpcode() != INVOKESPECIAL
+                        || loadScore == null || loadScore.getOpcode() != ALOAD
+                        || getPoints == null || getPoints.getOpcode() != INVOKEVIRTUAL
+                        || appInt == null || appInt.getOpcode() != INVOKEVIRTUAL
+                        || !(space instanceof LdcInsnNode) || !" ".equals(((LdcInsnNode) space).cst)
+                        || appSpace == null || appSpace.getOpcode() != INVOKEVIRTUAL
+                        || loadObj == null || loadObj.getOpcode() != ALOAD
+                        || getDisp == null || getDisp.getOpcode() != INVOKEVIRTUAL
+                        || appDisp == null || appDisp.getOpcode() != INVOKEVIRTUAL
+                        || toStr == null || toStr.getOpcode() != INVOKEVIRTUAL) {
+                    continue;
+                }
+                MethodInsnNode mInit = (MethodInsnNode) init;
+                MethodInsnNode mPoints = (MethodInsnNode) getPoints;
+                MethodInsnNode mAppInt = (MethodInsnNode) appInt;
+                MethodInsnNode mAppSpace = (MethodInsnNode) appSpace;
+                MethodInsnNode mDisp = (MethodInsnNode) getDisp;
+                MethodInsnNode mAppDisp = (MethodInsnNode) appDisp;
+                MethodInsnNode mToStr = (MethodInsnNode) toStr;
+                if (!"java/lang/StringBuilder".equals(mInit.owner) || !"<init>".equals(mInit.name)
+                        || !"()V".equals(mInit.desc)) continue;
+                if (!"net/minecraft/scoreboard/Score".equals(mPoints.owner) || !"func_96652_c".equals(mPoints.name)
+                        || !"()I".equals(mPoints.desc)) continue;
+                if (!"java/lang/StringBuilder".equals(mAppInt.owner) || !"append".equals(mAppInt.name)
+                        || !"(I)Ljava/lang/StringBuilder;".equals(mAppInt.desc)) continue;
+                if (!"java/lang/StringBuilder".equals(mAppSpace.owner) || !"append".equals(mAppSpace.name)
+                        || !"(Ljava/lang/String;)Ljava/lang/StringBuilder;".equals(mAppSpace.desc)) continue;
+                if (!"net/minecraft/scoreboard/ScoreObjective".equals(mDisp.owner) || !"func_96678_d".equals(mDisp.name)
+                        || !"()Ljava/lang/String;".equals(mDisp.desc)) continue;
+                if (!"java/lang/StringBuilder".equals(mAppDisp.owner) || !"append".equals(mAppDisp.name)
+                        || !"(Ljava/lang/String;)Ljava/lang/StringBuilder;".equals(mAppDisp.desc)) continue;
+                if (!"java/lang/StringBuilder".equals(mToStr.owner) || !"toString".equals(mToStr.name)
+                        || !"()Ljava/lang/String;".equals(mToStr.desc)) continue;
+
+                method.instructions.remove(n);
+                method.instructions.remove(dup);
+                method.instructions.remove(init);
+                method.instructions.remove(appInt);
+                method.instructions.remove(space);
+                method.instructions.remove(appSpace);
+                method.instructions.remove(appDisp);
+                method.instructions.set(toStr, new MethodInsnNode(INVOKESTATIC, PLAYERS, "belowNameLabel",
+                        "(ILjava/lang/String;)Ljava/lang/String;", false));
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    /**
+     * Replace {@code this.theWorld.isBlockLoaded(new BlockPos(entity))} in
+     * RenderGlobal.func_180446_a with {@code EntityLight.entityBlockLoaded(world, entity)},
+     * eliminating one BlockPos allocation per rendered entity every frame.
+     */
+    static boolean patchRenderGlobal(ClassNode type) {
+        boolean changed = false;
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_180446_a".equals(method.name)
+                    || !"(Lnet/minecraft/entity/Entity;Lnet/minecraft/client/renderer/culling/ICamera;F)V".equals(method.desc)) {
+                continue;
+            }
+            for (AbstractInsnNode n : method.instructions.toArray()) {
+                if (n.getOpcode() != NEW || !BLOCK_POS.equals(((TypeInsnNode) n).desc)) continue;
+                AbstractInsnNode dup = nextOp(n);
+                AbstractInsnNode loadEntity = dup == null ? null : nextOp(dup);
+                AbstractInsnNode init = loadEntity == null ? null : nextOp(loadEntity);
+                AbstractInsnNode call = init == null ? null : nextOp(init);
+                if (dup == null || dup.getOpcode() != DUP
+                        || loadEntity == null || loadEntity.getOpcode() != ALOAD
+                        || init == null || init.getOpcode() != INVOKESPECIAL
+                        || call == null || call.getOpcode() != INVOKEVIRTUAL) {
+                    continue;
+                }
+                MethodInsnNode mInit = (MethodInsnNode) init;
+                MethodInsnNode mCall = (MethodInsnNode) call;
+                if (!BLOCK_POS.equals(mInit.owner) || !"<init>".equals(mInit.name)
+                        || !"(Lnet/minecraft/entity/Entity;)V".equals(mInit.desc)) continue;
+                if (!WORLD_CLIENT.equals(mCall.owner) || !"func_175667_e".equals(mCall.name)
+                        || !"(Lnet/minecraft/util/BlockPos;)Z".equals(mCall.desc)) continue;
+
+                method.instructions.remove(n);
+                method.instructions.remove(dup);
+                method.instructions.remove(init);
+                method.instructions.set(call, new MethodInsnNode(INVOKESTATIC, ENTITY_LIGHT, "entityBlockLoaded",
+                        "(L" + WORLD_CLIENT + ";Lnet/minecraft/entity/Entity;)Z", false));
+                changed = true;
+            }
+        }
+        return changed;
     }
 }

@@ -43,6 +43,9 @@ final class DirectCalls implements Opcodes {
             if (constant.equals("ForgeTileEntity_hasFastRenderer")) return "tileFast";
         } else if (desc.equals("(Ljava/lang/Object;" + METHOD + ARGS + "Ljava/lang/Object;") && call.equals("call")) {
             if (constant.equals("ForgeTileEntity_getRenderBoundingBox")) return "tileBox";
+            if (constant.equals("ForgeItem_getModel")) return "itemModel";
+        } else if (desc.equals("(" + METHOD + ARGS + "Ljava/lang/Object;") && call.equals("call")) {
+            if (constant.equals("ForgeHooksClient_handleCameraTransforms")) return "cameraTransforms";
         } else if (desc.equals("(Ljava/lang/Object;" + METHOD + ARGS + "V") && call.equals("callVoid")) {
             if (constant.equals("ForgeVertexFormatElementEnumUseage_preDraw")) return "preDraw";
             if (constant.equals("ForgeVertexFormatElementEnumUseage_postDraw")) return "postDraw";
@@ -65,6 +68,8 @@ final class DirectCalls implements Opcodes {
             case "livingPre": case "livingPost": case "specialsPre": case "specialsPost":
                 return OBJECT + OBJECT + "DDD";
             case "armorTexture": return OBJECT + OBJECT + OBJECT + "I" + OBJECT;
+            case "itemModel": return OBJECT + OBJECT + "I";
+            case "cameraTransforms": return OBJECT + OBJECT;
             default: return null;
         }
     }
@@ -97,16 +102,32 @@ final class DirectCalls implements Opcodes {
             AbstractInsnNode index = step(n, true);
             if (index == null || index.getOpcode() != ICONST_0 + i) return null;
             AbstractInsnNode load = step(index, true);
-            if (!(load instanceof VarInsnNode) || load.getOpcode() < ILOAD || load.getOpcode() > ALOAD) return null;
-            AbstractInsnNode next = step(load, true);
+            if (load == null) return null;
+            AbstractInsnNode next;
             String type = OBJECT;
-            if (next instanceof MethodInsnNode) {
-                type = unboxed((MethodInsnNode) next);
-                if (type == null || load.getOpcode() != ("I".equals(type) || "Z".equals(type) ? ILOAD
-                        : "D".equals(type) ? DLOAD : FLOAD)) return null;
-                remove.add(next);
-                next = step(next, true);
-            } else if (load.getOpcode() != ALOAD) return null;
+            if (load.getOpcode() == GETSTATIC
+                    && "Lnet/minecraft/client/renderer/block/model/ItemCameraTransforms$TransformType;".equals(
+                            ((FieldInsnNode) load).desc)) {
+                next = step(load, true);
+            } else if (load instanceof VarInsnNode && load.getOpcode() >= ILOAD && load.getOpcode() <= ALOAD) {
+                next = step(load, true);
+                if (load.getOpcode() == ALOAD && next instanceof MethodInsnNode
+                        && next.getOpcode() == INVOKEVIRTUAL && "()I".equals(((MethodInsnNode) next).desc)) {
+                    AbstractInsnNode box = step(next, true);
+                    if (!(box instanceof MethodInsnNode) || !"I".equals(unboxed((MethodInsnNode) box))) return null;
+                    type = "I";
+                    remove.add(box);
+                    next = step(box, true);
+                } else if (next instanceof MethodInsnNode) {
+                    type = unboxed((MethodInsnNode) next);
+                    if (type == null || load.getOpcode() != ("I".equals(type) || "Z".equals(type) ? ILOAD
+                            : "D".equals(type) ? DLOAD : FLOAD)) return null;
+                    remove.add(next);
+                    next = step(next, true);
+                } else if (load.getOpcode() != ALOAD) return null;
+            } else {
+                return null;
+            }
             if (next == null || next.getOpcode() != AASTORE) return null;
             remove.add(n);
             remove.add(index);

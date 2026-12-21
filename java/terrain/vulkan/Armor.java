@@ -7,11 +7,21 @@ import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.HashMap;
+import net.minecraft.client.entity.EntityOtherPlayerMP;
+import net.minecraft.client.entity.EntityPlayerSP;
+import net.minecraft.client.model.ModelArmorStandArmor;
+import net.minecraft.client.model.ModelBase;
 import net.minecraft.client.model.ModelBiped;
 import net.minecraft.client.model.ModelRenderer;
+import net.minecraft.client.renderer.GlStateManager;
+import net.minecraft.client.renderer.entity.RendererLivingEntity;
 import net.minecraft.client.renderer.entity.layers.LayerArmorBase;
 import net.minecraft.client.renderer.entity.layers.LayerBipedArmor;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.item.EntityArmorStand;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.player.InventoryPlayer;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemArmor;
 import net.minecraft.item.ItemStack;
@@ -31,8 +41,9 @@ import net.minecraftforge.client.ForgeHooksClient;
  * property of the stack. Keeping the two apart means a crowd cannot evict
  * texture names, and each stack has four places to live instead of one.
  */
-final class Armor {
+public final class Armor {
     private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noArmorCache");
+    private static final boolean FAST_LAYER = !Boolean.getBoolean("nativeterrain.noArmorFast");
     // The earlier one-entry-per-slot table, kept for comparison runs.
     private static final boolean DIRECT_MAPPED = Boolean.getBoolean("nativeterrain.directArmorCache");
     private static final int WAYS = DIRECT_MAPPED ? 1 : 4;
@@ -40,26 +51,69 @@ final class Armor {
     private static final Textures[] TEXTURES = new Textures[256];
     private static final int TEXTURE_LIMIT = 192;
     private static final HashMap<String, ResourceLocation> LOCATIONS = new HashMap<>(64);
+    private static final String ARMOR_STAND_LAYER = "net.minecraft.client.renderer.entity.ArmorStandRenderer$1";
+    private static final ResourceLocation GLINT_TEX = new ResourceLocation("textures/misc/enchanted_item_glint.png");
     private static final MethodHandle CUSTOM_ITEMS;
     private static final MethodHandle CUSTOM_PROPERTIES;
+    private static final MethodHandle SHADERS_ACTIVE;
+    private static final MethodHandle EMISSIVE_ACTIVE;
+    private static final MethodHandle LAYER_RENDERER;
+    private static final MethodHandle LAYER_LEGGINGS;
+    private static final MethodHandle LAYER_ARMOR;
+    private static final MethodHandle LAYER_ALPHA;
+    private static final MethodHandle LAYER_R;
+    private static final MethodHandle LAYER_G;
+    private static final MethodHandle LAYER_B;
+    private static final MethodHandle LAYER_SKIP_GLINT;
 
     static {
-        MethodHandle customItems = null, customProps = null;
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodHandle customItems = null, customProps = null, shaders = null, emissive = null;
         try {
             ClassLoader loader = Armor.class.getClassLoader();
             Class<?> config = Class.forName("Config", false, loader);
             customItems = MethodHandles.publicLookup().findStatic(config, "isCustomItems",
                     MethodType.methodType(boolean.class));
+            shaders = MethodHandles.publicLookup().findStatic(config, "isShaders",
+                    MethodType.methodType(boolean.class));
             Class<?> ci = Class.forName("net.optifine.CustomItems", false, loader);
             Field f = ci.getDeclaredField("itemProperties");
             f.setAccessible(true);
             // A constant handle folds to a plain static read. Field.get checks access on every call.
-            customProps = MethodHandles.lookup().unreflectGetter(f).asType(MethodType.methodType(Object.class));
+            customProps = lookup.unreflectGetter(f).asType(MethodType.methodType(Object.class));
         } catch (ReflectiveOperationException | LinkageError | RuntimeException ignored) {
             // Plain Forge without OptiFine.
         }
+        try {
+            Class<?> et = Class.forName("net.optifine.EmissiveTextures", false, Armor.class.getClassLoader());
+            emissive = MethodHandles.publicLookup().findStatic(et, "isActive",
+                    MethodType.methodType(boolean.class));
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException ignored) {
+            // Plain Forge or older OptiFine without EmissiveTextures.
+        }
         CUSTOM_ITEMS = customItems;
         CUSTOM_PROPERTIES = customProps;
+        SHADERS_ACTIVE = shaders;
+        EMISSIVE_ACTIVE = emissive;
+
+        LAYER_RENDERER = layerField(lookup, "field_177190_a", RendererLivingEntity.class);
+        LAYER_LEGGINGS = layerField(lookup, "field_177189_c", ModelBase.class);
+        LAYER_ARMOR = layerField(lookup, "field_177186_d", ModelBase.class);
+        LAYER_ALPHA = layerField(lookup, "field_177187_e", float.class);
+        LAYER_R = layerField(lookup, "field_177184_f", float.class);
+        LAYER_G = layerField(lookup, "field_177185_g", float.class);
+        LAYER_B = layerField(lookup, "field_177192_h", float.class);
+        LAYER_SKIP_GLINT = layerField(lookup, "field_177193_i", boolean.class);
+    }
+
+    private static MethodHandle layerField(MethodHandles.Lookup lookup, String name, Class<?> type) {
+        try {
+            Field f = LayerArmorBase.class.getDeclaredField(name);
+            f.setAccessible(true);
+            return lookup.unreflectGetter(f).asType(MethodType.methodType(type, LayerArmorBase.class));
+        } catch (ReflectiveOperationException | SecurityException e) {
+            return null;
+        }
     }
 
     /** One leather stack's dye. A stack is recognized by identity and by the identity of its tag. */
@@ -85,6 +139,7 @@ final class Armor {
     private static final class Textures {
         final ItemArmor item;
         final ResourceLocation[] names = new ResourceLocation[4];
+        final String[] paths = new String[4];
 
         Textures(ItemArmor item) {
             this.item = item;
@@ -92,6 +147,7 @@ final class Armor {
     }
 
     private static long resourceHits, resourceMisses, colorHits, colorMisses, angleSkips, angleAudit;
+    private static long emptySkips, fastLayers, fastSlots, fastAudited;
     private static int textureCount, victim;
 
     // Rotation memo state for the currently executing LayerBipedArmor.func_177141_a call.
@@ -116,6 +172,346 @@ final class Armor {
         } catch (Throwable e) {
             return true;
         }
+    }
+
+    static boolean shadersActive() {
+        if (SHADERS_ACTIVE == null) return false;
+        try {
+            return (boolean) SHADERS_ACTIVE.invokeExact();
+        } catch (Throwable e) {
+            return true;
+        }
+    }
+
+    static boolean emissiveActive() {
+        if (EMISSIVE_ACTIVE == null) return false;
+        try {
+            return (boolean) EMISSIVE_ACTIVE.invokeExact();
+        } catch (Throwable e) {
+            return true;
+        }
+    }
+
+    private static boolean isArmorStack(ItemStack stack) {
+        return stack != null && stack.func_77973_b() instanceof ItemArmor;
+    }
+
+    static boolean isStockArmorLayer(Object layer) {
+        if (layer == null) return false;
+        Class<?> cls = layer.getClass();
+        return cls == LayerBipedArmor.class || ARMOR_STAND_LAYER.equals(cls.getName());
+    }
+
+    static boolean hasNoArmorSlots(ItemStack[] slots, int offset) {
+        if (slots == null || slots.length < offset + 4) return false;
+        return !isArmorStack(slots[offset]) && !isArmorStack(slots[offset + 1])
+                && !isArmorStack(slots[offset + 2]) && !isArmorStack(slots[offset + 3]);
+    }
+
+    /** True when all four armor slots of a stock player or armor stand carry no ItemArmor. */
+    static boolean hasNoArmor(EntityLivingBase entity) {
+        if (entity == null) return false;
+        Class<?> cls = entity.getClass();
+        if (cls == EntityOtherPlayerMP.class || cls == EntityPlayerSP.class) {
+            InventoryPlayer inv = ((EntityPlayer) entity).field_71071_by;
+            return inv != null && inv.field_70460_b != null && inv.field_70460_b.length == 4
+                    && hasNoArmorSlots(inv.field_70460_b, 0);
+        }
+        if (cls == EntityArmorStand.class) {
+            ItemStack[] eq = entity.func_70035_c();
+            return eq != null && eq.length == 5 && hasNoArmorSlots(eq, 1);
+        }
+        return false;
+    }
+
+    /**
+     * Consolidated fast-path for stock LayerBipedArmor / ArmorStandRenderer$1.
+     * Skips empty armor sets immediately, and for stock ItemArmor + ModelBiped
+     * / ModelArmorStandArmor sets up poses once, binds cached textures without
+     * reflection, and draws only the 2-3 visible parts per slot.
+     */
+    public static boolean renderLayer(LayerArmorBase<?> layer, EntityLivingBase entity,
+                                      float limbSwing, float limbSwingAmount, float partialTicks,
+                                      float ageInTicks, float netHeadYaw, float headPitch, float scale) {
+        if (DISABLED || !FAST_LAYER || !Vulkan.active() || layer == null || entity == null
+                || LAYER_RENDERER == null || !isStockArmorLayer(layer)) {
+            return false;
+        }
+        Class<?> entityCls = entity.getClass();
+        ItemStack s1, s2, s3, s4;
+        if (entityCls == EntityOtherPlayerMP.class || entityCls == EntityPlayerSP.class) {
+            InventoryPlayer inv = ((EntityPlayer) entity).field_71071_by;
+            if (inv == null || inv.field_70460_b == null || inv.field_70460_b.length != 4) return false;
+            ItemStack[] a = inv.field_70460_b;
+            s1 = a[0]; s2 = a[1]; s3 = a[2]; s4 = a[3];
+        } else if (entityCls == EntityArmorStand.class) {
+            ItemStack[] eq = entity.func_70035_c();
+            if (eq == null || eq.length != 5) return false;
+            s1 = eq[1]; s2 = eq[2]; s3 = eq[3]; s4 = eq[4];
+        } else {
+            return false;
+        }
+
+        if (!isArmorStack(s1)) s1 = null;
+        if (!isArmorStack(s2)) s2 = null;
+        if (!isArmorStack(s3)) s3 = null;
+        if (!isArmorStack(s4)) s4 = null;
+
+        boolean auditing = Vulkan.audit();
+        if (s4 == null && s3 == null && s2 == null && s1 == null) {
+            if (auditing) {
+                for (int slot = 0; slot < 4; ++slot) {
+                    if (isArmorStack(entity.func_82169_q(slot)))
+                        throw new AssertionError("Armor empty-skip diverged on slot " + slot);
+                }
+                ++fastAudited;
+            }
+            ++emptySkips;
+            return true;
+        }
+
+        if (customItemsActive() || shadersActive() || emissiveActive()) return false;
+        if ((s4 != null && s4.func_77973_b().getClass() != ItemArmor.class)
+                || (s3 != null && s3.func_77973_b().getClass() != ItemArmor.class)
+                || (s2 != null && s2.func_77973_b().getClass() != ItemArmor.class)
+                || (s1 != null && s1.func_77973_b().getClass() != ItemArmor.class)) {
+            return false;
+        }
+
+        RendererLivingEntity<?> renderer;
+        ModelBase rawLeggings, rawArmor;
+        float alpha, colorR, colorG, colorB;
+        boolean skipGlint;
+        try {
+            renderer = (RendererLivingEntity<?>) LAYER_RENDERER.invokeExact(layer);
+            rawLeggings = (ModelBase) LAYER_LEGGINGS.invokeExact(layer);
+            rawArmor = (ModelBase) LAYER_ARMOR.invokeExact(layer);
+            alpha = (float) LAYER_ALPHA.invokeExact(layer);
+            colorR = (float) LAYER_R.invokeExact(layer);
+            colorG = (float) LAYER_G.invokeExact(layer);
+            colorB = (float) LAYER_B.invokeExact(layer);
+            skipGlint = (boolean) LAYER_SKIP_GLINT.invokeExact(layer);
+        } catch (Throwable e) {
+            return false;
+        }
+        if (renderer == null || rawLeggings == null || rawArmor == null) return false;
+        Class<?> legCls = rawLeggings.getClass(), armCls = rawArmor.getClass();
+        if ((armCls != ModelBiped.class && armCls != ModelArmorStandArmor.class) || legCls != armCls) {
+            return false;
+        }
+        ModelBiped modelArmor = (ModelBiped) rawArmor;
+        ModelBiped modelLeggings = (ModelBiped) rawLeggings;
+        ModelBase mainModel = renderer.func_177087_b();
+        if (mainModel == null) return false;
+
+        boolean needArmor = (s4 != null || s3 != null || s1 != null);
+        boolean needLegs = (s2 != null);
+        if (needArmor) {
+            modelArmor.func_178686_a(mainModel);
+            modelArmor.func_78087_a(limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale, entity);
+        }
+        if (needLegs) {
+            modelLeggings.func_178686_a(mainModel);
+            if (needArmor) {
+                copyPartTransform(modelArmor.field_78115_e, modelLeggings.field_78115_e);
+                copyPartTransform(modelArmor.field_178721_j, modelLeggings.field_178721_j);
+                copyPartTransform(modelArmor.field_178722_k, modelLeggings.field_178722_k);
+                if (auditing) {
+                    int bx = Float.floatToRawIntBits(modelLeggings.field_78115_e.field_78795_f);
+                    int by = Float.floatToRawIntBits(modelLeggings.field_78115_e.field_78796_g);
+                    int rx = Float.floatToRawIntBits(modelLeggings.field_178721_j.field_78795_f);
+                    int lx = Float.floatToRawIntBits(modelLeggings.field_178722_k.field_78795_f);
+                    modelLeggings.func_78087_a(limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale, entity);
+                    if (bx != Float.floatToRawIntBits(modelLeggings.field_78115_e.field_78795_f)
+                            || by != Float.floatToRawIntBits(modelLeggings.field_78115_e.field_78796_g)
+                            || rx != Float.floatToRawIntBits(modelLeggings.field_178721_j.field_78795_f)
+                            || lx != Float.floatToRawIntBits(modelLeggings.field_178722_k.field_78795_f)) {
+                        throw new AssertionError("Armor leggings pose copy diverged");
+                    }
+                    ++fastAudited;
+                }
+            } else {
+                modelLeggings.func_78087_a(limbSwing, limbSwingAmount, ageInTicks, netHeadYaw, headPitch, scale, entity);
+            }
+        }
+
+        boolean isChild = needArmor ? modelArmor.field_78091_s : modelLeggings.field_78091_s;
+        if (!isChild) {
+            GlStateManager.func_179094_E();
+            if (Vulkan.crouched(entity)) {
+                GlStateManager.func_179109_b(0.0F, 0.2F, 0.0F);
+            }
+        }
+
+        ResourceLocation lastTex = null;
+        boolean colorAtBase = false;
+        for (int slot = 4; slot >= 1; --slot) {
+            ItemStack stack = slot == 4 ? s4 : slot == 3 ? s3 : slot == 2 ? s2 : s1;
+            if (stack == null) continue;
+            ItemArmor item = (ItemArmor) stack.func_77973_b();
+            ModelBiped model = slot == 2 ? modelLeggings : modelArmor;
+            int texLayer = slot == 2 ? 2 : 1;
+
+            ResourceLocation baseTex = texture(item, texLayer, false);
+            if (auditing) {
+                if (ForgeHooksClient.getArmorModel(entity, stack, slot, model) != model)
+                    throw new AssertionError("Stock ItemArmor returned custom armor model");
+                String expected = texturePath(item, texLayer, false);
+                String forged = ForgeHooksClient.getArmorTexture(entity, stack, expected, texLayer, null);
+                if (!expected.equals(forged))
+                    throw new AssertionError("Armor fast texture diverged: " + expected + " vs " + forged);
+                ++fastAudited;
+            }
+            if (baseTex != lastTex) {
+                renderer.func_110776_a(baseTex);
+                lastTex = baseTex;
+            }
+
+            if (item.func_82812_d() == ItemArmor.ArmorMaterial.LEATHER) {
+                int rgb = dye(item, stack);
+                if (auditing && rgb != item.func_82814_b(stack))
+                    throw new AssertionError("Armor fast dye color diverged");
+                float r = ((rgb >> 16) & 255) / 255.0F;
+                float g = ((rgb >> 8) & 255) / 255.0F;
+                float b = (rgb & 255) / 255.0F;
+                GlStateManager.func_179131_c(colorR * r, colorG * g, colorB * b, alpha);
+                renderSlotParts(model, slot, scale, isChild);
+
+                ResourceLocation overlayTex = texture(item, texLayer, true);
+                if (auditing) {
+                    String expected = texturePath(item, texLayer, true);
+                    String forged = ForgeHooksClient.getArmorTexture(entity, stack, expected, texLayer, "overlay");
+                    if (!expected.equals(forged))
+                        throw new AssertionError("Armor fast overlay diverged: " + expected + " vs " + forged);
+                }
+                renderer.func_110776_a(overlayTex);
+                lastTex = overlayTex;
+                GlStateManager.func_179131_c(colorR, colorG, colorB, alpha);
+                colorAtBase = true;
+                renderSlotParts(model, slot, scale, isChild);
+            } else {
+                if (!colorAtBase) {
+                    GlStateManager.func_179131_c(colorR, colorG, colorB, alpha);
+                    colorAtBase = true;
+                }
+                renderSlotParts(model, slot, scale, isChild);
+            }
+
+            if (!skipGlint && stack.func_77962_s()) {
+                renderSlotGlint(renderer, entity, model, slot, partialTicks, scale, isChild);
+                lastTex = null;
+                colorAtBase = false;
+            }
+            ++fastSlots;
+        }
+
+        if (!isChild) {
+            GlStateManager.func_179121_F();
+        }
+        ++fastLayers;
+        return true;
+    }
+
+    private static void copyPartTransform(ModelRenderer src, ModelRenderer dst) {
+        dst.field_78795_f = src.field_78795_f;
+        dst.field_78796_g = src.field_78796_g;
+        dst.field_78808_h = src.field_78808_h;
+        dst.field_78800_c = src.field_78800_c;
+        dst.field_78797_d = src.field_78797_d;
+        dst.field_78798_e = src.field_78798_e;
+    }
+
+    private static void renderPart(ModelRenderer part, float scale) {
+        part.field_78806_j = true;
+        part.func_78785_a(scale);
+    }
+
+    private static void renderSlotParts(ModelBiped m, int slot, float scale, boolean isChild) {
+        if (!isChild) {
+            switch (slot) {
+                case 4:
+                    renderPart(m.field_78116_c, scale);
+                    renderPart(m.field_178720_f, scale);
+                    break;
+                case 3:
+                    renderPart(m.field_78115_e, scale);
+                    renderPart(m.field_178723_h, scale);
+                    renderPart(m.field_178724_i, scale);
+                    break;
+                case 2:
+                    renderPart(m.field_78115_e, scale);
+                    renderPart(m.field_178721_j, scale);
+                    renderPart(m.field_178722_k, scale);
+                    break;
+                case 1:
+                    renderPart(m.field_178721_j, scale);
+                    renderPart(m.field_178722_k, scale);
+                    break;
+                default:
+                    break;
+            }
+            return;
+        }
+        if (slot == 4) {
+            GlStateManager.func_179094_E();
+            GlStateManager.func_179152_a(0.75F, 0.75F, 0.75F);
+            GlStateManager.func_179109_b(0.0F, 16.0F * scale, 0.0F);
+            renderPart(m.field_78116_c, scale);
+            GlStateManager.func_179121_F();
+            GlStateManager.func_179094_E();
+            GlStateManager.func_179152_a(0.5F, 0.5F, 0.5F);
+            GlStateManager.func_179109_b(0.0F, 24.0F * scale, 0.0F);
+            renderPart(m.field_178720_f, scale);
+            GlStateManager.func_179121_F();
+            return;
+        }
+        GlStateManager.func_179094_E();
+        GlStateManager.func_179152_a(0.5F, 0.5F, 0.5F);
+        GlStateManager.func_179109_b(0.0F, 24.0F * scale, 0.0F);
+        if (slot == 3) {
+            renderPart(m.field_78115_e, scale);
+            renderPart(m.field_178723_h, scale);
+            renderPart(m.field_178724_i, scale);
+        } else if (slot == 2) {
+            renderPart(m.field_78115_e, scale);
+            renderPart(m.field_178721_j, scale);
+            renderPart(m.field_178722_k, scale);
+        } else if (slot == 1) {
+            renderPart(m.field_178721_j, scale);
+            renderPart(m.field_178722_k, scale);
+        }
+        GlStateManager.func_179121_F();
+    }
+
+    private static void renderSlotGlint(RendererLivingEntity<?> renderer, EntityLivingBase entity,
+                                        ModelBiped model, int slot, float partialTicks, float scale, boolean isChild) {
+        float f = (float) entity.field_70173_aa + partialTicks;
+        renderer.func_110776_a(GLINT_TEX);
+        GlStateManager.func_179147_l();
+        GlStateManager.func_179143_c(514);
+        GlStateManager.func_179132_a(false);
+        GlStateManager.func_179131_c(0.5F, 0.5F, 0.5F, 1.0F);
+        for (int i = 0; i < 2; ++i) {
+            GlStateManager.func_179140_f();
+            GlStateManager.func_179112_b(768, 1);
+            float f2 = 0.76F;
+            GlStateManager.func_179131_c(0.5F * f2, 0.25F * f2, 0.8F * f2, 1.0F);
+            GlStateManager.func_179128_n(5890);
+            GlStateManager.func_179096_D();
+            float f3 = 0.33333334F;
+            GlStateManager.func_179152_a(f3, f3, f3);
+            GlStateManager.func_179114_b(30.0F - (float) i * 60.0F, 0.0F, 0.0F, 1.0F);
+            GlStateManager.func_179109_b(0.0F, f * (0.001F + (float) i * 0.003F) * 20.0F, 0.0F);
+            GlStateManager.func_179128_n(5888);
+            renderSlotParts(model, slot, scale, isChild);
+        }
+        GlStateManager.func_179128_n(5890);
+        GlStateManager.func_179096_D();
+        GlStateManager.func_179128_n(5888);
+        GlStateManager.func_179145_e();
+        GlStateManager.func_179132_a(true);
+        GlStateManager.func_179143_c(515);
+        GlStateManager.func_179084_k();
     }
 
     private static ResourceLocation intern(String path) {
@@ -156,7 +552,8 @@ final class Armor {
             return found.names[name];
         }
         ++resourceMisses;
-        ResourceLocation location = intern(formatPath(item, layer, overlay ? "overlay" : null));
+        String path = formatPath(item, layer, overlay ? "overlay" : null);
+        ResourceLocation location = intern(path);
         if (found == null) {
             // Past the limit the name is still interned. Only the lookup by item is lost.
             if (textureCount >= TEXTURE_LIMIT) return location;
@@ -164,7 +561,17 @@ final class Armor {
             ++textureCount;
         }
         found.names[name] = location;
+        found.paths[name] = path;
         return location;
+    }
+
+    private static String texturePath(ItemArmor item, int layer, boolean overlay) {
+        int mask = TEXTURES.length - 1, i = spread(item) & mask;
+        Textures found = TEXTURES[i];
+        while (found != null && found.item != item) found = TEXTURES[i = (i + 1) & mask];
+        int name = (layer == 2 ? 2 : 0) + (overlay ? 1 : 0);
+        if (found != null && found.paths[name] != null) return found.paths[name];
+        return formatPath(item, layer, overlay ? "overlay" : null);
     }
 
     private static int dye(ItemArmor item, ItemStack stack) {
@@ -384,11 +791,17 @@ final class Armor {
         auditModel = null;
     }
 
+    static long emptySkips() { return emptySkips; }
+    static long fastLayers() { return fastLayers; }
+    static long fastSlots() { return fastSlots; }
+
     static void report() {
-        if (resourceHits + resourceMisses + colorHits + colorMisses + angleSkips != 0)
+        if (resourceHits + resourceMisses + colorHits + colorMisses + angleSkips + emptySkips + fastLayers != 0)
             System.out.println("[Native Terrain] armor cache hits=" + resourceHits + " misses=" + resourceMisses
                     + " dyeHits=" + colorHits + " dyeMisses=" + colorMisses + " angleSkips=" + angleSkips
-                    + (angleAudit != 0 ? " auditedAngles=" + angleAudit : ""));
+                    + " fastLayers=" + fastLayers + " fastSlots=" + fastSlots + " emptySkips=" + emptySkips
+                    + (angleAudit + fastAudited != 0 ? " audited=" + angleAudit + "/" + fastAudited : ""));
         resourceHits = resourceMisses = colorHits = colorMisses = angleSkips = angleAudit = 0;
+        emptySkips = fastLayers = fastSlots = fastAudited = 0;
     }
 }

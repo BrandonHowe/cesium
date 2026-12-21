@@ -70,7 +70,12 @@ public final class EntityCull {
     static final byte VIS_VISIBLE = 2;
 
     private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noEntityCull");
+    private static final boolean SECTION_FAST = !Boolean.getBoolean("nativeterrain.noEntitySectionFast");
     private static final int INITIAL_CAP = 1024;
+
+    static final int SEC_OUTSIDE = -1;
+    static final int SEC_INTERSECT = 0;
+    static final int SEC_INSIDE = 1;
 
     interface CullBackend {
         void cull(FloatBuffer boxes, ByteBuffer flags, ByteBuffer outVis, int count, float[] viewProj16);
@@ -179,10 +184,15 @@ public final class EntityCull {
     private static boolean tilePassActive;
     private static final SliceIterator tileIter = new SliceIterator();
 
+    // Reusable 6-plane unit-normal frustum extracted once per pass from ClippingHelper.clippingMatrix.
+    private static final float[] frustumPlanes = new float[24];
+    private static final float[] frustumAbs = new float[18];
+
     // Audit / diagnostic counters.
     private static long tested, frustumCulled, wallCulled;
     private static long entityTested, entityFrustum, entityWall;
     private static long tileTested, tileFrustum, tileWall;
+    private static long sectionInsideSkipped, sectionOutsideDropped, sectionAudited;
 
     private EntityCull() {}
 
@@ -320,6 +330,88 @@ public final class EntityCull {
                 || e == pointedEntity;
     }
 
+    /**
+     * Extracts 6 inward-pointing unit-normal frustum planes from OpenGL
+     * column-major clip matrix {@code vp} (identical convention to native
+     * {@code occlusion::buildFrustum6}). Returns false if degenerate.
+     */
+    static boolean extractFrustumPlanes(float[] vp) {
+        if (vp == null || vp.length < 16) return false;
+        float maxAbs = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            float v = vp[i];
+            if (!Float.isFinite(v)) return false;
+            float a = Math.abs(v);
+            if (a > maxAbs) maxAbs = a;
+        }
+        if (maxAbs < 1e-6f) return false;
+
+        float r00 = vp[0], r01 = vp[4], r02 = vp[8],  r03 = vp[12];
+        float r10 = vp[1], r11 = vp[5], r12 = vp[9],  r13 = vp[13];
+        float r20 = vp[2], r21 = vp[6], r22 = vp[10], r23 = vp[14];
+        float r30 = vp[3], r31 = vp[7], r32 = vp[11], r33 = vp[15];
+
+        return setPlane(0, r30 - r00, r31 - r01, r32 - r02, r33 - r03)
+                && setPlane(1, r30 + r00, r31 + r01, r32 + r02, r33 + r03)
+                && setPlane(2, r30 - r10, r31 - r11, r32 - r12, r33 - r13)
+                && setPlane(3, r30 + r10, r31 + r11, r32 + r12, r33 + r13)
+                && setPlane(4, r30 + r20, r31 + r21, r32 + r22, r33 + r23)
+                && setPlane(5, r30 - r20, r31 - r21, r32 - r22, r33 - r23);
+    }
+
+    private static boolean setPlane(int idx, float nx, float ny, float nz, float d) {
+        float len = (float) Math.sqrt((double) nx * nx + (double) ny * ny + (double) nz * nz);
+        if (!Float.isFinite(len) || len < 1e-6f || !Float.isFinite(d)) return false;
+        float inv = 1.0f / len;
+        nx *= inv;
+        ny *= inv;
+        nz *= inv;
+        d *= inv;
+        int pOff = idx * 4;
+        frustumPlanes[pOff] = nx;
+        frustumPlanes[pOff + 1] = ny;
+        frustumPlanes[pOff + 2] = nz;
+        frustumPlanes[pOff + 3] = d;
+        int aOff = idx * 3;
+        frustumAbs[aOff] = Math.abs(nx);
+        frustumAbs[aOff + 1] = Math.abs(ny);
+        frustumAbs[aOff + 2] = Math.abs(nz);
+        return true;
+    }
+
+    /**
+     * Classifies a 16x16x16 chunk section centered at camera-relative
+     * {@code (cx, cy, cz)} against the 6 extracted frustum planes.
+     * Returns {@link #SEC_OUTSIDE} only if the box padded by {@code padOutside}
+     * on every side is strictly outside at least one plane; returns
+     * {@link #SEC_INSIDE} only if the unpadded 16x16x16 section is strictly
+     * inside all 6 planes with >0.05 block margin.
+     */
+    static int classifySectionBox(float cx, float cy, float cz, float padOutside) {
+        float outsideExtent = 8.0f + padOutside;
+        boolean allInside = true;
+        for (int p = 0; p < 6; ++p) {
+            int pOff = p * 4;
+            int aOff = p * 3;
+            float dist = frustumPlanes[pOff] * cx + frustumPlanes[pOff + 1] * cy
+                    + frustumPlanes[pOff + 2] * cz + frustumPlanes[pOff + 3];
+            float absSum = frustumAbs[aOff] + frustumAbs[aOff + 1] + frustumAbs[aOff + 2];
+            if (dist + outsideExtent * absSum < -0.05f) return SEC_OUTSIDE;
+            if (dist - 8.0f * absSum <= 0.05f) allInside = false;
+        }
+        return allInside ? SEC_INSIDE : SEC_INTERSECT;
+    }
+
+    private static boolean inSection(double x, double y, double z, int sx, int sy, int sz) {
+        return x >= sx && x <= sx + 16 && y >= sy && y <= sy + 16 && z >= sz && z <= sz + 16;
+    }
+
+    private static boolean isBoundedStockTile(Class<?> cls) {
+        return cls == TileEntitySign.class || cls == TileEntityBanner.class
+                || cls == TileEntitySkull.class || cls == TileEntityEnchantmentTable.class
+                || cls == TileEntityChest.class || cls == TileEntityEnderChest.class;
+    }
+
     private static void runNativeCull(int count, float[] viewProj16) {
         if (testBackend != null) {
             testBackend.cull(boxesBuf, flagsBuf, outVisBuf, count, viewProj16);
@@ -365,10 +457,12 @@ public final class EntityCull {
         Entity localPlayer = mc != null ? mc.field_71439_g : null;
         Entity pointedEntity = mc != null ? mc.field_147125_j : null;
         boolean auditing = Vulkan.audit();
+        boolean hasPlanes = SECTION_FAST && extractFrustumPlanes(helper.field_78554_d);
 
         int candCount = 0;
         int boxCount = 0;
         int secCount = 0;
+        long passInside = 0, passOutside = 0, passSecAudit = 0;
 
         for (int i = 0, n = sections.size(); i < n; ++i) {
             Object info = sections.get(i);
@@ -384,6 +478,12 @@ public final class EntityCull {
             ClassInheritanceMultiMap<Entity> map = lists[yIndex];
             if (map == null || map.isEmpty()) continue;
 
+            int sx = pos.func_177958_n(), sy = pos.func_177956_o(), sz = pos.func_177952_p();
+            int secClass = hasPlanes
+                    ? classifySectionBox((float) (sx + 8.0D - camX), (float) (sy + 8.0D - camY),
+                            (float) (sz + 8.0D - camZ), 4.0F)
+                    : SEC_INTERSECT;
+
             int start = candCount;
             List<?> rawList = valuesOf(map);
             if (rawList != null) {
@@ -391,9 +491,33 @@ public final class EntityCull {
                     Object obj = rawList.get(j);
                     if (!(obj instanceof Entity)) continue;
                     Entity e = (Entity) obj;
-                    int bi = stageEntity(e, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
-                            boxCount, auditing);
-                    if (bi == boxCount) boxCount++;
+                    int bi;
+                    if (secClass == SEC_INSIDE && inSection(e.field_70165_t, e.field_70163_u, e.field_70161_v, sx, sy, sz)) {
+                        if (canRenderName(e, pointedEntity)) {
+                            if (auditing) {
+                                if (!frustum.func_78548_b(e.field_70165_t, e.field_70163_u, e.field_70161_v,
+                                        e.field_70165_t, e.field_70163_u, e.field_70161_v)) {
+                                    throw new AssertionError("Section-inside entity point outside vanilla Frustum");
+                                }
+                                passSecAudit++;
+                            }
+                            passInside++;
+                            bi = -1;
+                        } else {
+                            bi = stageEntity(e, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
+                                    boxCount, auditing, true);
+                            if (bi == boxCount) boxCount++;
+                        }
+                    } else if (secClass == SEC_OUTSIDE && canFastDropOutsideEntity(e, viewEntity, localPlayer,
+                            sx, sy, sz, frustum, auditing)) {
+                        passOutside++;
+                        if (auditing) passSecAudit++;
+                        continue;
+                    } else {
+                        bi = stageEntity(e, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
+                                boxCount, auditing, false);
+                        if (bi == boxCount) boxCount++;
+                    }
                     ensureCandCapacity(candCount + 1);
                     candItems[candCount] = e;
                     candBoxIdx[candCount] = bi;
@@ -402,9 +526,33 @@ public final class EntityCull {
             } else {
                 for (Entity e : map) {
                     if (e == null) continue;
-                    int bi = stageEntity(e, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
-                            boxCount, auditing);
-                    if (bi == boxCount) boxCount++;
+                    int bi;
+                    if (secClass == SEC_INSIDE && inSection(e.field_70165_t, e.field_70163_u, e.field_70161_v, sx, sy, sz)) {
+                        if (canRenderName(e, pointedEntity)) {
+                            if (auditing) {
+                                if (!frustum.func_78548_b(e.field_70165_t, e.field_70163_u, e.field_70161_v,
+                                        e.field_70165_t, e.field_70163_u, e.field_70161_v)) {
+                                    throw new AssertionError("Section-inside entity point outside vanilla Frustum");
+                                }
+                                passSecAudit++;
+                            }
+                            passInside++;
+                            bi = -1;
+                        } else {
+                            bi = stageEntity(e, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
+                                    boxCount, auditing, true);
+                            if (bi == boxCount) boxCount++;
+                        }
+                    } else if (secClass == SEC_OUTSIDE && canFastDropOutsideEntity(e, viewEntity, localPlayer,
+                            sx, sy, sz, frustum, auditing)) {
+                        passOutside++;
+                        if (auditing) passSecAudit++;
+                        continue;
+                    } else {
+                        bi = stageEntity(e, viewEntity, localPlayer, pointedEntity, camX, camY, camZ,
+                                boxCount, auditing, false);
+                        if (bi == boxCount) boxCount++;
+                    }
                     ensureCandCapacity(candCount + 1);
                     candItems[candCount] = e;
                     candBoxIdx[candCount] = bi;
@@ -420,6 +568,14 @@ public final class EntityCull {
                 secCount++;
             }
         }
+
+        sectionInsideSkipped += passInside;
+        sectionOutsideDropped += passOutside;
+        sectionAudited += passSecAudit;
+        entityFrustum += passOutside;
+        frustumCulled += passOutside;
+        tested += passOutside;
+        entityTested += passOutside;
 
         if (secCount == 0) {
             filteredEntitySections.clear();
@@ -489,8 +645,40 @@ public final class EntityCull {
         return filteredEntitySections;
     }
 
+    private static boolean canFastDropOutsideEntity(Entity e, Entity viewEntity, Entity localPlayer,
+                                                    int sx, int sy, int sz, Frustum frustum, boolean auditing) {
+        if (isProtectedEntity(e, viewEntity, localPlayer)) return false;
+        if (!inSection(e.field_70165_t, e.field_70163_u, e.field_70161_v, sx, sy, sz)) return false;
+        if (Math.abs(e.field_70165_t - e.field_70142_S) > 1.0D
+                || Math.abs(e.field_70163_u - e.field_70137_T) > 1.0D
+                || Math.abs(e.field_70161_v - e.field_70136_U) > 1.0D) {
+            return false;
+        }
+        AxisAlignedBB box = e.func_174813_aQ();
+        if (box == null) return false;
+        double minX, minY, minZ, maxX, maxY, maxZ;
+        if (box.func_181656_b() || box.func_72320_b() == 0.0D) {
+            minX = e.field_70165_t - 2.0D; minY = e.field_70163_u - 2.0D; minZ = e.field_70161_v - 2.0D;
+            maxX = e.field_70165_t + 2.0D; maxY = e.field_70163_u + 2.0D; maxZ = e.field_70161_v + 2.0D;
+        } else {
+            minX = box.field_72340_a; minY = box.field_72338_b; minZ = box.field_72339_c;
+            maxX = box.field_72336_d; maxY = box.field_72337_e; maxZ = box.field_72334_f;
+            if (!isFiniteBox(minX, minY, minZ, maxX, maxY, maxZ)) return false;
+            if (minX < sx - 2.0D || maxX > sx + 18.0D
+                    || minY < sy - 2.0D || maxY > sy + 18.0D
+                    || minZ < sz - 2.0D || maxZ > sz + 18.0D) {
+                return false;
+            }
+        }
+        if (auditing && frustum.func_78548_b(minX, minY, minZ, maxX, maxY, maxZ)) {
+            throw new AssertionError("Section-outside entity fast-drop diverged from vanilla Frustum");
+        }
+        return true;
+    }
+
     private static int stageEntity(Entity e, Entity viewEntity, Entity localPlayer, Entity pointedEntity,
-                                   double camX, double camY, double camZ, int boxIndex, boolean auditing) {
+                                   double camX, double camY, double camZ, int boxIndex, boolean auditing,
+                                   boolean ignoreFrustum) {
         if (isProtectedEntity(e, viewEntity, localPlayer)) return -1;
         AxisAlignedBB box = e.func_174813_aQ();
         if (box == null) return -1;
@@ -533,6 +721,7 @@ public final class EntityCull {
         boxesBuf.put(off + 5, (float) ((maxZ - minZ) * 0.5D));
 
         byte flag = canRenderName(e, pointedEntity) ? (byte) 0 : FLAG_ALLOW_WALL;
+        if (ignoreFrustum) flag |= FLAG_IGNORE_FRUSTUM;
         flagsBuf.put(boxIndex, flag);
 
         if (auditing) {
@@ -594,9 +783,11 @@ public final class EntityCull {
         }
 
         boolean auditing = Vulkan.audit();
+        boolean hasPlanes = SECTION_FAST && extractFrustumPlanes(helper.field_78554_d);
         int candCount = 0;
         int boxCount = 0;
         int secCount = 0;
+        long passTileOutside = 0, passTileAudit = 0;
 
         for (int i = 0, n = sections.size(); i < n; ++i) {
             Object info = sections.get(i);
@@ -607,11 +798,44 @@ public final class EntityCull {
             List<TileEntity> tiles = compiled.func_178485_b();
             if (tiles == null || tiles.isEmpty()) continue;
 
+            BlockPos secPos = section.func_178568_j();
+            int sx = 0, sy = 0, sz = 0;
+            int secClass = SEC_INTERSECT;
+            if (hasPlanes && secPos != null) {
+                sx = secPos.func_177958_n();
+                sy = secPos.func_177956_o();
+                sz = secPos.func_177952_p();
+                secClass = classifySectionBox((float) (sx + 8.0D - camX), (float) (sy + 8.0D - camY),
+                        (float) (sz + 8.0D - camZ), 2.5F);
+            }
+
             int start = candCount;
             for (int j = 0, m = tiles.size(); j < m; ++j) {
                 TileEntity te = tiles.get(j);
                 if (te == null) continue;
-                int bi = stageTile(te, camX, camY, camZ, boxCount, auditing);
+                if (secClass == SEC_OUTSIDE && isBoundedStockTile(te.getClass())) {
+                    BlockPos p = te.func_174877_v();
+                    if (p != null && inSection(p.func_177958_n(), p.func_177956_o(), p.func_177952_p(), sx, sy, sz)) {
+                        if (auditing) {
+                            double tx = p.func_177958_n(), ty = p.func_177956_o(), tz = p.func_177952_p();
+                            if (frustum.func_78548_b(tx - 1.0D, ty - 1.0D, tz - 1.0D,
+                                    tx + 2.0D, ty + 2.25D, tz + 2.0D)) {
+                                throw new AssertionError("Section-outside tile fast-drop diverged from vanilla Frustum");
+                            }
+                            passTileAudit++;
+                        }
+                        passTileOutside++;
+                        continue;
+                    }
+                }
+                boolean ignoreFrustum = false;
+                if (secClass == SEC_INSIDE && isBoundedStockTile(te.getClass())) {
+                    BlockPos p = te.func_174877_v();
+                    if (p != null && inSection(p.func_177958_n(), p.func_177956_o(), p.func_177952_p(), sx, sy, sz)) {
+                        ignoreFrustum = true;
+                    }
+                }
+                int bi = stageTile(te, camX, camY, camZ, boxCount, auditing, ignoreFrustum);
                 if (bi == boxCount) boxCount++;
                 ensureCandCapacity(candCount + 1);
                 candItems[candCount] = te;
@@ -627,6 +851,13 @@ public final class EntityCull {
                 secCount++;
             }
         }
+
+        sectionOutsideDropped += passTileOutside;
+        sectionAudited += passTileAudit;
+        tileFrustum += passTileOutside;
+        frustumCulled += passTileOutside;
+        tested += passTileOutside;
+        tileTested += passTileOutside;
 
         if (secCount == 0) {
             filteredTileSections.clear();
@@ -697,7 +928,7 @@ public final class EntityCull {
     }
 
     private static int stageTile(TileEntity te, double camX, double camY, double camZ,
-                                 int boxIndex, boolean auditing) {
+                                 int boxIndex, boolean auditing, boolean ignoreFrustum) {
         Class<?> cls = te.getClass();
         if (cls == TileEntityBeacon.class || cls == TileEntityEndPortal.class || cls == TileEntityPiston.class) {
             return -1;
@@ -762,7 +993,7 @@ public final class EntityCull {
         boxesBuf.put(off + 3, (float) ((maxX - minX) * 0.5D));
         boxesBuf.put(off + 4, (float) ((maxY - minY) * 0.5D));
         boxesBuf.put(off + 5, (float) ((maxZ - minZ) * 0.5D));
-        flagsBuf.put(boxIndex, FLAG_ALLOW_WALL);
+        flagsBuf.put(boxIndex, ignoreFrustum ? (byte) (FLAG_ALLOW_WALL | FLAG_IGNORE_FRUSTUM) : FLAG_ALLOW_WALL);
 
         if (auditing) {
             ensureAuditBoxes(boxIndex + 1);
@@ -841,20 +1072,25 @@ public final class EntityCull {
     }
 
     static void report() {
-        if (tested != 0) {
+        if (tested + sectionInsideSkipped != 0) {
             System.out.println("[Native Terrain] entity cull tested=" + tested
                     + " frustum=" + frustumCulled + " wall=" + wallCulled
                     + " (entities=" + entityTested + "/" + entityFrustum + "/" + entityWall
-                    + " tiles=" + tileTested + "/" + tileFrustum + "/" + tileWall + ")");
+                    + " tiles=" + tileTested + "/" + tileFrustum + "/" + tileWall
+                    + " secInside=" + sectionInsideSkipped + " secOutside=" + sectionOutsideDropped
+                    + (sectionAudited != 0 ? " secAudited=" + sectionAudited : "") + ")");
         }
         tested = frustumCulled = wallCulled = 0;
         entityTested = entityFrustum = entityWall = 0;
         tileTested = tileFrustum = tileWall = 0;
+        sectionInsideSkipped = sectionOutsideDropped = sectionAudited = 0;
     }
 
     static long testedCount() { return tested; }
     static long frustumCulledCount() { return frustumCulled; }
     static long wallCulledCount() { return wallCulled; }
+    static long sectionInsideSkippedCount() { return sectionInsideSkipped; }
+    static long sectionOutsideDroppedCount() { return sectionOutsideDropped; }
 
     private static final class SliceIterator implements Iterator<Object> {
         private Object[] data;
