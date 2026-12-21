@@ -54,12 +54,18 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
                 && !Boolean.getBoolean("nativeterrain.noOptiFineDebox");
         boolean optifine = debox && OptiFineHooks.targets(mappedName);
         boolean tick = !Boolean.getBoolean("nativeterrain.disable") && TickHooks.targets(mappedName);
+        boolean spike = !Boolean.getBoolean("nativeterrain.noSpikeHooks") && SpikeHooks.targets(mappedName);
         // Independent of the renderer in use. Skipped entirely on request.
         boolean memory = "net.minecraft.client.Minecraft".equals(mappedName)
                 && !Boolean.getBoolean("nativeterrain.keepWorldGc");
-        if (!section && !info && !global && !intercept && !sky && !occupancy && !watcher && !centers && !light && !memory && !tile && !optifine && !tick)
+        if (!section && !info && !global && !intercept && !sky && !occupancy && !watcher && !centers && !light && !memory && !tile && !optifine && !tick && !spike)
             return bytes;
-        if (OptiFineSupport.installed() && !OptiFineSupport.compatible()) return bytes;
+        if (OptiFineSupport.installed() && !OptiFineSupport.compatible()) {
+            if (!spike) return bytes;
+            ClassNode spikeOnly = new ClassNode(ASM5);
+            new ClassReader(bytes).accept(spikeOnly, 0);
+            return SpikeHooks.patch(spikeOnly) ? write(spikeOnly) : bytes;
+        }
 
         ClassNode type = new ClassNode(ASM5);
         new ClassReader(bytes).accept(type, 0);
@@ -79,6 +85,7 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
                 && DirectCalls.patch(type)) vulkan = true;
         if (memory && MemoryHooks.patch(type)) vulkan = true;
         if (tick && TickHooks.patch(type)) vulkan = true;
+        if (spike && !global && SpikeHooks.patch(type)) vulkan = true;
         boolean skyChanged = sky && SkyHooks.patch(type);
         if (!global && !section && !info) return vulkan || skyChanged ? write(type) : bytes;
         boolean m5 = VULKAN && OptiFineSupport.installed() && !Boolean.getBoolean("nativeterrain.noM5Walk");
@@ -132,6 +139,7 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
             VisibilityHooks.stamps(type);
         if (section && m5) M5Hooks.section(type);
         if (section && debox) OptiFineHooks.patchSection(type);
+        if (!section && spike) SpikeHooks.patch(type);
         return write(type);
     }
 

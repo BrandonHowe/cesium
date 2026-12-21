@@ -4,6 +4,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.OpenGlHelper;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.util.ChatComponentText;
+import net.minecraftforge.client.ClientCommandHandler;
 import net.minecraftforge.client.event.RenderGameOverlayEvent;
 import net.minecraftforge.client.event.GuiOpenEvent;
 import net.minecraftforge.common.MinecraftForge;
@@ -42,6 +43,7 @@ public final class NativeTerrain {
         if (unavailable == null) enable();
         toggle = new KeyBinding("key.nativeterrain.toggle", Keyboard.KEY_F9, "key.categories.misc");
         ClientRegistry.registerKeyBinding(toggle);
+        ClientCommandHandler.instance.func_71560_a(new SpikeCommand());
         MinecraftForge.EVENT_BUS.register(this);
         System.out.println("[Native Terrain] " + (available ? backend() : unavailable));
     }
