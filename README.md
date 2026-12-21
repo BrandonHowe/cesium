@@ -51,7 +51,7 @@ The lobby and match are simulated offline with bot players, not recorded on a li
 ## Installation
 
 1. Install **Forge 1.8.9** (11.15.1.2318). A separate instance in Prism Launcher or MultiMC keeps things tidy.
-2. Drop `cesium-1.8.9-0.1.0-vulkan.jar` into the instance's `mods` folder.
+2. Download `cesium-1.8.9-0.1.0-vulkan.jar` from the [latest release](https://github.com/BrandonHowe/cesium/releases/latest) and drop it into the instance's `mods` folder.
 3. Launch the game. That's it.
 
 Cesium turns on Vulkan and **Use VBOs** by itself. To check it's working, join a world and press **F3**. You should see **`Cesium - Vulkan`**. If Vulkan can't start on your system, Cesium logs why and keeps the game running on OpenGL.
