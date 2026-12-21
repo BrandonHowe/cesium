@@ -175,6 +175,8 @@ Image &Renderer::texture(GLuint id) {
     if (saved != targets.end()) return target != &saved->second ? saved->second.color : texture(0);
     auto it = textures.find(id);
     if (it != textures.end()) return it->second.image;
+    pendingTextures.erase(id);
+    if (id) ++glTexReadbacks;
     begin();
     endPass();
     ScopedBindTex2D bind(id);
@@ -235,6 +237,7 @@ Image &Renderer::texture(GLuint id) {
 
 void Renderer::forget(GLuint id) {
     forgetTarget(id);
+    pendingTextures.erase(id);
     validState = false;
     auto it = textures.find(id);
     if (!id || it == textures.end()) return;
@@ -244,6 +247,93 @@ void Renderer::forget(GLuint id) {
     retireMaterialView(old.view, false);
     frame->garbage.push_back([this, old] { destroy(old); });
     textures.erase(it);
+}
+
+void Renderer::texImage2D(GLuint id, int level, int internal, int width, int height, int border,
+                          int format, int type, const uint8_t *data, size_t availableBytes) {
+    if (!id) return;
+    auto kind = texconv::classifyInternal(internal);
+    if (level > 0) {
+        auto pit = pendingTextures.find(id);
+        if (pit != pendingTextures.end() && data == nullptr && border == 0 && kind == pit->second.internal) {
+            GLint pbo = 0;
+            glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+            uint32_t expW = std::max(pit->second.width >> level, 1u);
+            uint32_t expH = std::max(pit->second.height >> level, 1u);
+            if (pbo == 0 && uint32_t(level) == pit->second.levels && width == int(expW) && height == int(expH)) {
+                pit->second.levels = uint32_t(level + 1);
+                return;
+            }
+        }
+        forget(id);
+        return;
+    }
+    if (level < 0) {
+        forget(id);
+        return;
+    }
+    // level == 0: always retire any prior Vulkan texture/target/pending state.
+    forget(id);
+    if (border != 0 || width <= 0 || height <= 0 || kind == texconv::Internal::Unsupported || id == primary) return;
+    uint32_t maxDim = properties.limits.maxImageDimension2D;
+    if (uint32_t(width) > maxDim || uint32_t(height) > maxDim || size_t(width) * size_t(height) > (8u << 20)) return;
+
+    GLint pbo = 0;
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+    if (pbo != 0) return;
+
+    if (!data) {
+        // Defer GPU allocation until the first subImage so unused FBO attachments
+        // allocate nothing and multi-level allocateTextureImpl chains coalesce cleanly.
+        pendingTextures[id] = {uint32_t(width), uint32_t(height), 1u, kind};
+        return;
+    }
+
+    int bpp = texconv::bytesPerPixel(GLenum(format), GLenum(type));
+    if (!bpp) return;
+    GLint rowLen = 0, skipRows = 0, skipPixels = 0, swapBytes = 0, align = 4;
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLen);
+    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skipRows);
+    glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skipPixels);
+    glGetIntegerv(GL_UNPACK_SWAP_BYTES, &swapBytes);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+    if (swapBytes != 0) return;
+    size_t startBytes = 0, rowStride = 0, neededBytes = 0;
+    if (!texconv::computeLayout(width, height, bpp, rowLen, skipRows, skipPixels, align,
+                                startBytes, rowStride, neededBytes) ||
+        availableBytes < neededBytes) {
+        return;
+    }
+
+    begin();
+    endPass();
+    size_t bytes = size_t(width) * size_t(height) * 4;
+    Buffer staging = frame->stream;
+    size_t offset = 0;
+    if (bytes > staging.bytes) {
+        staging = buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+        frame->garbage.push_back([this, staging] { destroy(staging); });
+    } else {
+        offset = reserve(bytes);
+    }
+    if (!texconv::convertToRGBA8(staging.data + offset, data, width, height, kind,
+                                 GLenum(format), GLenum(type), rowLen, skipRows, skipPixels,
+                                 align, availableBytes)) {
+        return;
+    }
+    auto &tex = textures[id];
+    tex.writeID = ++atlasSerial;
+    tex.mode = -1;
+    tex.internal = kind;
+    tex.image = image(uint32_t(width), uint32_t(height), 1, VK_FORMAT_R8G8B8A8_UNORM, imageFlags);
+    transition(tex.image.handle, VK_IMAGE_LAYOUT_UNDEFINED, writing, 1);
+    VkBufferImageCopy copy{};
+    copy.bufferOffset = offset;
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {uint32_t(width), uint32_t(height), 1};
+    vkCmdCopyBufferToImage(frame->cmd, staging.handle, tex.image.handle, writing, 1, &copy);
+    transition(tex.image.handle, writing, sampled, 1);
+    ++directTexInits;
 }
 
 // A texture tick can update many sprites and all their mip levels. A single
@@ -260,26 +350,107 @@ void Renderer::flushCopies() {
 }
 
 void Renderer::subImage(GLuint id, int level, int x, int y, int w, int h, int format, int type, const uint32_t *data) {
+    if (!id || !w || !h) return;
     auto it = textures.find(id);
-    if (!id || it == textures.end() || !w || !h) return;
+    if (it == textures.end()) {
+        auto pit = pendingTextures.find(id);
+        if (pit == pendingTextures.end()) return;
+        PendingTexture pending = pit->second;
+        pendingTextures.erase(pit);
+        if (id == primary || targets.count(id)) return;
+        if (pending.internal != texconv::Internal::RGBA && pending.internal != texconv::Internal::RGB) return;
+        uint32_t levels = pending.levels;
+        if (levels > 1) {
+            ScopedBindTex2D bind(id);
+            GLint top = 0;
+            glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &top);
+            if (top < 0) top = 0;
+            levels = std::min(levels, uint32_t(top) + 1u);
+        }
+        GLint pbo = 0, rowLen = 0, skipRows = 0, skipPixels = 0, swapBytes = 0, align = 4;
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &pbo);
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &rowLen);
+        glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skipRows);
+        glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skipPixels);
+        glGetIntegerv(GL_UNPACK_SWAP_BYTES, &swapBytes);
+        glGetIntegerv(GL_UNPACK_ALIGNMENT, &align);
+        if (pbo != 0 || rowLen != 0 || skipRows != 0 || skipPixels != 0 || swapBytes != 0
+                || (align > 4 && (w & 1) != 0)) {
+            return;
+        }
+        if (level < 0 || uint32_t(level) >= levels || x < 0 || y < 0 ||
+            x > std::max(int(pending.width) >> level, 1) - w ||
+            y > std::max(int(pending.height) >> level, 1) - h ||
+            (format != GL_RGBA && format != GL_BGRA) ||
+            (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_INT_8_8_8_8_REV) ||
+            size_t(w) * size_t(h) > (8u << 20)) {
+            return;
+        }
+        begin();
+        endPass();
+        bool fullSingleLevel = (levels == 1 && level == 0 && x == 0 && y == 0
+                                && uint32_t(w) == pending.width && uint32_t(h) == pending.height);
+        size_t bytes = size_t(w) * size_t(h) * 4;
+        Buffer staging = frame->stream;
+        size_t offset = 0;
+        if (bytes > staging.bytes) {
+            staging = buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+            frame->garbage.push_back([this, staging] { destroy(staging); });
+        } else {
+            offset = reserve(bytes);
+        }
+        auto &tex = textures[id];
+        tex.writeID = ++atlasSerial;
+        tex.mode = -1;
+        tex.internal = pending.internal;
+        tex.image = image(pending.width, pending.height, levels, VK_FORMAT_R8G8B8A8_UNORM, imageFlags);
+        ++directTexInits;
+
+        auto *dst = reinterpret_cast<uint32_t *>(staging.data + offset);
+        texconv::copyPixels32(dst, data, size_t(w) * size_t(h), GLenum(format),
+                              tex.internal == texconv::Internal::RGB);
+
+        transition(tex.image.handle, VK_IMAGE_LAYOUT_UNDEFINED, writing, int(levels));
+        if (!fullSingleLevel) {
+            VkClearColorValue zero{};
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1};
+            vkCmdClearColorImage(frame->cmd, tex.image.handle, writing, &zero, 1, &range);
+            barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
+        VkBufferImageCopy copy{};
+        copy.bufferOffset = offset;
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, uint32_t(level), 0, 1};
+        copy.imageOffset = {x, y, 0};
+        copy.imageExtent = {uint32_t(w), uint32_t(h), 1};
+        vkCmdCopyBufferToImage(frame->cmd, staging.handle, tex.image.handle, writing, 1, &copy);
+        transition(tex.image.handle, writing, sampled, int(levels));
+        return;
+    }
+    if (it->second.internal != texconv::Internal::RGBA && it->second.internal != texconv::Internal::RGB) {
+        forget(id);
+        return;
+    }
     it->second.writeID = ++atlasSerial;
     auto &img = it->second.image;
+    size_t bytes = size_t(w) * size_t(h) * 4;
     if (level < 0 || level >= int(img.levels) || x < 0 || y < 0 ||
         x > std::max(int(img.width) >> level, 1) - w || y > std::max(int(img.height) >> level, 1) - h ||
         (format != GL_RGBA && format != GL_BGRA) ||
-        (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_INT_8_8_8_8_REV) || size_t(w) * h > (8u << 20)) {
+        (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_INT_8_8_8_8_REV) || size_t(w) * size_t(h) > (8u << 20)) {
         forget(id);
         return;
     }
     begin();
     endPass();
-    size_t offset = reserve(size_t(w) * h * 4);
-    auto *dst = reinterpret_cast<uint32_t *>(frame->stream.data + offset);
-    if (format == GL_RGBA) std::memcpy(dst, data, size_t(w) * h * 4);
-    else for (int i = 0; i < w * h; ++i) {
-        uint32_t c = data[i];
-        dst[i] = (c & 0xff00ff00u) | ((c & 255u) << 16) | ((c >> 16) & 255u);
+    if (bytes > frame->stream.bytes) {
+        forget(id);
+        return;
     }
+    size_t offset = reserve(bytes);
+    auto *dst = reinterpret_cast<uint32_t *>(frame->stream.data + offset);
+    texconv::copyPixels32(dst, data, size_t(w) * size_t(h), GLenum(format),
+                          it->second.internal == texconv::Internal::RGB);
     if (pendingImage && (img.handle != pendingImage || pendingCopies.size() >= 256)) flushCopies();
     for (const auto &region : pendingCopies) {
         if (region.imageSubresource.mipLevel != uint32_t(level)) continue;

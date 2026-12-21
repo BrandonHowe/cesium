@@ -262,10 +262,163 @@ constexpr uint32_t MAX_INSTANCES    = 65536;
 constexpr uint32_t MAX_LIGHT_SETS   = 2048;
 constexpr uint32_t MAX_TEX_MATRICES = 2048;
 
+namespace texconv {
+enum class Internal : uint8_t {
+    Unsupported = 0,
+    RGBA,
+    RGB,
+    Red,
+    Luminance,
+    Alpha,
+    LumAlpha,
+};
+
+inline Internal classifyInternal(GLint internal) {
+    switch (internal) {
+    case GL_RGBA:
+    case GL_RGBA8:
+    case 4:
+        return Internal::RGBA;
+    case GL_RGB:
+    case GL_RGB8:
+    case 3:
+        return Internal::RGB;
+    case GL_RED:
+    case GL_R8:
+        return Internal::Red;
+    case GL_LUMINANCE:
+    case GL_LUMINANCE8:
+    case 1:
+        return Internal::Luminance;
+    case GL_ALPHA:
+    case GL_ALPHA8:
+        return Internal::Alpha;
+    case GL_LUMINANCE_ALPHA:
+    case GL_LUMINANCE8_ALPHA8:
+    case 2:
+        return Internal::LumAlpha;
+    default:
+        return Internal::Unsupported;
+    }
+}
+
+inline int bytesPerPixel(GLenum format, GLenum type) {
+    if (type == GL_UNSIGNED_BYTE) {
+        switch (format) {
+        case GL_RGBA:
+        case GL_BGRA:
+            return 4;
+        case GL_RGB:
+        case GL_BGR:
+            return 3;
+        case GL_LUMINANCE_ALPHA:
+            return 2;
+        case GL_RED:
+        case GL_LUMINANCE:
+        case GL_ALPHA:
+            return 1;
+        default:
+            return 0;
+        }
+    }
+    if (type == GL_UNSIGNED_INT_8_8_8_8_REV) {
+        if (format == GL_RGBA || format == GL_BGRA) return 4;
+    }
+    return 0;
+}
+
+inline bool computeLayout(int width, int height, int bpp, int rowLength, int skipRows, int skipPixels,
+                          int alignment, size_t &startBytes, size_t &rowStride, size_t &neededBytes) {
+    if (width <= 0 || height <= 0 || bpp <= 0 || rowLength < 0 || skipRows < 0 || skipPixels < 0) return false;
+    if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) return false;
+    size_t rowPixels = rowLength > 0 ? size_t(rowLength) : size_t(width);
+    if (size_t(skipPixels) + size_t(width) > rowPixels && rowLength > 0) {
+        // GL allows skipPixels + width > rowLength only if buffer is large enough; stride is still rowLength.
+    }
+    size_t rawRow = rowPixels * size_t(bpp);
+    size_t a = size_t(alignment);
+    rowStride = (rawRow + a - 1u) & ~(a - 1u);
+    startBytes = size_t(skipRows) * rowStride + size_t(skipPixels) * size_t(bpp);
+    neededBytes = startBytes + size_t(height - 1) * rowStride + size_t(width) * size_t(bpp);
+    return true;
+}
+
+inline void copyPixels32(uint32_t *dst, const uint32_t *src, size_t count, GLenum format, bool opaqueAlpha) {
+    if (format == GL_RGBA) {
+        if (!opaqueAlpha) {
+            std::memcpy(dst, src, count * 4);
+        } else {
+            for (size_t i = 0; i < count; ++i) dst[i] = src[i] | 0xff000000u;
+        }
+    } else {
+        uint32_t alphaMask = opaqueAlpha ? 0xff000000u : 0u;
+        uint32_t keepMask = opaqueAlpha ? 0x0000ff00u : 0xff00ff00u;
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t c = src[i];
+            dst[i] = alphaMask | (c & keepMask) | ((c & 255u) << 16) | ((c >> 16) & 255u);
+        }
+    }
+}
+
+inline bool convertToRGBA8(uint8_t *dst, const uint8_t *src, int width, int height, Internal kind,
+                           GLenum format, GLenum type, int rowLength, int skipRows, int skipPixels,
+                           int alignment, size_t availableBytes) {
+    int bpp = bytesPerPixel(format, type);
+    size_t startBytes = 0, rowStride = 0, neededBytes = 0;
+    if (kind == Internal::Unsupported || !bpp ||
+        !computeLayout(width, height, bpp, rowLength, skipRows, skipPixels, alignment,
+                       startBytes, rowStride, neededBytes) ||
+        availableBytes < neededBytes) {
+        return false;
+    }
+    bool tight4 = (bpp == 4 && startBytes == 0 && rowStride == size_t(width) * 4);
+    if (tight4 && (kind == Internal::RGBA || kind == Internal::RGB)) {
+        copyPixels32(reinterpret_cast<uint32_t *>(dst), reinterpret_cast<const uint32_t *>(src),
+                     size_t(width) * size_t(height), format, kind == Internal::RGB);
+        return true;
+    }
+    for (int y = 0; y < height; ++y) {
+        const uint8_t *row = src + startBytes + size_t(y) * rowStride;
+        uint8_t *out = dst + size_t(y) * size_t(width) * 4;
+        for (int x = 0; x < width; ++x) {
+            const uint8_t *p = row + size_t(x) * size_t(bpp);
+            uint8_t r = 0, g = 0, b = 0, a = 255;
+            switch (format) {
+            case GL_RGBA:            r = p[0]; g = p[1]; b = p[2]; a = p[3]; break;
+            case GL_BGRA:            r = p[2]; g = p[1]; b = p[0]; a = p[3]; break;
+            case GL_RGB:             r = p[0]; g = p[1]; b = p[2]; a = 255;  break;
+            case GL_BGR:             r = p[2]; g = p[1]; b = p[0]; a = 255;  break;
+            case GL_RED:             r = p[0]; g = 0;    b = 0;    a = 255;  break;
+            case GL_LUMINANCE:       r = p[0]; g = p[0]; b = p[0]; a = 255;  break;
+            case GL_ALPHA:           r = 0;    g = 0;    b = 0;    a = p[0]; break;
+            case GL_LUMINANCE_ALPHA: r = p[0]; g = p[0]; b = p[0]; a = p[1]; break;
+            default: return false;
+            }
+            switch (kind) {
+            case Internal::RGBA:                                     break;
+            case Internal::RGB:       a = 255;                       break;
+            case Internal::Red:       g = 0; b = 0; a = 255;         break;
+            case Internal::Luminance: g = r; b = r; a = 255;         break;
+            case Internal::Alpha:     r = 0; g = 0; b = 0;           break;
+            case Internal::LumAlpha:  g = r; b = r;                  break;
+            default: return false;
+            }
+            out[0] = r;
+            out[1] = g;
+            out[2] = b;
+            out[3] = a;
+            out += 4;
+        }
+    }
+    return true;
+}
+} // namespace texconv
+
 struct Texture {
     uint64_t writeID{};
     Image image{};
     int mode{-1};
+    texconv::Internal internal{texconv::Internal::RGBA};
     struct Slot {
         VkDescriptorSet binding{};
         uint64_t version{};
@@ -275,6 +428,12 @@ struct Texture {
     // Persistent bindless material slots (bank 0 = non-mip, bank 1 = mipmapped).
     std::array<uint32_t, 2> materialSlot{INVALID_MATERIAL, INVALID_MATERIAL};
     std::array<int, 2> materialFilter{-1, -1};
+};
+struct PendingTexture {
+    uint32_t width{};
+    uint32_t height{};
+    uint32_t levels{};
+    texconv::Internal internal{texconv::Internal::RGBA};
 };
 struct Target {
     Image color, depth;
@@ -379,7 +538,9 @@ class Renderer {
     std::array<PipelineSlot, 256> fixedPipelines{};
     std::map<uint32_t, VkSampler> samplers;
     std::unordered_map<GLuint, Texture> textures;
+    std::unordered_map<GLuint, PendingTexture> pendingTextures;
     std::unordered_map<GLuint, Target> targets;
+    uint64_t directTexInits{}, glTexReadbacks{};
     GLuint primary{};
     Target *target{};
     VkExtent2D size() const {
@@ -700,7 +861,11 @@ public:
     void forgetBuffer(int id);
     void listDelete(int id, int count);
     void forget(GLuint id);
+    void texImage2D(GLuint id, int level, int internal, int width, int height, int border,
+                    int format, int type, const uint8_t *data, size_t availableBytes);
     void subImage(GLuint id, int level, int x, int y, int width, int height, int format, int type, const uint32_t *data);
+    uint64_t directTextureInits() const { return directTexInits; }
+    uint64_t glTextureReadbacks() const { return glTexReadbacks; }
     void copyImage(GLuint id, int level, int dx, int dy, int x, int y, int width, int height);
     void read(int x, int y, int width, int height, int format, uint8_t *out);
     bool upload(int id, int capacity, int offset, const void *source, int size, int64_t budget, int coverage);

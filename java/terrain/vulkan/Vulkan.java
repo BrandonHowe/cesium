@@ -1,5 +1,6 @@
 package terrain.vulkan;
 
+import java.nio.Buffer;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
@@ -53,6 +54,7 @@ public final class Vulkan {
     private static LinuxWindow display;
     private static int frames, dirty = -1;
     private static final boolean CACHE = !Boolean.getBoolean("nativeterrain.noStateCache");
+    private static final boolean DIRECT_TEX_INIT = !Boolean.getBoolean("nativeterrain.noDirectTexInit");
     // These bits correspond to the inexpensive per-model updates in state.cpp.
     // All other changes invalidate the complete snapshot.
     private static final boolean HINTS = !Boolean.getBoolean("nativeterrain.noStateHints");
@@ -357,6 +359,11 @@ public final class Vulkan {
         }
         Shadow.report();
         if (active()) {
+            if (TRACE_CACHES || AUDIT) {
+                System.out.println("[Native Terrain] textures directInit=" + directTexInits()
+                        + " glReadbacks=" + glTexReadbacks());
+                if (display != null) display.report();
+            }
             clearItems();
             lastVisual = null;
             activeProgram = 0;
@@ -991,7 +998,13 @@ public final class Vulkan {
         if (active() && target == GL11.GL_TEXTURE_2D) {
             int id = Shadow.boundTexture();
             CommandRing.invalidatePlateTexture(id);
-            forget(id);
+            if (DIRECT_TEX_INIT && (data == null || data.isDirect())) {
+                int byteOffset = data == null ? 0 : data.position() * 4;
+                int availBytes = data == null ? 0 : data.remaining() * 4;
+                texImage2D(id, level, internal, width, height, border, format, type, data, byteOffset, availBytes, 4);
+            } else {
+                forget(id);
+            }
         }
     }
 
@@ -1003,7 +1016,13 @@ public final class Vulkan {
         if (active() && target == GL11.GL_TEXTURE_2D) {
             int id = Shadow.boundTexture();
             CommandRing.invalidatePlateTexture(id);
-            forget(id);
+            if (DIRECT_TEX_INIT && (data == null || data.isDirect())) {
+                int byteOffset = data == null ? 0 : data.position();
+                int availBytes = data == null ? 0 : data.remaining();
+                texImage2D(id, level, internal, width, height, border, format, type, data, byteOffset, availBytes, 1);
+            } else {
+                forget(id);
+            }
         }
     }
 
@@ -1012,8 +1031,14 @@ public final class Vulkan {
         if (active()) CommandRing.flush();
         Shadow.syncTextureToGL();
         GL11.glTexSubImage2D(target, level, x, y, width, height, format, type, data);
-        if (active() && target == GL11.GL_TEXTURE_2D)
-            subImage(Shadow.boundTexture(), level, x, y, width, height, format, type, data, data.position());
+        if (active() && target == GL11.GL_TEXTURE_2D) {
+            int id = Shadow.boundTexture();
+            if (data != null && data.isDirect()) {
+                subImage(id, level, x, y, width, height, format, type, data, data.position());
+            } else {
+                forget(id);
+            }
+        }
     }
 
     public static void glCopyTexSubImage2D(int target, int level, int xOffset, int yOffset,
@@ -1094,6 +1119,11 @@ public final class Vulkan {
     private static native void listPlay(int id, int changes);
     private static native void listDelete(int id, int count);
     private static native void forget(int texture);
+    private static native void texImage2D(int id, int level, int internal, int width, int height, int border,
+                                          int format, int type, Buffer data, int byteOffset, int availBytes,
+                                          int elemBytes);
+    private static native long directTexInits();
+    private static native long glTexReadbacks();
     private static native void resetSampler(int id);
     private static native void subImage(int id, int level, int x, int y, int w, int h, int format, int type,
                                         IntBuffer data, int position);
