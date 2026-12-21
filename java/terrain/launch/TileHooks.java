@@ -27,6 +27,8 @@ final class TileHooks implements Opcodes {
     private static final String TILES = "terrain/vulkan/Tiles";
     private static final String SIGNS = "terrain/vulkan/Signs";
     private static final String SKULLS = "terrain/vulkan/Skulls";
+    private static final String LABELS = "terrain/vulkan/Labels";
+    private static final String ITEM_MESHES = "terrain/vulkan/ItemMeshes";
     private static final String TILE_CACHE = TILES + "$TileCache";
     private static final String TEX_CACHE = TILES + "$TexCache";
     private static final String SIGN_CACHE = SIGNS + "$SignCache";
@@ -47,6 +49,7 @@ final class TileHooks implements Opcodes {
     private static final String TE_SIGN_RENDERER = "net/minecraft/client/renderer/tileentity/TileEntitySignRenderer";
     private static final String TE_SKULL_RENDERER = "net/minecraft/client/renderer/tileentity/TileEntitySkullRenderer";
     private static final String TE_BANNER_RENDERER = "net/minecraft/client/renderer/tileentity/TileEntityBannerRenderer";
+    private static final String TE_ITEM_RENDERER = "net/minecraft/client/renderer/tileentity/TileEntityItemStackRenderer";
     private static final String LAYER_HEAD = "net/minecraft/client/renderer/entity/layers/LayerCustomHead";
 
     private static final Set<String> TARGETS = new HashSet<>(Arrays.asList(
@@ -61,6 +64,7 @@ final class TileHooks implements Opcodes {
             "net.minecraft.client.renderer.tileentity.TileEntitySignRenderer",
             "net.minecraft.client.renderer.tileentity.TileEntitySkullRenderer",
             "net.minecraft.client.renderer.tileentity.TileEntityBannerRenderer",
+            "net.minecraft.client.renderer.tileentity.TileEntityItemStackRenderer",
             "net.minecraft.client.renderer.entity.layers.LayerCustomHead"));
 
     private TileHooks() {}
@@ -79,7 +83,8 @@ final class TileHooks implements Opcodes {
             for (AbstractInsnNode n = m.instructions.getFirst(); n != null; n = n.getNext()) {
                 if (n instanceof MethodInsnNode) {
                     String owner = ((MethodInsnNode) n).owner;
-                    if (TILES.equals(owner) || SIGNS.equals(owner) || SKULLS.equals(owner)) return true;
+                    if (TILES.equals(owner) || SIGNS.equals(owner) || SKULLS.equals(owner)
+                            || LABELS.equals(owner) || ITEM_MESHES.equals(owner)) return true;
                 }
             }
         }
@@ -94,6 +99,9 @@ final class TileHooks implements Opcodes {
         boolean noTexLookup = Boolean.getBoolean("nativeterrain.noTexLookupCache");
         boolean noSignCache = Boolean.getBoolean("nativeterrain.noSignCache");
         boolean noSkullCache = Boolean.getBoolean("nativeterrain.noSkullCache");
+        boolean noLabels = Boolean.getBoolean("nativeterrain.noLabels");
+        boolean noCustomHeadFast = Boolean.getBoolean("nativeterrain.noCustomHeadFast")
+                || Boolean.getBoolean("nativeterrain.noItems");
 
         switch (type.name) {
             case TILE_ENTITY:
@@ -103,7 +111,8 @@ final class TileHooks implements Opcodes {
             case RESOURCE:
                 return !noTexLookup && patchResourceLocation(type);
             case TEX_MANAGER:
-                return (!noTexLookup || !noSkullCache || !noSignCache) && patchTextureManager(type, !noTexLookup);
+                return (!noTexLookup || !noSkullCache || !noSignCache || !noLabels)
+                        && patchTextureManager(type, !noTexLookup, !noLabels);
             case RENDER_HELPER:
                 return !noLightDedupe && patchRenderHelper(type);
             case RENDER_GLOBAL:
@@ -119,8 +128,11 @@ final class TileHooks implements Opcodes {
                 return !noSkullCache && patchSkullRenderer(type);
             case TE_BANNER_RENDERER:
                 return !noSkullCache && patchBannerRenderer(type);
+            case TE_ITEM_RENDERER:
+                return !noSkullCache && patchItemStackRenderer(type);
             case LAYER_HEAD:
-                return !noSkullCache && patchLayerCustomHead(type);
+                return (!noSkullCache || !noCustomHeadFast)
+                        && patchLayerCustomHead(type, !noSkullCache, !noCustomHeadFast);
             default:
                 return false;
         }
@@ -272,7 +284,7 @@ final class TileHooks implements Opcodes {
     }
 
     // ---- TextureManager: fast map lookup in bindTexture + epoch bumps on mutations ----
-    private static boolean patchTextureManager(ClassNode type, boolean fastLookup) {
+    private static boolean patchTextureManager(ClassNode type, boolean fastLookup, boolean trackLabelDeletes) {
         boolean changed = false;
         for (Object o : type.methods) {
             MethodNode m = (MethodNode) o;
@@ -298,6 +310,20 @@ final class TileHooks implements Opcodes {
                     && ("(L" + RESOURCE + ";Lnet/minecraft/client/renderer/texture/ITextureObject;)Z").equals(m.desc)) {
                 changed |= insertBeforeExit(m, TILES, "invalidateTextures");
             } else if ("func_147645_c".equals(m.name) && ("(L" + RESOURCE + ";)V").equals(m.desc)) {
+                if (trackLabelDeletes) {
+                    for (AbstractInsnNode n : m.instructions.toArray()) {
+                        if (n.getOpcode() != INVOKESTATIC) continue;
+                        MethodInsnNode call = (MethodInsnNode) n;
+                        if ("net/minecraft/client/renderer/texture/TextureUtil".equals(call.owner)
+                                && "func_147942_a".equals(call.name) && "(I)V".equals(call.desc)) {
+                            InsnList hook = new InsnList();
+                            hook.add(new InsnNode(DUP));
+                            hook.add(new MethodInsnNode(INVOKESTATIC, LABELS, "onTextureDeleted", "(I)V", false));
+                            m.instructions.insertBefore(n, hook);
+                            changed = true;
+                        }
+                    }
+                }
                 changed |= insertBeforeExit(m, TILES, "invalidateTextures");
             } else if ("func_110549_a".equals(m.name)
                     && "(Lnet/minecraft/client/resources/IResourceManager;)V".equals(m.desc)) {
@@ -539,8 +565,21 @@ final class TileHooks implements Opcodes {
         return changed;
     }
 
-    // ---- LayerCustomHead: cache NBTUtil.readGameProfileFromNBT by SkullOwner NBTTagCompound identity ----
-    private static boolean patchLayerCustomHead(ClassNode type) {
+    // ---- TileEntityItemStackRenderer: cache NBTUtil.readGameProfileFromNBT by SkullOwner NBTTagCompound identity ----
+    private static boolean patchItemStackRenderer(ClassNode type) {
+        boolean changed = false;
+        for (Object o : type.methods) {
+            MethodNode m = (MethodNode) o;
+            if (!"func_179022_a".equals(m.name) || !"(Lnet/minecraft/item/ItemStack;)V".equals(m.desc)) {
+                continue;
+            }
+            changed |= redirectReadProfile(m);
+        }
+        return changed;
+    }
+
+    // ---- LayerCustomHead: fast-path cached ItemBlock heads + cache NBTUtil.readGameProfileFromNBT ----
+    private static boolean patchLayerCustomHead(ClassNode type, boolean cacheProfile, boolean headFast) {
         boolean changed = false;
         for (Object o : type.methods) {
             MethodNode m = (MethodNode) o;
@@ -548,17 +587,40 @@ final class TileHooks implements Opcodes {
                     || !"(Lnet/minecraft/entity/EntityLivingBase;FFFFFFF)V".equals(m.desc)) {
                 continue;
             }
-            for (AbstractInsnNode n : m.instructions.toArray()) {
-                if (n.getOpcode() != INVOKESTATIC) continue;
-                MethodInsnNode call = (MethodInsnNode) n;
-                if ("net/minecraft/nbt/NBTUtil".equals(call.owner) && "func_152459_a".equals(call.name)
-                        && "(Lnet/minecraft/nbt/NBTTagCompound;)Lcom/mojang/authlib/GameProfile;".equals(call.desc)) {
-                    call.owner = SKULLS;
-                    call.name = "readProfile";
-                    call.desc = "(Lnet/minecraft/nbt/NBTTagCompound;)Ljava/lang/Object;";
-                    m.instructions.insert(call, new TypeInsnNode(CHECKCAST, "com/mojang/authlib/GameProfile"));
-                    changed = true;
-                }
+            if (cacheProfile) {
+                changed |= redirectReadProfile(m);
+            }
+            if (headFast) {
+                LabelNode original = new LabelNode();
+                InsnList hook = new InsnList();
+                hook.add(new VarInsnNode(ALOAD, 0));
+                hook.add(new VarInsnNode(ALOAD, 1));
+                hook.add(new VarInsnNode(FLOAD, 8));
+                hook.add(new MethodInsnNode(INVOKESTATIC, ITEM_MESHES, "renderCustomHead",
+                        "(L" + LAYER_HEAD + ";Lnet/minecraft/entity/EntityLivingBase;F)Z", false));
+                hook.add(new JumpInsnNode(IFEQ, original));
+                hook.add(new InsnNode(RETURN));
+                hook.add(original);
+                hook.add(new FrameNode(F_SAME, 0, null, 0, null));
+                m.instructions.insert(hook);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private static boolean redirectReadProfile(MethodNode m) {
+        boolean changed = false;
+        for (AbstractInsnNode n : m.instructions.toArray()) {
+            if (n.getOpcode() != INVOKESTATIC) continue;
+            MethodInsnNode call = (MethodInsnNode) n;
+            if ("net/minecraft/nbt/NBTUtil".equals(call.owner) && "func_152459_a".equals(call.name)
+                    && "(Lnet/minecraft/nbt/NBTTagCompound;)Lcom/mojang/authlib/GameProfile;".equals(call.desc)) {
+                call.owner = SKULLS;
+                call.name = "readProfile";
+                call.desc = "(Lnet/minecraft/nbt/NBTTagCompound;)Ljava/lang/Object;";
+                m.instructions.insert(call, new TypeInsnNode(CHECKCAST, "com/mojang/authlib/GameProfile"));
+                changed = true;
             }
         }
         return changed;

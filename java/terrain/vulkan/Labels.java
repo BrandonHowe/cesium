@@ -14,10 +14,12 @@ import org.lwjgl.BufferUtils;
  * which labels to show and provides the position, orientation, blend and
  * depth state for each pass. Only the glyph vertices survive across frames.
  */
-final class Labels {
+public final class Labels {
     static final int LIMIT = 2048;
+    static final int MAX_LENGTH = 192;
     private static final int NEGATIVE_LIMIT = 512;
-    private static final int FIRST = -1048576, ATLASES = 4, STRIDE = ATLASES * 2;
+    static final int FIRST = -1048576, ATLASES = 16, STRIDE = ATLASES * 2;
+    private static final int MAX_TRACKED_TEXTURES = 128;
     private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noLabels");
     private static final boolean TRACE = Boolean.getBoolean("nativeterrain.traceLabels");
     private static final boolean COMBINE = !Boolean.getBoolean("nativeterrain.separateLabels");
@@ -30,6 +32,9 @@ final class Labels {
     }
 
     private static final LinkedHashMap<String, Label> cache = new LinkedHashMap<>(256, .75f, true);
+    private static final int[] trackedTextures = new int[MAX_TRACKED_TEXTURES];
+    private static int trackedCount;
+    private static boolean trackedOverflow;
     private static final FloatBuffer color = BufferUtils.createFloatBuffer(16);
     private static int hits, misses;
     private static long combined;
@@ -95,7 +100,7 @@ final class Labels {
     }
 
     static Label get(FontRenderer font, String text) {
-        if (DISABLED || text == null || text.isEmpty() || text.length() > 96 || !validFont(font)) return null;
+        if (DISABLED || text == null || text.isEmpty() || text.length() > MAX_LENGTH || !validFont(font)) return null;
         if (font != source) {
             clear();
             source = font;
@@ -105,6 +110,7 @@ final class Labels {
 
     /** Core cache lookup/insert shared with unit tests (forcedWidth >= 0 bypasses FontRenderer). */
     static Label resolve(String text, FontRenderer font, int forcedWidth) {
+        if (text == null || text.isEmpty() || text.length() > MAX_LENGTH) return null;
         if (text == lastText) return lastLabel == UNCACHEABLE ? null : lastLabel;
         Label label = cache.get(text);
         if (label != null) {
@@ -177,7 +183,7 @@ final class Labels {
 
     /** Look up an already-cached valid label without populating on miss. */
     static Label findCached(FontRenderer font, String text) {
-        if (DISABLED || text == null || text.isEmpty() || text.length() > 96
+        if (DISABLED || text == null || text.isEmpty() || text.length() > MAX_LENGTH
                 || font != source || !validFont(font)) return null;
         if (text == lastText) return lastLabel == UNCACHEABLE ? null : lastLabel;
         Label label = cache.get(text);
@@ -296,10 +302,35 @@ final class Labels {
         return run.end;
     }
 
+    private static void trackTexture(int id) {
+        for (int i = 0; i < trackedCount; ++i) {
+            if (trackedTextures[i] == id) return;
+        }
+        if (trackedCount < MAX_TRACKED_TEXTURES) {
+            trackedTextures[trackedCount++] = id;
+        } else {
+            trackedOverflow = true;
+        }
+    }
+
+    public static void onTextureDeleted(int id) {
+        if (id == 0 || (cache.isEmpty() && nextSlot == 0)) return;
+        if (trackedOverflow) {
+            clear();
+            return;
+        }
+        for (int i = 0; i < trackedCount; ++i) {
+            if (trackedTextures[i] == id) {
+                clear();
+                return;
+            }
+        }
+    }
+
     static int capture() {
         if (recording == null) return 0;
-        // A health label often combines the default atlas with a Unicode
-        // page for a heart. Keep each texture binding in submission order.
+        // A health label or Hypixel hologram often combines the default atlas
+        // with Unicode glyph pages. Keep each texture binding in order.
         int index = recording.draws++;
         if (index >= ATLASES) return 0;
         int texture = Shadow.boundTexture();
@@ -308,6 +339,7 @@ final class Labels {
             return 0;
         }
         recording.texture[index] = texture;
+        trackTexture(texture);
         return recording.id + index;
     }
 
@@ -321,6 +353,9 @@ final class Labels {
         hits = misses = 0;
         combined = 0;
         nextSlot = validCount = negativeCount = 0;
+        trackedCount = 0;
+        trackedOverflow = false;
+        recording = null;
         ++generation;
         lastText = null;
         lastLabel = null;
