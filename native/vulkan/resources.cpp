@@ -300,84 +300,59 @@ void Renderer::subImage(GLuint id, int level, int x, int y, int w, int h, int fo
     pendingCopies.push_back(copy);
 }
 
-// All page bases are multiples of one quad. A single vertex binding can
-// therefore address every page by adding its base to vertexOffset. Reuse
-// holes first, then repack on growth. Old storage lives until the copy and
-// any preceding commands using it have retired.
-bool Renderer::placePage(int id, uint32_t capacity, uint32_t budget) {
-    uint32_t first = 0;
-    for (auto [offset, other] : pageOrder) {
-        if (offset - first >= capacity) break;
-        first = offset + pages.at(other).bytes;
-    }
-    if (first + capacity > terrainHeap.bytes) {
-        if (terrainGrowthFailed) return false;
-        uint32_t used = 0;
-        for (const auto &entry : pages) used += entry.second.bytes;
-        require(used + capacity <= budget, "Terrain cache over budget");
-        uint32_t targetBytes = std::max<uint32_t>(16u << 20, terrainHeap.bytes);
-        while (targetBytes < used + capacity) targetBytes *= 2;
-        Buffer old = terrainHeap;
-        try {
-            terrainHeap = buffer(std::min(targetBytes, budget), VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                    VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false);
-        } catch (const DeviceMemoryError &) {
-            // The old heap is still valid. Keep reusing its holes and leave
-            // excess sections in their original VBOs until the cache clears.
-            terrainGrowthFailed = true;
-            std::fprintf(stderr, "[TerrainVK] terrain growth failed, keeping existing pages\n");
-            return false;
-        }
-        if (old.handle) {
-            frame->garbage.push_back([this, old] { destroy(old); });
-            std::vector<VkBufferCopy> copies;
-            for (auto [offset, other] : pageOrder) {
-                Page &page = pages.at(other);
-                page.offset = copies.empty() ? 0 : uint32_t(copies.back().dstOffset + copies.back().size);
-                copies.push_back({offset, page.offset, page.bytes});
-            }
-            pageOrder.clear();
-            for (const auto &[other, page] : pages) pageOrder.emplace(page.offset, other);
-            barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            vkCmdCopyBuffer(frame->cmd, old.handle, terrainHeap.handle, uint32_t(copies.size()), copies.data());
-        }
-        first = used;
-    }
-    pageOrder.emplace(first, id);
-    pages.emplace(id, Page{first, capacity});
+// All page bases are multiples of one quad within their fixed-size VRAM slab.
+// Reuse freed holes inside existing slabs first; otherwise allocate a new slab
+// up to the budget ceiling. No monolithic resize copies and no 2x VRAM spikes.
+bool Renderer::placePage(int id, uint32_t capacity, uint64_t budget) {
+    auto alloc = terrainSlabs.allocate(capacity, terrainQuad(), TERRAIN_SLAB_BYTES, budget,
+            [&](uint32_t slabBytes, Buffer &out) {
+                try {
+                    out = buffer(slabBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false);
+                    return true;
+                } catch (const DeviceMemoryError &) {
+                    // Existing slabs stay valid; hole reuse continues and freeing any
+                    // slab clears growthFailed inside terrainSlabs.
+                    std::fprintf(stderr, "[TerrainVK] terrain slab allocation failed (%u MiB), keeping existing slabs\n",
+                                 slabBytes >> 20);
+                    return false;
+                }
+            });
+    if (!alloc.valid()) return false;
+    pages.emplace(id, Page{alloc.slab, alloc.offset, alloc.bytes});
     return true;
 }
 
-bool Renderer::upload(int id, int capacity, int offset, const void *src, int size, int budget, int coverage) {
+bool Renderer::upload(int id, int capacity, int offset, const void *src, int size, int64_t budget, int coverage) {
     ++worldSerial;
-    require(capacity > 0 && capacity <= budget && budget <= (1 << 30) && size > 0 && offset >= 0 &&
-            offset <= capacity - size && (capacity % 112) == 0 && (offset % 112) == 0 &&
-            (size % 112) == 0, "Invalid Vulkan page upload");
+    require(capacity > 0 && budget > 0 && int64_t(capacity) <= budget && budget <= (4096ll << 20) &&
+            size > 0 && offset >= 0 && offset <= capacity - size && (capacity % 112) == 0 &&
+            (offset % 112) == 0 && (size % 112) == 0, "Invalid Vulkan page upload");
     begin();
     endPass();
-    uint32_t bytes = (size / 28) * terrainStride();
+    uint32_t bytes = (uint32_t(size) / 28u) * terrainStride();
     size_t start = reserve(bytes);
+    uint32_t storedCap = uint32_t(capacity);
+    uint32_t storedOff = uint32_t(offset);
     if (vocabulary) {
         if (!vocabulary->encode(frame->stream.data + start, static_cast<const uint8_t *>(src),
                                size / 28, dictionary.data)) {
             frame->cursor = start;
             return false;
         }
-        capacity = (capacity / 28) * terrainStride();
-        offset = (offset / 28) * terrainStride();
+        storedCap = (uint32_t(capacity) / 28u) * terrainStride();
+        storedOff = (uint32_t(offset) / 28u) * terrainStride();
     } else std::memcpy(frame->stream.data + start, src, size);
     auto it = pages.find(id);
-    if (it == pages.end() && !placePage(id, capacity, terrainStorageBytes(budget, terrainStride()))) {
+    if (it == pages.end() && !placePage(id, storedCap, terrainStorageBytes(uint64_t(budget), terrainStride()))) {
         frame->cursor = start;
         return false;
     }
     Page &page = pages.at(id);
-    require(page.bytes == uint32_t(capacity), "Vulkan page capacity changed");
+    require(page.bytes == storedCap, "Vulkan page capacity changed");
     // Transparent sorts do not consume depth coverage. Only the solid
     // layer can contribute a wall. Cutout layers only need their bounds.
     if (clipTerrain)
-        page.coverage.add(offset / terrainQuad(), size / 112,
+        page.coverage.add(int(storedOff / terrainQuad()), size / 112,
                 coverage ? static_cast<const uint8_t *>(src) : nullptr, coverage == 2);
     // Conservative per-page bounds. Old allocations can only widen them.
     for (int i = 0; i < size; i += 28) {
@@ -388,11 +363,12 @@ bool Renderer::upload(int id, int capacity, int offset, const void *src, int siz
             page.high[j] = std::max(page.high[j], v[j]);
         }
     }
-    VkBufferCopy copy{start, page.offset + uint32_t(offset), bytes};
+    VkBufferCopy copy{start, page.offset + storedOff, bytes};
+    VkBuffer dst = terrainSlabs.slab(page.slab).handle.handle;
     barrier(VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    vkCmdCopyBuffer(frame->cmd, frame->stream.handle, terrainHeap.handle, 1, &copy);
+    vkCmdCopyBuffer(frame->cmd, frame->stream.handle, dst, 1, &copy);
     barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
     return true;
@@ -402,19 +378,75 @@ void Renderer::discard(int id) {
     ++worldSerial;
     auto it = pages.find(id);
     if (it == pages.end()) return;
-    if (clipTerrain) endPass();
-    pageOrder.erase(it->second.offset);
+    const uint32_t slab = it->second.slab;
+    const uint32_t offset = it->second.offset;
+    const uint32_t bytes = it->second.bytes;
+    if (clipTerrain || terrainSlabs.slab(slab).allocCount == 1) endPass();
     pages.erase(it);
-    if (!pages.empty()) return;
-    terrainGrowthFailed = false;
+    terrainSlabs.release(slab, offset, bytes, [&](Buffer old) {
+        begin();
+        if (boundBuffer == old.handle) {
+            boundBuffer = VK_NULL_HANDLE;
+            boundOffset = 0;
+        }
+        frame->garbage.push_back([this, old] { destroy(old); });
+    });
+    if (pages.empty() && vocabulary) {
+        begin();
+        // The fence for this frame covers earlier uses of the slabs on the
+        // same queue. Any intervening uploads keep the dictionary live.
+        frame->garbage.push_back([this, serial = worldSerial] {
+            if (vocabulary && pages.empty() && serial == worldSerial) vocabulary->clear();
+        });
+    }
+}
+
+bool Renderer::uploadFallback(int id, const void *src, int bytes) {
+    require(id != 0 && bytes > 0 && (bytes % 112) == 0 && bytes <= (64 << 20), "Invalid fallback terrain upload");
+    if (fallbackBuffers.count(id)) discardFallback(id);
+    static_assert(offsetof(Vertex, position) == 0 && offsetof(Vertex, color) == 12
+                  && offsetof(Vertex, uv) == 16 && offsetof(Vertex, light) == 24
+                  && offsetof(Vertex, normal) == 28);
+    uint32_t vertexCount = uint32_t(bytes / 28);
+    uint32_t dstBytes = vertexCount * uint32_t(sizeof(Vertex));
+    auto alloc = fallbackSlabs.allocate(dstBytes, uint32_t(4 * sizeof(Vertex)),
+            FALLBACK_SLAB_BYTES, FALLBACK_MAX_BYTES,
+            [&](uint32_t slabBytes, Buffer &out) {
+                try {
+                    out = buffer(slabBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true);
+                    return true;
+                } catch (const DeviceMemoryError &) {
+                    std::fprintf(stderr, "[TerrainVK] fallback slab allocation failed (%u MiB)\n",
+                                 slabBytes >> 20);
+                    return false;
+                }
+            });
+    if (!alloc.valid()) return false;
+    auto *dst = reinterpret_cast<Vertex *>(fallbackSlabs.slab(alloc.slab).handle.data + alloc.offset);
+    const auto *in = static_cast<const uint8_t *>(src);
+    for (uint32_t i = 0; i < vertexCount; ++i, in += 28) {
+        std::memcpy(&dst[i], in, 28);
+        std::memset(dst[i].normal, 0, 4);
+    }
+    fallbackBuffers.emplace(id, FallbackBuffer{alloc.slab, alloc.offset, alloc.bytes, vertexCount});
+    ++fallbackUploads;
+    return true;
+}
+
+void Renderer::discardFallback(int id) {
+    auto it = fallbackBuffers.find(id);
+    if (it == fallbackBuffers.end()) return;
+    const FallbackBuffer fb = it->second;
+    fallbackBuffers.erase(it);
     begin();
-    Buffer old = terrainHeap;
-    terrainHeap = {};
-    // The fence for this frame also covers earlier uses of the old heap
-    // on the same queue. Any intervening uploads keep the dictionary live.
-    frame->garbage.push_back([this, old, serial = worldSerial] {
-        destroy(old);
-        if (vocabulary && pages.empty() && serial == worldSerial) vocabulary->clear();
+    frame->garbage.push_back([this, fb] {
+        fallbackSlabs.release(fb.slab, fb.offset, fb.bytes, [this](Buffer old) {
+            if (boundBuffer == old.handle) {
+                boundBuffer = VK_NULL_HANDLE;
+                boundOffset = 0;
+            }
+            destroy(old);
+        });
     });
 }
 } // namespace terrain

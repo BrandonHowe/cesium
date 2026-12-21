@@ -5,6 +5,7 @@
 #include "recorder.hpp"
 #include "ring.hpp"
 #include "packing.hpp"
+#include "slab.hpp"
 #include "occlusion.hpp"
 #include "timing.hpp"
 #include "stream.hpp"
@@ -387,12 +388,25 @@ class Renderer {
     Image &snapshot();
     void forgetTarget(GLuint texture);
     struct Page {
-        uint32_t offset, bytes;
+        uint32_t slab, offset, bytes;
         float low[3]{}, high[3]{};
         occlusion::Coverage coverage;
     };
-    Buffer terrainHeap, dictionary;
-    bool terrainGrowthFailed{};
+    struct FallbackBuffer {
+        uint32_t slab{}, offset{}, bytes{}, vertexCount{};
+    };
+    struct LayerGroup {
+        const int32_t *data;
+        int id;
+        uint32_t ranges;
+        uint32_t slab;
+    };
+    static constexpr uint32_t TERRAIN_SLAB_BYTES  = 64u << 20;
+    static constexpr uint32_t FALLBACK_SLAB_BYTES = 16u << 20;
+    static constexpr uint64_t FALLBACK_MAX_BYTES  = 1024ull << 20;
+    SlabPool<Buffer> terrainSlabs;
+    SlabPool<Buffer> fallbackSlabs;
+    Buffer dictionary;
     occlusion::Sweep sweep{};
     occlusion::OcclusionSnapshot occlusionSnapshot{};
     uint64_t phase{1}, solidPhase{}, solidFrame{~uint64_t(0)};
@@ -401,9 +415,12 @@ class Renderer {
     std::unique_ptr<Vocabulary> vocabulary;
     uint32_t terrainStride() const { return vocabulary ? 16u : 28u; }
     uint32_t terrainQuad() const { return terrainStride() * 4; }
-    std::map<uint32_t, int> pageOrder;
     std::unordered_map<int, Page> pages;
-    bool placePage(int id, uint32_t capacity, uint32_t budget);
+    std::unordered_map<int, FallbackBuffer> fallbackBuffers;
+    std::vector<LayerGroup> layerParsed, layerGrouped;
+    std::vector<uint32_t> layerSlabOrder;
+    uint64_t fallbackUploads{}, fallbackDraws{}, glBufferReadbacks{};
+    bool placePage(int id, uint32_t capacity, uint64_t budget);
     std::unordered_map<int, Mesh> staticMeshes;
     // Persistent resizable mega vertex buffer for display lists, labels, and static meshes.
     struct MeshPool {
@@ -466,14 +483,14 @@ class Renderer {
         }
     } still;
     void releaseTerrain();
-    void terrainKey(const int32_t *from, const int32_t *end, const float *model);
+    void terrainKey(const LayerGroup *groups, uint32_t count, const float *model);
     void resolveTerrain();
     void copyTerrain(bool restore);
     uint64_t skyLayers{};
     std::vector<DrawCall> background;
     void resetBindings();
     void emitSky();
-    bool insideFarPlane(const int32_t *commands, const int32_t *end, const float *model) const;
+    bool insideFarPlane(const LayerGroup *groups, uint32_t count, const float *model) const;
     void issue(uint32_t count, int base = 0, bool indexed = true);
     VkPipeline bound{};
     VkPipelineLayout boundLayout{};
@@ -686,7 +703,10 @@ public:
     void subImage(GLuint id, int level, int x, int y, int width, int height, int format, int type, const uint32_t *data);
     void copyImage(GLuint id, int level, int dx, int dy, int x, int y, int width, int height);
     void read(int x, int y, int width, int height, int format, uint8_t *out);
-    bool upload(int id, int capacity, int offset, const void *source, int size, int budget, int coverage);
+    bool upload(int id, int capacity, int offset, const void *source, int size, int64_t budget, int coverage);
+    bool uploadFallback(int id, const void *source, int bytes);
+    bool drawFallback(int id);
+    void discardFallback(int id);
     bool supportsLayers() const { return drawLayers; }
     uint32_t defaultTerrainMiB() const {
         VkDeviceSize local = 0;
@@ -696,7 +716,7 @@ public:
                     local = std::max(local, memory.memoryHeaps[i].size);
         return terrainBudgetMiB(local, terrainStride());
     }
-    void layer(const int32_t *stream, int words);
+    void layer(const int32_t *stream, int words, bool ordered);
     void discard(int id);
     void terrain(int id, const int32_t *ranges, int count);
     void cullBoxes(const float *boxes, const uint8_t *flags, uint8_t *outVis, int count, const float *viewProj16);

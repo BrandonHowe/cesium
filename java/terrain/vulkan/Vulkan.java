@@ -113,7 +113,7 @@ public final class Vulkan {
             // RenderItem switches the block atlas to blurred and back for each held item.
             if (Shadow.sameFilters(min, mag)) return;
             int id = Shadow.boundTexture();
-            if (canRing()) {
+            if (canRing() && !AUDIT) {
                 if (!Shadow.skipping()) {
                     GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, min);
                     GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, mag);
@@ -1103,19 +1103,43 @@ public final class Vulkan {
         nativeRead(x, y, width, height, format, result);
     }
     private static native void nativeRead(int x, int y, int width, int height, int format, ByteBuffer result);
-    public static boolean upload(int id, int capacity, int offset, ByteBuffer source, int size, int budget, int coverage) {
+    public static boolean upload(int id, int capacity, int offset, ByteBuffer source, int size, long budget, int coverage) {
         CommandRing.flush();
         return nativeUpload(id, capacity, offset, source, size, budget, coverage);
     }
-    private static native boolean nativeUpload(int id, int capacity, int offset, ByteBuffer source, int size, int budget, int coverage);
+    private static native boolean nativeUpload(int id, int capacity, int offset, ByteBuffer source, int size, long budget, int coverage);
+    public static boolean uploadFallbackBuffer(int id, ByteBuffer source, int bytes) {
+        if (!active() || id == 0 || source == null || bytes <= 0) return false;
+        CommandRing.flush();
+        return nativeUploadFallback(id, source, bytes);
+    }
+    public static boolean drawFallbackBuffer(int id) {
+        if (!active() || id == 0 || presenting || referenceDraw || Labels.reference
+                || Signs.reference || Holograms.auditing) return false;
+        if (!nativeDrawFallback(id, state())) return false;
+        if (AUDIT && !optimizedDraw) {
+            referenceUpload = true;
+            return false;
+        }
+        return true;
+    }
+    public static void discardFallbackBuffer(int id) {
+        if (!active() || id == 0) return;
+        CommandRing.flush();
+        nativeDiscardFallback(id);
+    }
+    private static native boolean nativeUploadFallback(int id, ByteBuffer source, int bytes);
+    private static native boolean nativeDrawFallback(int id, int changes);
+    private static native void nativeDiscardFallback(int id);
     private static native boolean supportsLayers();
     private static native int defaultTerrainMiB();
     public static boolean layers() { return layers && active(); }
-    public static void layer(IntBuffer pages) {
-        if (pages.position() != 0) drawLayer(pages, pages.position(), state());
+    public static void layer(IntBuffer pages) { layer(pages, false); }
+    public static void layer(IntBuffer pages, boolean ordered) {
+        if (pages.position() != 0) drawLayer(pages, pages.position(), ordered, state());
         pages.clear();
     }
-    private static native void drawLayer(IntBuffer pages, int words, int changes);
+    private static native void drawLayer(IntBuffer pages, int words, boolean ordered, int changes);
     public static void discard(int id) { CommandRing.flush(); nativeDiscard(id); }
     private static native void nativeDiscard(int id);
     public static void draw(int id, int[] ranges, int count) { drawPage(id, ranges, count, state()); }

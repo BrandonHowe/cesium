@@ -216,10 +216,26 @@ JNIEXPORT void JNICALL JAVA(nativeRead)(JNIEnv *env, jclass, jint x, jint y, jin
     });
 }
 JNIEXPORT jboolean JNICALL JAVA(nativeUpload)(JNIEnv *env, jclass, jint id, jint capacity, jint offset,
-                                    jobject source, jint size, jint budget, jint coverage) {
+                                    jobject source, jint size, jlong budget, jint coverage) {
     jboolean result = JNI_FALSE;
     call(env, [&] { result = gpu().upload(id, capacity, offset, direct(env, source, size), size, budget, coverage); });
     return result;
+}
+JNIEXPORT jboolean JNICALL JAVA(nativeUploadFallback)(JNIEnv *env, jclass, jint id, jobject source, jint bytes) {
+    jboolean result = JNI_FALSE;
+    call(env, [&] { result = gpu().uploadFallback(id, direct(env, source, bytes), bytes); });
+    return result;
+}
+JNIEXPORT jboolean JNICALL JAVA(nativeDrawFallback)(JNIEnv *env, jclass, jint id, jint mask) {
+    jboolean result = JNI_FALSE;
+    call(env, [&] {
+        gpu().changes(mask);
+        result = gpu().drawFallback(id);
+    });
+    return result;
+}
+JNIEXPORT void JNICALL JAVA(nativeDiscardFallback)(JNIEnv *env, jclass, jint id) {
+    call(env, [&] { gpu().discardFallback(id); });
 }
 JNIEXPORT void JNICALL JAVA(nativeDiscard)(JNIEnv *env, jclass, jint id) {
     call(env, [&] { gpu().discard(id); });
@@ -234,11 +250,11 @@ JNIEXPORT jboolean JNICALL JAVA(supportsLayers)(JNIEnv *env, jclass) {
     call(env, [&] { result = gpu().supportsLayers(); });
     return result;
 }
-JNIEXPORT void JNICALL JAVA(drawLayer)(JNIEnv *env, jclass, jobject data, jint words, jint mask) {
+JNIEXPORT void JNICALL JAVA(drawLayer)(JNIEnv *env, jclass, jobject data, jint words, jboolean ordered, jint mask) {
     call(env, [&] {
-        require(words >= 7 && words <= 32768, "Invalid terrain layer length");
+        require(words >= 7 && words <= 65536, "Invalid terrain layer length");
         gpu().changes(mask);
-        gpu().layer(static_cast<const int32_t *>(direct(env, data, words)), words);
+        gpu().layer(static_cast<const int32_t *>(direct(env, data, words)), words, ordered != JNI_FALSE);
     });
 }
 JNIEXPORT void JNICALL JAVA(drawPage)(JNIEnv *env, jclass, jint id, jintArray data, jint count, jint mask) {

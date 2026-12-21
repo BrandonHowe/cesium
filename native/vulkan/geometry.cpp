@@ -10,8 +10,9 @@ struct Attribute {
 
 struct Source {
     GLint bound{};
+    uint64_t *readbacks{};
     std::unordered_map<GLuint, std::vector<uint8_t>> vbos;
-    Source() { glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &bound); }
+    explicit Source(uint64_t *counter = nullptr) : readbacks(counter) { glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &bound); }
     ~Source() { if (!vbos.empty()) glBindBuffer(GL_ARRAY_BUFFER, bound); }
 
     Attribute get(GLenum pointer, GLenum strideName, GLenum typeName, GLenum binding,
@@ -38,6 +39,7 @@ struct Source {
             require(length > 0 && length <= (64 << 20), "Invalid legacy VBO size");
             storage.resize(length);
             glGetBufferSubData(GL_ARRAY_BUFFER, 0, length, storage.data());
+            if (readbacks) ++(*readbacks);
         }
         auto relative = reinterpret_cast<uintptr_t>(p);
         require(relative <= storage.size() && offset + relative + size_t(count - 1) * stride + width <= storage.size(),
@@ -152,7 +154,7 @@ void Renderer::arrays(GLenum mode, int first, int count) {
     require(glIsEnabled(GL_VERTEX_ARRAY), "Draw without position array");
     Mesh mesh;
     mesh.mode = mode;
-    Source source;
+    Source source(&glBufferReadbacks);
     GLint size{};
     glGetIntegerv(GL_VERTEX_ARRAY_SIZE, &size);
     require(size == 3, "Unsupported position dimension");
@@ -484,14 +486,14 @@ void Renderer::emitSky() {
 // A depth write exactly on the far plane would be indistinguishable
 // from untouched sky. Bound the maximum eye-space distance and require
 // ample headroom for float roundoff before reordering a group of pages.
-bool Renderer::insideFarPlane(const int32_t *cmd, const int32_t *end, const float *m) const {
+bool Renderer::insideFarPlane(const LayerGroup *groups, uint32_t count, const float *m) const {
     const float *p = cachedData.projection;
     if (p[2] || p[3] || p[6] || p[7] || p[11] != -1 || p[15] || p[10] > -1 ||
         m[3] || m[7] || m[11] || m[15] != 1) return false;
-    for (; cmd < end; cmd += 5 + cmd[1] * 2) {
-        const Page &page = pages.at(cmd[0]);
+    for (uint32_t g = 0; g < count; ++g) {
+        const Page &page = pages.at(groups[g].id);
         float origin[3];
-        std::memcpy(origin, cmd + 2, sizeof(origin));
+        std::memcpy(origin, groups[g].data + 2, sizeof(origin));
         float z = m[14];
         for (int j = 0; j < 3; ++j) {
             const float a = m[4*j+2];
@@ -563,17 +565,41 @@ void Renderer::draw(const Mesh &mesh, const float *model) {
     }
 }
 
+bool Renderer::drawFallback(int id) {
+    auto it = fallbackBuffers.find(id);
+    if (it == fallbackBuffers.end()) return false;
+    const FallbackBuffer fb = it->second;
+    VkBuffer vb = fallbackSlabs.slab(fb.slab).handle.handle;
+    uint32_t firstVertex = fb.offset / uint32_t(sizeof(Vertex));
+    ++fallbackDraws;
+    begin();
+    if (entityReady && !program && !skyPass()) {
+        if (drawEntity(vb, firstVertex, fb.vertexCount, GL_QUADS, true, true, false, false, nullptr))
+            return true;
+    }
+    Mesh shape;
+    shape.mode = GL_QUADS;
+    shape.color = shape.light = true;
+    bind(shape, false, vb, fb.offset);
+    for (uint32_t i = 0; i < fb.vertexCount; i += 65536u) {
+        uint32_t q = std::min(65536u, fb.vertexCount - i) / 4u;
+        if (q) issue(q * 6u, int32_t(i));
+    }
+    return true;
+}
+
 void Renderer::terrain(int id, const int32_t *ranges, int count) {
     if (!count) return;
     auto it = pages.find(id);
     require(it != pages.end(), "Terrain page missing from Vulkan");
     const Page &page = it->second;
+    VkBuffer slabBuf = terrainSlabs.slab(page.slab).handle.handle;
     Mesh shape;
     shape.mode = GL_QUADS;
     shape.color = shape.light = true;
     begin();
     flushEntityBatch();
-    bind(shape, true, terrainHeap.handle, page.offset);
+    bind(shape, true, slabBuf, page.offset);
     bool indirect = multiDraw && count > 1;
     size_t offset = indirect ? reserve(sizeof(VkDrawIndexedIndirectCommand) * count) : 0;
     auto *commands = reinterpret_cast<VkDrawIndexedIndirectCommand *>(frame->stream.data + offset);
@@ -596,9 +622,42 @@ void Renderer::terrain(int id, const int32_t *ranges, int count) {
 // An input group describes ranges on one page and the page origin relative
 // to the camera. Base instance selects a translated matrix column. Vertex
 // data stays in local coordinates, even near the world border.
-void Renderer::layer(const int32_t *stream, int words) {
+// Opaque/cutout layers stably group pages by VRAM slab (in first-appearance
+// order) so each slab is bound at most once; translucent layers preserve
+// exact back-to-front draw order and rebind only when slab changes.
+void Renderer::layer(const int32_t *stream, int words, bool ordered) {
     require(drawLayers, "Terrain layer draws unsupported");
     const int32_t *end = stream + words;
+    layerParsed.clear();
+    for (const int32_t *p = stream; p < end; ) {
+        require(end - p >= 5 && p[1] > 0 && p[1] <= 1024, "Invalid page run");
+        uint32_t ranges = uint32_t(p[1]);
+        require(end - p >= 5 + 2 * int(ranges), "Short terrain command");
+        auto it = pages.find(p[0]);
+        require(it != pages.end(), "Missing page in terrain layer");
+        layerParsed.push_back({p, p[0], ranges, it->second.slab});
+        p += 5 + 2 * ranges;
+    }
+    if (layerParsed.empty()) return;
+
+    if (!ordered && layerParsed.size() > 1) {
+        layerSlabOrder.clear();
+        for (const auto &g : layerParsed) {
+            if (std::find(layerSlabOrder.begin(), layerSlabOrder.end(), g.slab) == layerSlabOrder.end())
+                layerSlabOrder.push_back(g.slab);
+        }
+        if (layerSlabOrder.size() > 1 && layerSlabOrder.size() < layerParsed.size()) {
+            layerGrouped.clear();
+            layerGrouped.reserve(layerParsed.size());
+            for (uint32_t s : layerSlabOrder) {
+                for (const auto &g : layerParsed) {
+                    if (g.slab == s) layerGrouped.push_back(g);
+                }
+            }
+            layerParsed.swap(layerGrouped);
+        }
+    }
+
     uint32_t maximum = std::min(8192u, properties.limits.maxDrawIndirectCount);
     Mesh shape;
     shape.mode = GL_QUADS;
@@ -607,24 +666,25 @@ void Renderer::layer(const int32_t *stream, int words) {
     flushEntityBatch();
     float model[16];
     readModelView(model);
-    while (stream < end) {
-        const int32_t *start = stream;
+
+    size_t pos = 0;
+    while (pos < layerParsed.size()) {
+        const size_t chunkStart = pos;
         uint32_t groups = 0, count = 0;
-        while (stream < end && groups < PARTS) {
-            require(end - stream >= 5 && stream[1] > 0 && stream[1] <= 1024, "Invalid page run");
-            uint32_t ranges = stream[1];
-            require(end - stream >= 5 + 2 * ranges, "Short terrain command");
-            if (count + ranges > maximum) break;
-            stream += 5 + 2 * ranges;
-            count += ranges;
+        while (pos < layerParsed.size() && groups < PARTS) {
+            if (count + layerParsed[pos].ranges > maximum) break;
+            count += layerParsed[pos].ranges;
             ++groups;
+            ++pos;
         }
         if (!background.empty()) {
             loadState();
-            if (!insideFarPlane(start, stream, model)) emitSky();
+            if (!insideFarPlane(layerParsed.data() + chunkStart, groups, model)) emitSky();
         }
-        bind(shape, true, terrainHeap.handle, 0, model, count);
-        if (!background.empty() && (deferred || still.probe)) terrainKey(start, stream, model);
+        VkBuffer firstSlab = terrainSlabs.slab(layerParsed[chunkStart].slab).handle.handle;
+        bind(shape, true, firstSlab, 0, model, count);
+        if (!background.empty() && (deferred || still.probe))
+            terrainKey(layerParsed.data() + chunkStart, groups, model);
         bool host = multiCommand && frame->multiUsed + count <= frame->multi.size();
         occlusion::View *view = nullptr;
         if (host && !target && !program && !skyPass() && fullView && cachedDyn.depthTest && !cachedDyn.depthBias &&
@@ -655,29 +715,56 @@ void Renderer::layer(const int32_t *stream, int words) {
         size_t offset = host ? 0 : reserve(size_t(count) * sizeof(VkDrawIndexedIndirectCommand));
         auto *commands = reinterpret_cast<VkDrawIndexedIndirectCommand *>(frame->stream.data + offset);
         auto *parts = frame->stream.data + packet.uniform + sizeof(Uniform);
+        uint32_t cmdPos = 0;
+        uint32_t runStart = 0;
+        uint32_t runSlab = layerParsed[chunkStart].slab;
+        auto flushIndirectRun = [&](uint32_t runEnd) {
+            uint32_t runCount = runEnd - runStart;
+            if (!runCount) return;
+            VkBuffer slabBuf = terrainSlabs.slab(runSlab).handle.handle;
+            if (slabBuf != boundBuffer || boundOffset != 0) {
+                packet.vertex = slabBuf;
+                packet.vertexOffset = 0;
+                boundBuffer = slabBuf;
+                boundOffset = 0;
+            }
+            packet.indirect = frame->stream.handle;
+            packet.indirectOffset = offset + size_t(runStart) * sizeof(VkDrawIndexedIndirectCommand);
+            issue(runCount);
+        };
         for (uint32_t index = 0; index < groups; ++index) {
-            auto it = pages.find(start[0]);
-            require(it != pages.end(), "Missing page in terrain layer");
-            const Page &page = it->second;
-            int ranges = start[1];
+            const auto &g = layerParsed[chunkStart + index];
+            const Page &page = pages.at(g.id);
             float origin[3], translation[4];
-            std::memcpy(origin, start + 2, sizeof(origin));
+            std::memcpy(origin, g.data + 2, sizeof(origin));
             for (int i = 0; i < 4; ++i)
                 translation[i] = model[i] * origin[0] + model[i + 4] * origin[1]
                         + model[i + 8] * origin[2] + model[i + 12];
             std::memcpy(parts + PART_BYTES * index + 16 * sizeof(float), translation, sizeof(translation));
-            start += 5;
-            for (int j = 0; j < ranges; ++j, start += 2) {
-                int first = start[0], quads = start[1];
+            if (!host && g.slab != runSlab) {
+                flushIndirectRun(cmdPos);
+                runStart = cmdPos;
+                runSlab = g.slab;
+            }
+            const int32_t *r = g.data + 5;
+            for (uint32_t j = 0; j < g.ranges; ++j, r += 2) {
+                int first = r[0], quads = r[1];
                 require(first >= 0 && quads > 0 && quads <= 16384 &&
                         (size_t(first) + quads) * terrainQuad() <= page.bytes, "Invalid layer range");
                 int32_t base = int32_t(page.offset / terrainStride()) + 4 * first;
                 if (host) frame->multi[frame->multiUsed++] = {0, uint32_t(quads * 6), base};
-                else *commands++ = {uint32_t(quads * 6), 1, 0, base, index};
+                else commands[cmdPos++] = {uint32_t(quads * 6), 1, 0, base, index};
             }
             if (host) {
+                VkBuffer slabBuf = terrainSlabs.slab(page.slab).handle.handle;
+                if (slabBuf != boundBuffer || boundOffset != 0) {
+                    packet.vertex = slabBuf;
+                    packet.vertexOffset = 0;
+                    boundBuffer = slabBuf;
+                    boundOffset = 0;
+                }
                 packet.multi = multiCommand;
-                packet.host = frame->multi.data() + (frame->multiUsed - ranges);
+                packet.host = frame->multi.data() + (frame->multiUsed - g.ranges);
                 if (view && frame->jobCount < frame->jobs.size() &&
                         std::abs(origin[0]) <= 1024 && std::abs(origin[1]) <= 1024 && std::abs(origin[2]) <= 1024) {
                     auto &job = frame->jobs[frame->jobCount++];
@@ -687,14 +774,10 @@ void Renderer::layer(const int32_t *stream, int words) {
                     std::memcpy(job.origin, origin, sizeof(origin));
                     packet.occlusion = &job;
                 }
-                issue(uint32_t(ranges), int(index));
+                issue(g.ranges, int(index));
             }
         }
-        if (!host) {
-            packet.indirect = frame->stream.handle;
-            packet.indirectOffset = offset;
-            issue(count);
-        }
+        if (!host) flushIndirectRun(cmdPos);
     }
 }
 

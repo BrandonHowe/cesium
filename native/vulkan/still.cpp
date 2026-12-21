@@ -9,7 +9,7 @@ void Renderer::releaseTerrain() {
     deferred = nullptr;
 }
 
-void Renderer::terrainKey(const int32_t *from, const int32_t *end, const float *model) {
+void Renderer::terrainKey(const LayerGroup *groups, uint32_t count, const float *model) {
     auto &s = still;
     if (s.probe) {
         s.probe = false;
@@ -29,8 +29,10 @@ void Renderer::terrainKey(const int32_t *from, const int32_t *end, const float *
         return;
     }
     // The model column is translated by the page origins in the stream.
-    // Record all shader data and the dynamic state carried by this packet.
+    // Record all shader data, slab/page revisions, and dynamic state.
     s.append(&worldSerial, sizeof(worldSerial));
+    uint64_t slabRev = terrainSlabs.revision();
+    s.append(&slabRev, sizeof(slabRev));
     s.append(&cachedKey, sizeof(cachedKey));
     s.append(&cachedDyn, sizeof(cachedDyn));
     s.append(&cachedData, sizeof(cachedData));
@@ -47,9 +49,16 @@ void Renderer::terrainKey(const int32_t *from, const int32_t *end, const float *
         s.append(&it->second.writeID, sizeof(uint64_t));
         s.append(&it->second.mode, sizeof(int));
     }
-    uint32_t length = uint32_t(end - from);
-    s.append(&length, sizeof(length));
-    s.append(from, sizeof(int32_t) * length);
+    s.append(&count, sizeof(count));
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &g = groups[i];
+        const Page &page = pages.at(g.id);
+        uint64_t slabGen = terrainSlabs.slab(page.slab).generation;
+        s.append(&slabGen, sizeof(slabGen));
+        s.append(&page.offset, sizeof(page.offset));
+        uint32_t words = 5u + 2u * g.ranges;
+        s.append(g.data, sizeof(int32_t) * words);
+    }
 }
 
 void Renderer::resolveTerrain() {
