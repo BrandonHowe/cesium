@@ -113,7 +113,7 @@ public final class Vulkan {
             // RenderItem switches the block atlas to blurred and back for each held item.
             if (Shadow.sameFilters(min, mag)) return;
             int id = Shadow.boundTexture();
-            if (canRing()) {
+            if (canRing() && !AUDIT) {
                 if (!Shadow.skipping()) {
                     GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, min);
                     GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, mag);
