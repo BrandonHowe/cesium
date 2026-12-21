@@ -1,6 +1,10 @@
 package terrain.vulkan;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
+import java.util.Arrays;
 import net.minecraft.client.renderer.entity.RenderPlayer;
 import net.minecraft.client.renderer.entity.RendererLivingEntity;
 import net.minecraft.entity.EntityLivingBase;
@@ -34,7 +38,8 @@ public final class Events {
 
     private static int idleMask;
     private static boolean latched;
-    private static long skipped, posted, auditChecks, playerSkipped, playerPosted;
+    private static long skipped, posted, auditChecks, playerSkipped, playerPosted, playerSpecialsCalled;
+    private static volatile MethodHandle[] playerSpecialsPost = new MethodHandle[0];
 
     static {
         int bus = -1;
@@ -143,15 +148,75 @@ public final class Events {
         return MinecraftForge.EVENT_BUS.post(new RenderLivingEvent.Specials.Pre(entity, renderer, x, y, z));
     }
 
+    /**
+     * Register a player-only callback invoked at the RenderLivingEvent.Specials.Post
+     * call site without registering a broad Forge listener, so Holograms.render can
+     * keep fast-pathing invisible armor stands.
+     */
+    public static synchronized boolean registerPlayerSpecialsPost(Object target, String methodName) {
+        if (target == null || methodName == null || methodName.isEmpty()) return false;
+        try {
+            MethodType type = MethodType.methodType(void.class, EntityPlayer.class,
+                    double.class, double.class, double.class);
+            MethodHandle handle = MethodHandles.publicLookup()
+                    .findVirtual(target.getClass(), methodName, type)
+                    .bindTo(target);
+            MethodHandle[] current = playerSpecialsPost;
+            MethodHandle[] next = Arrays.copyOf(current, current.length + 1);
+            next[current.length] = handle;
+            playerSpecialsPost = next;
+            return true;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return false;
+        }
+    }
+
+    static synchronized void clearPlayerSpecialsPostForTest() {
+        playerSpecialsPost = new MethodHandle[0];
+    }
+
+    static void invokePlayerSpecialsPostForTest(EntityPlayer player, double x, double y, double z) {
+        MethodHandle[] hooks = playerSpecialsPost;
+        for (int i = 0; i < hooks.length; ++i) {
+            try {
+                hooks[i].invokeExact(player, x, y, z);
+            } catch (Throwable t) {
+                if (t instanceof RuntimeException) throw (RuntimeException) t;
+                if (t instanceof Error) throw (Error) t;
+                throw new RuntimeException(t);
+            }
+        }
+    }
+
+    static void firePlayerSpecialsPost(Object entity, double x, double y, double z) {
+        MethodHandle[] hooks = playerSpecialsPost;
+        if (hooks.length == 0 || !(entity instanceof EntityPlayer)) return;
+        EntityPlayer player = (EntityPlayer) entity;
+        for (int i = 0; i < hooks.length; ++i) {
+            try {
+                hooks[i].invokeExact(player, x, y, z);
+                ++playerSpecialsCalled;
+            } catch (Throwable t) {
+                if (t instanceof RuntimeException) throw (RuntimeException) t;
+                if (t instanceof Error) throw (Error) t;
+                throw new RuntimeException(t);
+            }
+        }
+    }
+
     @SuppressWarnings({"rawtypes", "unchecked"})
     public static boolean postSpecialsPost(EntityLivingBase entity, RendererLivingEntity renderer,
                                            double x, double y, double z) {
+        boolean result;
         if (idle(SPECIALS_POST)) {
             ++skipped;
-            return false;
+            result = false;
+        } else {
+            ++posted;
+            result = MinecraftForge.EVENT_BUS.post(new RenderLivingEvent.Specials.Post(entity, renderer, x, y, z));
         }
-        ++posted;
-        return MinecraftForge.EVENT_BUS.post(new RenderLivingEvent.Specials.Post(entity, renderer, x, y, z));
+        firePlayerSpecialsPost(entity, x, y, z);
+        return result;
     }
 
     /**
@@ -182,10 +247,11 @@ public final class Events {
     static long playerSkipped() { return playerSkipped; }
 
     static void report() {
-        if (skipped + posted + auditChecks + playerSkipped + playerPosted != 0)
+        if (skipped + posted + auditChecks + playerSkipped + playerPosted + playerSpecialsCalled != 0)
             System.out.println("[Native Terrain] Forge events idle=" + skipped + " posted=" + posted
                     + " player idle=" + playerSkipped + " posted=" + playerPosted
+                    + (playerSpecialsCalled != 0 ? " playerSpecials=" + playerSpecialsCalled : "")
                     + (auditChecks != 0 ? " audited=" + auditChecks : ""));
-        skipped = posted = auditChecks = playerSkipped = playerPosted = 0;
+        skipped = posted = auditChecks = playerSkipped = playerPosted = playerSpecialsCalled = 0;
     }
 }

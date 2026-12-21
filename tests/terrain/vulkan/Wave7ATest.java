@@ -20,6 +20,7 @@ import net.minecraft.client.renderer.entity.RendererLivingEntity;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.item.EntityItem;
+import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.BlockPos;
@@ -455,11 +456,56 @@ public final class Wave7ATest implements Opcodes {
                 "ChunkProviderClient.unloadChunk missing SectionSearch.chunkChanged");
     }
 
+    public static final class DummyPlayerSpecials {
+        int calls;
+        EntityPlayer lastPlayer;
+        double lastX, lastY, lastZ;
+
+        public void onRenderPlayerSpecialsPost(EntityPlayer player, double x, double y, double z) {
+            ++calls;
+            lastPlayer = player;
+            lastX = x;
+            lastY = y;
+            lastZ = z;
+        }
+    }
+
+    private static void testPlayerSpecialsPostBridge() throws Exception {
+        Events.clearPlayerSpecialsPostForTest();
+        DummyPlayerSpecials receiver = new DummyPlayerSpecials();
+        try {
+            require(Events.registerPlayerSpecialsPost(receiver, "onRenderPlayerSpecialsPost"),
+                    "registerPlayerSpecialsPost should succeed");
+            require(!Events.registerPlayerSpecialsPost(receiver, "missingMethod"),
+                    "missing method should return false");
+            Events.beginFrame();
+            require(Events.allLivingIdle(),
+                    "player-only bridge must keep Events.allLivingIdle() == true for Holograms fast-path");
+
+            // Non-player objects and null must not trigger the player-only callback.
+            Events.firePlayerSpecialsPost(null, 1.0, 2.0, 3.0);
+            Events.firePlayerSpecialsPost(new Object(), 1.0, 2.0, 3.0);
+            Events.postSpecialsPost(null, null, 1.0, 2.0, 3.0);
+            ForgeCalls.specialsPost(null, null, null, 1.0, 2.0, 3.0);
+            require(receiver.calls == 0, "non-player entities must not invoke player-only callback");
+
+            // Verify bound MethodHandle invokes receiver cleanly with exact coordinates.
+            Events.invokePlayerSpecialsPostForTest(null, 4.5, 6.5, 8.5);
+            require(receiver.calls == 1 && receiver.lastPlayer == null
+                    && receiver.lastX == 4.5 && receiver.lastY == 6.5 && receiver.lastZ == 8.5,
+                    "bound MethodHandle must invoke player-only callback");
+        } finally {
+            Events.clearPlayerSpecialsPostForTest();
+            Events.resetLatch();
+        }
+    }
+
     public static void run() throws Exception {
         testEntityCullChunkCacheAndEmptyChunk();
         testForgeCallsDirectEvents();
+        testPlayerSpecialsPostBridge();
         testChunkEpochHooks();
-        System.out.println("PASS Wave 7A tests (EntityCull 64x64 cache & EmptyChunk short-circuit, ForgeCalls direct events, chunkEpoch hooks)");
+        System.out.println("PASS Wave 7A tests (EntityCull 64x64 cache & EmptyChunk short-circuit, ForgeCalls direct events, player-only Specials.Post bridge, chunkEpoch hooks)");
     }
 
     private Wave7ATest() {}

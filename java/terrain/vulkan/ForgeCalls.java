@@ -546,7 +546,15 @@ public final class ForgeCalls {
     public static boolean livingPre(Object constructor, Object[] args) { return post(Events.LIVING_PRE, constructor, args); }
     public static boolean livingPost(Object constructor, Object[] args) { return post(Events.LIVING_POST, constructor, args); }
     public static boolean specialsPre(Object constructor, Object[] args) { return post(Events.SPECIALS_PRE, constructor, args); }
-    public static boolean specialsPost(Object constructor, Object[] args) { return post(Events.SPECIALS_POST, constructor, args); }
+    public static boolean specialsPost(Object constructor, Object[] args) {
+        boolean result = post(Events.SPECIALS_POST, constructor, args);
+        if (args != null && args.length == 5 && args[0] != null
+                && args[2] instanceof Double && args[3] instanceof Double && args[4] instanceof Double) {
+            Events.firePlayerSpecialsPost(args[0], ((Double) args[2]).doubleValue(),
+                    ((Double) args[3]).doubleValue(), ((Double) args[4]).doubleValue());
+        }
+        return result;
+    }
 
     private static boolean post(int kind, Object constructor, Object entity, Object renderer, double x, double y,
                                 double z) {
@@ -578,7 +586,9 @@ public final class ForgeCalls {
 
     public static boolean specialsPost(Object constructor, Object entity, Object renderer, double x, double y,
                                        double z) {
-        return post(Events.SPECIALS_POST, constructor, entity, renderer, x, y, z);
+        boolean result = post(Events.SPECIALS_POST, constructor, entity, renderer, x, y, z);
+        Events.firePlayerSpecialsPost(entity, x, y, z);
+        return result;
     }
 
     static long directEventsCount() { return directEvents; }
