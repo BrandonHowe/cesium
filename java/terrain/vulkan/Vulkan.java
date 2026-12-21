@@ -137,7 +137,7 @@ public final class Vulkan {
     }
     private static native void filters(int id, int min, int mag, boolean audit);
     public static void samplerChanged() {
-        if (!active()) return;
+        if (!active() || Shadow.consumeTexParamNoOp()) return;
         CommandRing.flush();
         int id = Shadow.boundTexture();
         CommandRing.invalidatePlateTexture(id);

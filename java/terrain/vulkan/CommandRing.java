@@ -76,11 +76,17 @@ final class CommandRing {
     private static final int PLATE_SLOTS = 4096;
     private static final int PLATE_MASK = PLATE_SLOTS - 1;
     private static final int PLATE_PROBES = 16;
+    private static final int PLATE_TEX_CAP = 8;
     private static final int[] plateDim = new int[PLATE_SLOTS];
     private static final int[] plateBright = new int[PLATE_SLOTS];
     private static final int[] plateTex = new int[PLATE_SLOTS];
     private static final int[] plateHalfY = new int[PLATE_SLOTS];
+    private static final int[] plateTexIds = new int[PLATE_TEX_CAP];
+    private static final int[] plateTexRefs = new int[PLATE_TEX_CAP];
     private static int plateCount;
+    private static int plateTexCount;
+    private static boolean plateTexOverflow;
+    private static long plateTexScans;
 
     private CommandRing() {}
 
@@ -369,6 +375,53 @@ final class CommandRing {
 
     // ---- Warm plate tracking ----
 
+    private static void addPlateTex(int texId) {
+        if (texId == 0 || plateTexOverflow) return;
+        for (int i = 0; i < plateTexCount; ++i) {
+            if (plateTexIds[i] == texId) {
+                ++plateTexRefs[i];
+                return;
+            }
+        }
+        if (plateTexCount < PLATE_TEX_CAP) {
+            plateTexIds[plateTexCount] = texId;
+            plateTexRefs[plateTexCount] = 1;
+            ++plateTexCount;
+        } else {
+            plateTexOverflow = true;
+        }
+    }
+
+    private static void removePlateTex(int texId) {
+        if (texId == 0 || plateTexOverflow) return;
+        for (int i = 0; i < plateTexCount; ++i) {
+            if (plateTexIds[i] == texId) {
+                if (--plateTexRefs[i] <= 0) {
+                    --plateTexCount;
+                    plateTexIds[i] = plateTexIds[plateTexCount];
+                    plateTexRefs[i] = plateTexRefs[plateTexCount];
+                }
+                return;
+            }
+        }
+    }
+
+    private static boolean hasPlateTex(int texId) {
+        if (plateTexOverflow) return true;
+        for (int i = 0; i < plateTexCount; ++i) {
+            if (plateTexIds[i] == texId) return true;
+        }
+        return false;
+    }
+
+    private static void clearPlateTex() {
+        plateTexCount = 0;
+        plateTexOverflow = false;
+    }
+
+    static long plateTexScans() { return plateTexScans; }
+    static boolean plateTexOverflowed() { return plateTexOverflow; }
+
     private static int plateHash(int dim, int bright) {
         int h = (dim * 0x9e3779b9) ^ (bright * 0x85ebca6b);
         return (h ^ (h >>> 16)) & PLATE_MASK;
@@ -397,6 +450,11 @@ final class CommandRing {
             int s = (base + i) & PLATE_MASK;
             int d = plateDim[s];
             if (d == dim && plateBright[s] == bright) {
+                int oldTex = plateTex[s];
+                if (oldTex != texId) {
+                    removePlateTex(oldTex);
+                    addPlateTex(texId);
+                }
                 plateTex[s] = texId;
                 plateHalfY[s] = packed;
                 return;
@@ -408,12 +466,22 @@ final class CommandRing {
                 plateTex[dst] = texId;
                 plateHalfY[dst] = packed;
                 ++plateCount;
+                addPlateTex(texId);
                 return;
             }
             if (d == -1 && freeSlot < 0) freeSlot = s;
         }
         int dst = freeSlot >= 0 ? freeSlot : base;
-        if (plateDim[dst] == -1) ++plateCount;
+        if (plateDim[dst] == -1) {
+            ++plateCount;
+            addPlateTex(texId);
+        } else {
+            int oldTex = plateTex[dst];
+            if (oldTex != texId) {
+                removePlateTex(oldTex);
+                addPlateTex(texId);
+            }
+        }
         plateDim[dst] = dim;
         plateBright[dst] = bright;
         plateTex[dst] = texId;
@@ -425,11 +493,15 @@ final class CommandRing {
         for (int i = 0; i < PLATE_SLOTS; ++i) {
             int d = plateDim[i];
             if (d != 0 && d != -1 && (d == id || plateBright[i] == id)) {
+                removePlateTex(plateTex[i]);
                 plateDim[i] = -1;
                 --plateCount;
             }
         }
-        if (plateCount == 0) java.util.Arrays.fill(plateDim, 0);
+        if (plateCount == 0) {
+            java.util.Arrays.fill(plateDim, 0);
+            clearPlateTex();
+        }
     }
 
     static void invalidatePlateRange(int id, int count) {
@@ -440,26 +512,42 @@ final class CommandRing {
             if (d == 0 || d == -1) continue;
             int b = plateBright[i];
             if ((d >= id && d < end) || (b >= id && b < end)) {
+                removePlateTex(plateTex[i]);
                 plateDim[i] = -1;
                 --plateCount;
             }
         }
-        if (plateCount == 0) java.util.Arrays.fill(plateDim, 0);
+        if (plateCount == 0) {
+            java.util.Arrays.fill(plateDim, 0);
+            clearPlateTex();
+        }
     }
 
     static void invalidatePlateTexture(int texId) {
-        if (plateCount == 0 || texId == 0) return;
+        if (plateCount == 0 || texId == 0 || !hasPlateTex(texId)) return;
+        ++plateTexScans;
+        boolean rebuild = plateTexOverflow;
+        if (rebuild) clearPlateTex();
         for (int i = 0; i < PLATE_SLOTS; ++i) {
             int d = plateDim[i];
-            if (d != 0 && d != -1 && plateTex[i] == texId) {
+            if (d == 0 || d == -1) continue;
+            int t = plateTex[i];
+            if (t == texId) {
                 plateDim[i] = -1;
                 --plateCount;
+                if (!rebuild) removePlateTex(t);
+            } else if (rebuild) {
+                addPlateTex(t);
             }
         }
-        if (plateCount == 0) java.util.Arrays.fill(plateDim, 0);
+        if (plateCount == 0) {
+            java.util.Arrays.fill(plateDim, 0);
+            clearPlateTex();
+        }
     }
 
     static void clearPlates() {
+        clearPlateTex();
         if (plateCount == 0) return;
         java.util.Arrays.fill(plateDim, 0);
         plateCount = 0;

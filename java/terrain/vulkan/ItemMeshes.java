@@ -10,7 +10,9 @@ import java.util.IdentityHashMap;
 import javax.vecmath.Matrix4f;
 import net.minecraft.block.Block;
 import net.minecraft.client.model.ModelBiped;
+import net.minecraft.client.renderer.block.model.ItemCameraTransforms;
 import net.minecraft.client.renderer.block.model.ItemCameraTransforms.TransformType;
+import net.minecraft.client.renderer.block.model.ItemTransformVec3f;
 import net.minecraft.client.renderer.entity.RendererLivingEntity;
 import net.minecraft.client.renderer.entity.layers.LayerHeldItem;
 import net.minecraft.client.renderer.texture.ITextureObject;
@@ -45,14 +47,18 @@ public final class ItemMeshes {
     private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noItems");
     private static final boolean HELD_FAST = !Boolean.getBoolean("nativeterrain.noHeldItemFast");
     private static final boolean TRACE = Boolean.getBoolean("nativeterrain.traceItems");
-    private static final int MAX_MODELS = 256, MAX_VERTICES = 262144;
+    private static final int MAX_MODELS = 1024, MAX_VERTICES = 262144;
     private static final IdentityHashMap<IBakedModel, Entry> cache = new IdentityHashMap<>();
     private static final Entry SKIP = new Entry();
     private static final boolean VIEWS = !Boolean.getBoolean("nativeterrain.noItemViews");
     private static final IdentityHashMap<IBakedModel, View[]> views = new IdentityHashMap<>();
     private static final String FORGE_ITEM = "net.minecraftforge.client.model.ItemLayerModel$BakedItemModel";
+    private static final String FORGE_BAKED = "net.minecraftforge.client.model.ItemLayerModel$BakedModel";
     private static final ResourceLocation GLINT_TEX = new ResourceLocation("textures/misc/enchanted_item_glint.png");
     private static final MethodHandle HELD_LAYER_RENDERER;
+    private static final ItemTransformVec3f DEFAULT_TRANSFORM;
+    private static final Field TRANSFORM_SCALE;
+    private static final Field VEC3F_X, VEC3F_Y, VEC3F_Z;
     private static final ClassValue<Boolean> STOCK_ITEM_MODEL = new ClassValue<Boolean>() {
         @Override protected Boolean computeValue(Class<?> type) {
             return EntityLight.inherits(type, Item.class, "getModel");
@@ -70,9 +76,28 @@ public final class ItemMeshes {
             h = null;
         }
         HELD_LAYER_RENDERER = h;
+        ItemTransformVec3f dt = null;
+        Field ts = null, vx = null, vy = null, vz = null;
+        try {
+            dt = ItemTransformVec3f.field_178366_a;
+            ts = ItemTransformVec3f.class.getDeclaredField("field_178363_d");
+            ts.setAccessible(true);
+            Class<?> vec = ts.getType();
+            vx = vec.getField("x");
+            vy = vec.getField("y");
+            vz = vec.getField("z");
+        } catch (ReflectiveOperationException | NoClassDefFoundError | ExceptionInInitializerError | SecurityException ignored) {
+            dt = null;
+            ts = vx = vy = vz = null;
+        }
+        DEFAULT_TRANSFORM = dt;
+        TRANSFORM_SCALE = ts;
+        VEC3F_X = vx;
+        VEC3F_Y = vy;
+        VEC3F_Z = vz;
     }
 
-    private static final HeldEntry[] heldTable = new HeldEntry[512];
+    private static final HeldEntry[] heldTable = new HeldEntry[1024];
     private static int heldCount;
     private static TextureManager lastTexMgr;
     private static ITextureObject cachedBlocksTex;
@@ -82,22 +107,24 @@ public final class ItemMeshes {
     private static Slot current;
     private static int vertices, names, hits, misses;
 
-    private static final class HeldEntry {
+    static final class HeldEntry {
         final Item item;
         final int meta;
         final IBakedModel rawModel;
         final View view;
+        final ItemCameraTransforms cameraTransforms;
         final Entry entry;
         final boolean gui3d;
         final boolean blockRenderType2;
         final boolean translucentBlock;
 
-        HeldEntry(Item item, int meta, IBakedModel rawModel, View view, Entry entry,
-                  boolean gui3d, boolean blockRenderType2, boolean translucentBlock) {
+        HeldEntry(Item item, int meta, IBakedModel rawModel, View view, ItemCameraTransforms cameraTransforms,
+                  Entry entry, boolean gui3d, boolean blockRenderType2, boolean translucentBlock) {
             this.item = item;
             this.meta = meta;
             this.rawModel = rawModel;
             this.view = view;
+            this.cameraTransforms = cameraTransforms;
             this.entry = entry;
             this.gui3d = gui3d;
             this.blockRenderType2 = blockRenderType2;
@@ -184,7 +211,7 @@ public final class ItemMeshes {
         Class<?> type = model.getClass();
         if (type != SimpleBakedModel.class
                 && !FORGE_ITEM.equals(type.getName())
-                && !type.getName().equals("net.minecraftforge.client.model.ItemLayerModel$BakedModel")) return SKIP;
+                && !FORGE_BAKED.equals(type.getName())) return SKIP;
         Entry entry = new Entry();
         if (!entry.inspect(model.func_177550_a())) return SKIP;
         for (EnumFacing face : EnumFacing.values())
@@ -271,22 +298,101 @@ public final class ItemMeshes {
     }
 
     private static void putHeld(HeldEntry entry) {
-        if (heldCount >= 384) return;
+        if (heldCount >= 768) return;
         int mask = heldTable.length - 1, idx = heldSlot(entry.item, entry.meta);
         while (heldTable[idx] != null) idx = (idx + 1) & mask;
         heldTable[idx] = entry;
         ++heldCount;
     }
 
+    static boolean isNegativeScale(float sx, float sy, float sz) {
+        return (sx < 0.0F) ^ (sy < 0.0F) ^ (sz < 0.0F);
+    }
+
+    static boolean isNegativeScale(ItemTransformVec3f transform) {
+        if (transform == null || transform == DEFAULT_TRANSFORM) return false;
+        if (TRANSFORM_SCALE == null) return false;
+        try {
+            Object scale = TRANSFORM_SCALE.get(transform);
+            if (scale == null) return false;
+            return isNegativeScale(VEC3F_X.getFloat(scale), VEC3F_Y.getFloat(scale), VEC3F_Z.getFloat(scale));
+        } catch (ReflectiveOperationException | NoClassDefFoundError ignored) {
+            return true;
+        }
+    }
+
+    static HeldEntry resolveHeld(Item item, int meta, IBakedModel raw) {
+        if (raw == null || raw.func_177553_d()) {
+            HeldEntry skip = new HeldEntry(item, meta, null, null, null, SKIP, false, false, false);
+            putHeld(skip);
+            return skip;
+        }
+        Class<?> rawType = raw.getClass();
+        String rawName = rawType.getName();
+        boolean forgeItem = FORGE_ITEM.equals(rawName);
+        boolean simpleModel = rawType == SimpleBakedModel.class;
+        boolean forgeBaked = !simpleModel && FORGE_BAKED.equals(rawName);
+        if (!forgeItem && !simpleModel && !forgeBaked) {
+            HeldEntry skip = new HeldEntry(item, meta, null, null, null, SKIP, false, false, false);
+            putHeld(skip);
+            return skip;
+        }
+        View v = null;
+        ItemCameraTransforms applyTransforms = null;
+        IBakedModel meshModel;
+        if (forgeItem) {
+            if (!VIEWS) {
+                HeldEntry skip = new HeldEntry(item, meta, null, null, null, SKIP, false, false, false);
+                putHeld(skip);
+                return skip;
+            }
+            View[] byType = views.get(raw);
+            v = byType != null ? byType[TransformType.THIRD_PERSON.ordinal()] : null;
+            if (v == null || v.model == null) return null;
+            meshModel = v.model;
+        } else {
+            if (simpleModel) {
+                ItemCameraTransforms transforms = raw.func_177552_f();
+                ItemTransformVec3f third = transforms != null
+                        ? transforms.func_181688_b(TransformType.THIRD_PERSON) : DEFAULT_TRANSFORM;
+                if (isNegativeScale(third)) {
+                    HeldEntry skip = new HeldEntry(item, meta, null, null, null, SKIP, false, false, false);
+                    putHeld(skip);
+                    return skip;
+                }
+                if (transforms != null && third != null && third != DEFAULT_TRANSFORM) {
+                    applyTransforms = transforms;
+                }
+            }
+            meshModel = raw;
+        }
+        Entry e = cache.get(meshModel);
+        if (e == SKIP) {
+            HeldEntry skip = new HeldEntry(item, meta, null, null, null, SKIP, false, false, false);
+            putHeld(skip);
+            return skip;
+        }
+        if (e == null || e.solid.id == 0) return null;
+        boolean gui3d = raw.func_177556_c();
+        Block block = Block.func_149634_a(item);
+        boolean blockType2 = item instanceof ItemBlock && block != null && block.func_149645_b() == 2;
+        boolean translucent = block != null && block.func_180664_k() == EnumWorldBlockLayer.TRANSLUCENT;
+        HeldEntry h = new HeldEntry(item, meta, raw, v, applyTransforms, e, gui3d, blockType2, translucent);
+        putHeld(h);
+        return h;
+    }
+
+    static boolean isSkippedHeld(HeldEntry h) { return h != null && h.entry == SKIP; }
+
     /**
      * Direct fast-path for LayerHeldItem.doRenderLayer when the entity holds
-     * a cached ItemMeshes item with a cached THIRD_PERSON perspective view.
-     * Collapses four nested matrix pushes, three ItemModelMesher lookups, and
-     * redundant TextureManager lookups while preserving exact transforms,
-     * sneaking offset, block scale, and enchantment glint.
+     * a cached ItemMeshes item (Forge BakedItemModel, SimpleBakedModel, or
+     * ItemLayerModel$BakedModel). Collapses four nested matrix pushes, three
+     * ItemModelMesher lookups, and redundant TextureManager lookups while
+     * preserving exact transforms, sneaking offset, block scale, and glint.
      */
     public static boolean renderHeldItem(LayerHeldItem layer, EntityLivingBase entity) {
-        if (DISABLED || !HELD_FAST || !VIEWS || !Vulkan.active() || layer == null || entity == null
+        if (DISABLED || !HELD_FAST || !Vulkan.active() || layer == null || entity == null
                 || layer.getClass() != LayerHeldItem.class || HELD_LAYER_RENDERER == null) {
             return false;
         }
@@ -307,21 +413,8 @@ public final class ItemMeshes {
             Minecraft mc = Minecraft.func_71410_x();
             if (mc == null || mc.func_175599_af() == null) return false;
             IBakedModel raw = mc.func_175599_af().func_175037_a().func_178089_a(stack);
-            if (raw == null || raw.func_177553_d() || !FORGE_ITEM.equals(raw.getClass().getName())) {
-                putHeld(new HeldEntry(item, meta, null, null, SKIP, false, false, false));
-                return false;
-            }
-            View[] byType = views.get(raw);
-            View v = byType != null ? byType[TransformType.THIRD_PERSON.ordinal()] : null;
-            if (v == null || v.model == null) return false;
-            Entry e = cache.get(v.model);
-            if (e == null || e == SKIP || e.solid.id == 0) return false;
-            boolean gui3d = raw.func_177556_c();
-            Block block = Block.func_149634_a(item);
-            boolean blockType2 = item instanceof ItemBlock && block != null && block.func_149645_b() == 2;
-            boolean translucent = gui3d && block != null && block.func_180664_k() == EnumWorldBlockLayer.TRANSLUCENT;
-            h = new HeldEntry(item, meta, raw, v, e, gui3d, blockType2, translucent);
-            putHeld(h);
+            h = resolveHeld(item, meta, raw);
+            if (h == null) return false;
         }
         if (h.entry == SKIP) return false;
 
@@ -379,7 +472,7 @@ public final class ItemMeshes {
         if (Vulkan.crouched(entity)) {
             GlStateManager.func_179109_b(0.0F, 0.203125F, 0.0F);
         }
-        if (h.translucentBlock) {
+        if (h.gui3d && h.translucentBlock) {
             GlStateManager.func_179132_a(false);
         }
 
@@ -391,9 +484,13 @@ public final class ItemMeshes {
         GlStateManager.func_179092_a(516, 0.1F);
         GlStateManager.func_179147_l();
         GlStateManager.func_179120_a(770, 771, 1, 0);
-        if (h.view.matrix != null) {
-            Matrices.glMultMatrix(h.view.matrix);
-            Vulkan.matrixChanged();
+        if (h.view != null) {
+            if (h.view.matrix != null) {
+                Matrices.glMultMatrix(h.view.matrix);
+                Vulkan.matrixChanged();
+            }
+        } else if (h.cameraTransforms != null) {
+            h.cameraTransforms.func_181689_a(TransformType.THIRD_PERSON);
         }
         GlStateManager.func_179152_a(0.5F, 0.5F, 0.5F);
         GlStateManager.func_179109_b(-0.5F, -0.5F, -0.5F);

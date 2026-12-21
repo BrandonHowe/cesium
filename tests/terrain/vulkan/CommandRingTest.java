@@ -419,6 +419,134 @@ public final class CommandRingTest {
             require(CommandRing.isPlateWarm(dim, dim + 2, 7, 30 + (i & 31), (i & 1) == 0 ? 0 : -10),
                     "Dense plate " + i + " remains warm without collision");
         }
+
+        // O(1) plate texture guard: non-plate textures (lightmap, beacon beam, etc.) do ZERO full scans.
+        long scansBefore = CommandRing.plateTexScans();
+        CommandRing.invalidatePlateTexture(1);
+        CommandRing.invalidatePlateTexture(12);
+        CommandRing.invalidatePlateTexture(999);
+        same((int) scansBefore, (int) CommandRing.plateTexScans(), "Non-plate textures skip full scan");
+        require(CommandRing.isPlateWarm(0x40000000, 0x40000002, 7, 30, 0), "Font plate still warm");
+
+        // Present texture scans once, then subsequent invalidations of same tex do ZERO scans.
+        CommandRing.invalidatePlateTexture(7);
+        same((int) (scansBefore + 1), (int) CommandRing.plateTexScans(), "Present texture scanned once");
+        require(!CommandRing.isPlateWarm(0x40000000, 0x40000002, 7, 30, 0), "Font plate invalidated");
+        CommandRing.invalidatePlateTexture(7);
+        same((int) (scansBefore + 1), (int) CommandRing.plateTexScans(), "Already-cleared texture skips scan");
+
+        // Texture overwrite on existing (dim, bright) updates refcounts cleanly.
+        CommandRing.clearPlates();
+        CommandRing.markPlateWarm(100, 101, 41, 20, 0);
+        CommandRing.markPlateWarm(100, 101, 42, 20, 0);
+        long s2 = CommandRing.plateTexScans();
+        CommandRing.invalidatePlateTexture(41);
+        same((int) s2, (int) CommandRing.plateTexScans(), "Replaced texture no longer triggers scan");
+        CommandRing.invalidatePlateTexture(42);
+        same((int) (s2 + 1), (int) CommandRing.plateTexScans(), "New texture triggers scan and removes plate");
+        require(!CommandRing.isPlateWarm(100, 101, 42, 20, 0), "Updated plate invalidated");
+
+        // invalidatePlateList and invalidatePlateRange decrement texture refcounts cleanly.
+        CommandRing.clearPlates();
+        CommandRing.markPlateWarm(200, 201, 51, 10, 0);
+        CommandRing.markPlateWarm(210, 211, 52, 10, 0);
+        CommandRing.invalidatePlateList(200);
+        long s3 = CommandRing.plateTexScans();
+        CommandRing.invalidatePlateTexture(51);
+        same((int) s3, (int) CommandRing.plateTexScans(), "List-invalidated texture skips scan");
+        CommandRing.invalidatePlateRange(210, 2);
+        CommandRing.invalidatePlateTexture(52);
+        same((int) s3, (int) CommandRing.plateTexScans(), "Range-invalidated texture skips scan");
+
+        // Overflow (>8 distinct textures) falls back safely with zero false negatives, then self-heals.
+        CommandRing.clearPlates();
+        for (int t = 1; t <= 10; ++t) {
+            CommandRing.markPlateWarm(1000 + t * 2, 1001 + t * 2, 100 + t, 25, 0);
+        }
+        require(CommandRing.plateTexOverflowed(), "10 distinct textures set overflow flag");
+        CommandRing.invalidatePlateTexture(101);
+        require(!CommandRing.isPlateWarm(1002, 1003, 101, 25, 0), "Overflow invalidation removed tex 101");
+        require(CommandRing.plateTexOverflowed(), "9 remaining textures still overflowed");
+        CommandRing.invalidatePlateTexture(102);
+        require(!CommandRing.isPlateWarm(1004, 1005, 102, 25, 0), "Overflow invalidation removed tex 102");
+        require(!CommandRing.plateTexOverflowed(), "8 remaining textures self-healed out of overflow");
+        long s4 = CommandRing.plateTexScans();
+        CommandRing.invalidatePlateTexture(9999);
+        same((int) s4, (int) CommandRing.plateTexScans(), "Self-healed table rejects non-plate texture in O(1)");
+        for (int t = 3; t <= 10; ++t) {
+            require(CommandRing.isPlateWarm(1000 + t * 2, 1001 + t * 2, 100 + t, 25, 0),
+                    "Surviving plate for tex " + (100 + t) + " remains warm");
+        }
+
+        // Probe-limit eviction (17 keys hashing to bucket 0): evicted slot's tex refcount is decremented cleanly.
+        CommandRing.clearPlates();
+        int[] bucket0Dims = new int[18];
+        int found = 0;
+        for (int dim = 1; found < bucket0Dims.length; ++dim) {
+            int bright = dim + 1;
+            int h = (dim * 0x9e3779b9) ^ (bright * 0x85ebca6b);
+            if (((h ^ (h >>> 16)) & 4095) == 0) bucket0Dims[found++] = dim;
+        }
+        // First slot at bucket 0 uses unique tex 700; next 15 fill probe window with tex 701; 17th evicts slot 0!
+        CommandRing.markPlateWarm(bucket0Dims[0], bucket0Dims[0] + 1, 700, 16, 0);
+        for (int i = 1; i < 16; ++i) {
+            CommandRing.markPlateWarm(bucket0Dims[i], bucket0Dims[i] + 1, 701, 16, 0);
+        }
+        CommandRing.markPlateWarm(bucket0Dims[16], bucket0Dims[16] + 1, 702, 16, 0);
+        require(!CommandRing.isPlateWarm(bucket0Dims[0], bucket0Dims[0] + 1, 700, 16, 0),
+                "17th colliding key evicted base slot");
+        require(CommandRing.isPlateWarm(bucket0Dims[16], bucket0Dims[16] + 1, 702, 16, 0),
+                "Evicting key is warm");
+        long s5 = CommandRing.plateTexScans();
+        CommandRing.invalidatePlateTexture(700);
+        same((int) s5, (int) CommandRing.plateTexScans(), "Evicted texture 700 no longer triggers scan");
+        CommandRing.invalidatePlateTexture(702);
+        same((int) (s5 + 1), (int) CommandRing.plateTexScans(), "Replacement texture 702 triggers scan");
+        require(!CommandRing.isPlateWarm(bucket0Dims[16], bucket0Dims[16] + 1, 702, 16, 0),
+                "Replacement texture 702 invalidated");
+    }
+
+    private static void testTexParamDedupeAvoidsRingFlush() {
+        Shadow.headless();
+        RecordingSink sink = new RecordingSink();
+        CommandRing.startTest(sink, 64 * 1024);
+        try {
+            Matrices.glActiveTexture(0x84c1);
+            Shadow.glBindTexture(0x0de1, 77);
+            CommandRing.enqueuePlay(1);
+            same(0, sink.flushes, "Buffered play before first glTexParameteri");
+
+            // First enableLightmap pass: each unknown parameter flushes ring and records cached value.
+            Shadow.glTexParameteri(0x0de1, 0x2801, 0x2601); // MIN_FILTER = LINEAR
+            require(!Shadow.consumeTexParamNoOp(), "First MIN_FILTER is not no-op");
+            same(1, sink.flushes, "First MIN_FILTER flushed ring");
+            Shadow.glTexParameteri(0x0de1, 0x2800, 0x2601); // MAG_FILTER = LINEAR
+            require(!Shadow.consumeTexParamNoOp(), "First MAG_FILTER is not no-op");
+            Shadow.glTexParameteri(0x0de1, 0x2802, 0x2900); // WRAP_S = CLAMP
+            require(!Shadow.consumeTexParamNoOp(), "First WRAP_S is not no-op");
+            Shadow.glTexParameteri(0x0de1, 0x2803, 0x2900); // WRAP_T = CLAMP
+            require(!Shadow.consumeTexParamNoOp(), "First WRAP_T is not no-op");
+
+            // Buffer a draw, then repeat all four identical enableLightmap calls: ZERO flushes!
+            CommandRing.enqueuePlay(2);
+            int flushesBefore = sink.flushes;
+            Shadow.glTexParameteri(0x0de1, 0x2801, 0x2601);
+            require(Shadow.consumeTexParamNoOp(), "Repeated MIN_FILTER is no-op");
+            Shadow.glTexParameteri(0x0de1, 0x2800, 0x2601);
+            require(Shadow.consumeTexParamNoOp(), "Repeated MAG_FILTER is no-op");
+            Shadow.glTexParameteri(0x0de1, 0x2802, 0x2900);
+            require(Shadow.consumeTexParamNoOp(), "Repeated WRAP_S is no-op");
+            Shadow.glTexParameteri(0x0de1, 0x2803, 0x2900);
+            require(Shadow.consumeTexParamNoOp(), "Repeated WRAP_T is no-op");
+            same(flushesBefore, sink.flushes, "Repeated glTexParameteri calls must not flush CommandRing");
+
+            // Changing MIN_FILTER to NEAREST DOES flush CommandRing.
+            Shadow.glTexParameteri(0x0de1, 0x2801, 0x2600);
+            require(!Shadow.consumeTexParamNoOp(), "Changed MIN_FILTER is not no-op");
+            same(flushesBefore + 1, sink.flushes, "Changed MIN_FILTER flushed CommandRing");
+        } finally {
+            CommandRing.stopTest();
+        }
     }
 
     public static void main(String[] args) {
@@ -427,6 +555,7 @@ public final class CommandRingTest {
         testAllStateGroupsAndOpcodes();
         testOverflowAndOrdering();
         testWarmPlates();
+        testTexParamDedupeAvoidsRingFlush();
         System.out.println("CommandRingTest: " + checks + " checks passed");
     }
 }

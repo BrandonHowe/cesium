@@ -119,6 +119,7 @@ public final class Shadow {
     private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noShadowState");
     private static final boolean SKIP_GL = Boolean.parseBoolean(System.getProperty("nativeterrain.skipGL", "true"));
     private static final boolean VERIFY_ALWAYS = Boolean.getBoolean("nativeterrain.shadowVerify");
+    private static final boolean SAMPLER_DEDUPE = !Boolean.getBoolean("nativeterrain.noSamplerDedupe");
 
     private static final ByteBuffer state = ByteBuffer.allocateDirect(STATE_BYTES).order(ByteOrder.nativeOrder());
 
@@ -165,7 +166,8 @@ public final class Shadow {
     static int boundTex(int unit) { return bound[unit]; }
     static void ensureCurrent() { if ((valid & VALID_CURRENT) != VALID_CURRENT) pullCurrent(); }
 
-    private static long verifies, mismatches, servedReads, filterDedupes, filterChecks, pulls, syncs;
+    private static long verifies, mismatches, servedReads, filterDedupes, filterChecks, samplerDedupes, samplerChecks,
+            pulls, syncs;
 
     private Shadow() {}
 
@@ -216,7 +218,9 @@ public final class Shadow {
         attribDepth = 0;
         filters = new int[0];
         glFilters = new int[0];
+        wraps = new int[0];
         filtersDeferred = false;
+        lastTexParamNoOp = false;
         tainted.clear();
         compiling = immediate = false;
         flushedMode = flushedUnit = -1;
@@ -276,16 +280,18 @@ public final class Shadow {
         valid &= ~VALID_LIVE;
         state.putInt(VALID, valid);
         skip = live = verify = headless = false;
+        lastTexParamNoOp = false;
         stopped = true;
         thread = null;
     }
 
     static void report() {
-        if (verifies + servedReads + filterDedupes + pulls + syncs == 0) return;
+        if (verifies + servedReads + filterDedupes + samplerDedupes + pulls + syncs == 0) return;
         System.out.println("[Native Terrain] shadow state verifies=" + verifies + " mismatches=" + mismatches
                 + " matrix error="
                 + Matrices.worst + " served reads=" + servedReads + " filter dedupes=" + filterDedupes
-                + " filter checks=" + filterChecks + " pulls=" + pulls + " syncs=" + syncs);
+                + " filter checks=" + filterChecks + " sampler dedupes=" + samplerDedupes
+                + " sampler checks=" + samplerChecks + " pulls=" + pulls + " syncs=" + syncs);
     }
 
     /** For tests: no OpenGL at all, starting from the initial state. */
@@ -964,6 +970,7 @@ public final class Shadow {
     }
 
     public static void glBindTexture(int target, int id) {
+        lastTexParamNoOp = false;
         if (off()) {
             GL11.glBindTexture(target, id);
             return;
@@ -993,6 +1000,8 @@ public final class Shadow {
         }
         if (id >= 0 && id < filters.length) filters[id] = 0;
         if (id >= 0 && id < glFilters.length) glFilters[id] = 0;
+        if (id >= 0 && id < wraps.length) wraps[id] = 0;
+        lastTexParamNoOp = false;
     }
 
     /** OpenGL unbinds a deleted texture from every unit of the current context. */
@@ -1007,16 +1016,64 @@ public final class Shadow {
         if (!headless) GL11.glDeleteTextures(ids);
     }
 
-    // Minification and magnification filters last given to setFilters, by
-    // texture name. Zero means unknown.
-    private static int[] filters = new int[0], glFilters = new int[0];
+    // Minification and magnification filters (min << 16 | mag) and wrap modes
+    // (wrapS << 16 | wrapT), by texture name. Zero in a 16-bit half means unknown.
+    private static int[] filters = new int[0], glFilters = new int[0], wraps = new int[0];
     private static boolean filtersDeferred;
+    private static boolean lastTexParamNoOp;
     private static final int MAX_FILTERED = 1 << 20;
 
     private static int filteredTexture() {
         int unit = Matrices.unit;
         return live() && unit >= 0 && unit < Matrices.UNITS ? bound[unit] : 0;
     }
+
+    private static boolean validTexParam(int name, int value) {
+        switch (name) {
+            case 0x2800: // GL_TEXTURE_MAG_FILTER
+                return value == 0x2600 || value == 0x2601;
+            case 0x2801: // GL_TEXTURE_MIN_FILTER
+                return value == 0x2600 || value == 0x2601 || (value >= 0x2700 && value <= 0x2703);
+            case 0x2802: // GL_TEXTURE_WRAP_S
+            case 0x2803: // GL_TEXTURE_WRAP_T
+                return value == 0x2900 || value == 0x2901 || value == 0x812d || value == 0x812f || value == 0x8370;
+            default:
+                return false;
+        }
+    }
+
+    private static int cachedTexParam(int id, int name) {
+        switch (name) {
+            case 0x2800: return id < filters.length ? (filters[id] & 0xFFFF) : 0;
+            case 0x2801: return id < filters.length ? (filters[id] >>> 16) : 0;
+            case 0x2802: return id < wraps.length ? (wraps[id] >>> 16) : 0;
+            case 0x2803: return id < wraps.length ? (wraps[id] & 0xFFFF) : 0;
+            default: return 0;
+        }
+    }
+
+    private static void recordTexParam(int id, int name, int value) {
+        if (name == 0x2800 || name == 0x2801) {
+            if (id >= filters.length) filters = java.util.Arrays.copyOf(filters, Math.max(id + 1, filters.length * 2));
+            if (id >= glFilters.length) glFilters = java.util.Arrays.copyOf(glFilters, filters.length);
+            int cur = filters[id];
+            int next = name == 0x2801 ? ((value << 16) | (cur & 0xFFFF)) : ((cur & 0xFFFF0000) | value);
+            filters[id] = next;
+            glFilters[id] = next;
+        } else {
+            if (id >= wraps.length) wraps = java.util.Arrays.copyOf(wraps, Math.max(id + 1, wraps.length * 2));
+            int cur = wraps[id];
+            wraps[id] = name == 0x2802 ? ((value << 16) | (cur & 0xFFFF)) : ((cur & 0xFFFF0000) | value);
+        }
+    }
+
+    static boolean consumeTexParamNoOp() {
+        boolean v = lastTexParamNoOp;
+        lastTexParamNoOp = false;
+        return v;
+    }
+
+    static long samplerDedupes() { return samplerDedupes; }
 
     /** The bound texture already has exactly these filters, by this class's own record. */
     static boolean sameFilters(int min, int mag) {
@@ -1037,6 +1094,7 @@ public final class Shadow {
     static void filtersSet(int min, int mag) { filtersSet(min, mag, true); }
 
     static void filtersSet(int min, int mag, boolean glSynced) {
+        lastTexParamNoOp = false;
         int id = filteredTexture();
         if (id <= 0 || id >= MAX_FILTERED) return;
         if (id >= filters.length) filters = java.util.Arrays.copyOf(filters, Math.max(id + 1, filters.length * 2));
@@ -1056,25 +1114,52 @@ public final class Shadow {
         if (unit < 0 || unit >= Matrices.UNITS) {
             java.util.Arrays.fill(filters, 0);
             java.util.Arrays.fill(glFilters, 0);
+            java.util.Arrays.fill(wraps, 0);
             filtersDeferred = false;
         } else {
             int id = bound[unit];
             if (id > 0 && id < filters.length) filters[id] = 0;
             if (id > 0 && id < glFilters.length) glFilters[id] = 0;
+            if (id > 0 && id < wraps.length) wraps[id] = 0;
         }
     }
 
-    // Sampler state stays in OpenGL. Only the record above is affected.
+    // Sampler state stays in OpenGL; cache MIN/MAG/WRAP_S/WRAP_T to skip no-op calls.
     public static void glTexParameteri(int target, int name, int value) {
+        lastTexParamNoOp = false;
         if (!off()) {
+            int id = target == 0x0de1 ? filteredTexture() : 0;
+            boolean tracked = SAMPLER_DEDUPE && id > 0 && id < MAX_FILTERED && validTexParam(name, value);
+            if (tracked && cachedTexParam(id, name) == value) {
+                if (verify || Vulkan.audit()) {
+                    if (!headless) {
+                        if (skip) syncTextureToGL();
+                        int real = GL11.glGetTexParameteri(0x0de1, name);
+                        if (real != value)
+                            throw new AssertionError("Shadow texParam 0x" + Integer.toHexString(name)
+                                    + " of texture " + id + " " + value + " != " + real);
+                        ++samplerChecks;
+                    }
+                }
+                if (!Vulkan.audit()) {
+                    ++samplerDedupes;
+                    lastTexParamNoOp = true;
+                    return;
+                }
+            }
             CommandRing.flush();
             syncTextureToGL();
-            filtersChanged(target);
+            if (tracked) {
+                recordTexParam(id, name, value);
+            } else {
+                filtersChanged(target);
+            }
         }
         if (!headless) GL11.glTexParameteri(target, name, value);
     }
 
     public static void glTexParameterf(int target, int name, float value) {
+        lastTexParamNoOp = false;
         if (!off()) {
             CommandRing.flush();
             syncTextureToGL();
@@ -1084,6 +1169,7 @@ public final class Shadow {
     }
 
     public static void glTexParameter(int target, int name, FloatBuffer values) {
+        lastTexParamNoOp = false;
         if (!off()) {
             CommandRing.flush();
             syncTextureToGL();
@@ -1093,6 +1179,7 @@ public final class Shadow {
     }
 
     public static void glTexParameter(int target, int name, IntBuffer values) {
+        lastTexParamNoOp = false;
         if (!off()) {
             CommandRing.flush();
             syncTextureToGL();
@@ -1208,7 +1295,9 @@ public final class Shadow {
             Matrices.unit = attribInts[at + 5];
             java.util.Arrays.fill(filters, 0); // The bound textures get their old parameters back.
             java.util.Arrays.fill(glFilters, 0);
+            java.util.Arrays.fill(wraps, 0);
             filtersDeferred = false;
+            lastTexParamNoOp = false;
         }
         if ((mask & ENABLE_BIT) != 0) bits = -1;
         enable = (enable & ~bits) | (saved & bits);
@@ -1499,12 +1588,13 @@ public final class Shadow {
         if (filtersDeferred) {
             if (glFilters.length < filters.length) glFilters = java.util.Arrays.copyOf(glFilters, filters.length);
             for (int id = 1; id < filters.length; ++id) {
-                int packed = filters[id];
-                if (packed == 0 || glFilters[id] == packed) continue;
+                int packed = filters[id], glPacked = glFilters[id];
+                if (packed == 0 || glPacked == packed) continue;
+                int min = packed >>> 16, mag = packed & 0xFFFF;
                 if (Matrices.glUnit != 0) GL13.glActiveTexture(0x84c0 + (Matrices.glUnit = 0));
                 if (glBound[0] != id) GL11.glBindTexture(0x0de1, glBound[0] = id);
-                GL11.glTexParameteri(0x0de1, 0x2801, packed >>> 16);
-                GL11.glTexParameteri(0x0de1, 0x2800, packed & 0xFFFF);
+                if (min != 0 && min != (glPacked >>> 16)) GL11.glTexParameteri(0x0de1, 0x2801, min);
+                if (mag != 0 && mag != (glPacked & 0xFFFF)) GL11.glTexParameteri(0x0de1, 0x2800, mag);
                 glFilters[id] = packed;
             }
             filtersDeferred = false;
@@ -1529,8 +1619,10 @@ public final class Shadow {
             if (id > 0 && id < filters.length && filters[id] != 0
                     && (id >= glFilters.length || glFilters[id] != filters[id])) {
                 int packed = filters[id];
-                GL11.glTexParameteri(0x0de1, 0x2801, packed >>> 16);
-                GL11.glTexParameteri(0x0de1, 0x2800, packed & 0xFFFF);
+                int glPacked = id < glFilters.length ? glFilters[id] : 0;
+                int min = packed >>> 16, mag = packed & 0xFFFF;
+                if (min != 0 && min != (glPacked >>> 16)) GL11.glTexParameteri(0x0de1, 0x2801, min);
+                if (mag != 0 && mag != (glPacked & 0xFFFF)) GL11.glTexParameteri(0x0de1, 0x2800, mag);
                 if (id >= glFilters.length) glFilters = java.util.Arrays.copyOf(glFilters, filters.length);
                 glFilters[id] = packed;
             }
@@ -1659,7 +1751,9 @@ public final class Shadow {
         ringDirty = R_ALL;
         java.util.Arrays.fill(filters, 0);
         java.util.Arrays.fill(glFilters, 0);
+        java.util.Arrays.fill(wraps, 0);
         filtersDeferred = false;
+        lastTexParamNoOp = false;
         int limit = integer(0x0d35), depth = integer(0x0bb0);
         if (limit > 0) {
             attribLimit = limit;

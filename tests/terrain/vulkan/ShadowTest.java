@@ -866,6 +866,110 @@ public final class ShadowTest implements Opcodes {
         require(!Shadow.sameFilters(0x2601, 0x2600), "texture zero is never deduplicated");
     }
 
+    private static void samplerDedupe() {
+        Shadow.headless();
+        Shadow.glBindTexture(0x0de1, 12);
+        long dedupes = Shadow.samplerDedupes();
+
+        // First set of all 4 tracked parameters records them without skipping.
+        Shadow.glTexParameteri(0x0de1, 0x2801, 0x2601); // MIN = LINEAR
+        require(!Shadow.consumeTexParamNoOp(), "first MIN_FILTER");
+        Shadow.glTexParameteri(0x0de1, 0x2800, 0x2601); // MAG = LINEAR
+        require(!Shadow.consumeTexParamNoOp(), "first MAG_FILTER");
+        Shadow.glTexParameteri(0x0de1, 0x2802, 0x2900); // WRAP_S = CLAMP
+        require(!Shadow.consumeTexParamNoOp(), "first WRAP_S");
+        Shadow.glTexParameteri(0x0de1, 0x2803, 0x2900); // WRAP_T = CLAMP
+        require(!Shadow.consumeTexParamNoOp(), "first WRAP_T");
+        require(Shadow.sameFilters(0x2601, 0x2601), "glTexParameteri populated filters[]");
+
+        // Exact repeat of all 4 (like EntityRenderer.enableLightmap) dedupes every call.
+        Shadow.glTexParameteri(0x0de1, 0x2801, 0x2601);
+        require(Shadow.consumeTexParamNoOp(), "repeat MIN_FILTER deduped");
+        Shadow.glTexParameteri(0x0de1, 0x2800, 0x2601);
+        require(Shadow.consumeTexParamNoOp(), "repeat MAG_FILTER deduped");
+        Shadow.glTexParameteri(0x0de1, 0x2802, 0x2900);
+        require(Shadow.consumeTexParamNoOp(), "repeat WRAP_S deduped");
+        Shadow.glTexParameteri(0x0de1, 0x2803, 0x2900);
+        require(Shadow.consumeTexParamNoOp(), "repeat WRAP_T deduped");
+        same((int) (dedupes + 4), (int) Shadow.samplerDedupes(), "4 sampler dedupes counted");
+
+        // consumeTexParamNoOp resets the flag on read.
+        require(!Shadow.consumeTexParamNoOp(), "consume resets no-op flag");
+
+        // Per-texture isolation: binding another texture does not hit tex 12's cache.
+        Shadow.glBindTexture(0x0de1, 13);
+        Shadow.glTexParameteri(0x0de1, 0x2802, 0x2900);
+        require(!Shadow.consumeTexParamNoOp(), "tex 13 WRAP_S initially unknown");
+        Shadow.glTexParameteri(0x0de1, 0x2802, 0x2900);
+        require(Shadow.consumeTexParamNoOp(), "tex 13 WRAP_S repeat deduped");
+
+        // Back to tex 12 on unit 1: still cached.
+        Matrices.glActiveTexture(TEXTURE1);
+        Shadow.glBindTexture(0x0de1, 12);
+        Shadow.glTexParameteri(0x0de1, 0x2803, 0x2900);
+        require(Shadow.consumeTexParamNoOp(), "tex 12 WRAP_T still cached on unit 1");
+        Matrices.glActiveTexture(TEXTURE0);
+
+        // Changing WRAP_S updates only WRAP_S, leaving MIN/MAG/WRAP_T cached.
+        Shadow.glBindTexture(0x0de1, 12);
+        Shadow.glTexParameteri(0x0de1, 0x2802, 0x812f); // CLAMP_TO_EDGE
+        require(!Shadow.consumeTexParamNoOp(), "changed WRAP_S not deduped");
+        Shadow.glTexParameteri(0x0de1, 0x2802, 0x812f);
+        require(Shadow.consumeTexParamNoOp(), "repeat CLAMP_TO_EDGE deduped");
+        Shadow.glTexParameteri(0x0de1, 0x2801, 0x2601);
+        require(Shadow.consumeTexParamNoOp(), "MIN_FILTER survived WRAP_S change");
+
+        // glDeleteTextures(int) invalidates all cached params for that ID.
+        Shadow.glDeleteTextures(12);
+        Shadow.glBindTexture(0x0de1, 12);
+        Shadow.glTexParameteri(0x0de1, 0x2801, 0x2601);
+        require(!Shadow.consumeTexParamNoOp(), "deleted tex 12 MIN_FILTER invalidated");
+        Shadow.glTexParameteri(0x0de1, 0x2802, 0x812f);
+        require(!Shadow.consumeTexParamNoOp(), "deleted tex 12 WRAP_S invalidated");
+
+        // glDeleteTextures(IntBuffer) invalidates cached params.
+        IntBuffer del = ByteBuffer.allocateDirect(8).order(ByteOrder.nativeOrder()).asIntBuffer();
+        del.put(13).put(12).flip();
+        Shadow.glDeleteTextures(del);
+        Shadow.glBindTexture(0x0de1, 13);
+        Shadow.glTexParameteri(0x0de1, 0x2802, 0x2900);
+        require(!Shadow.consumeTexParamNoOp(), "IntBuffer-deleted tex 13 WRAP_S invalidated");
+
+        // glPopAttrib(GL_TEXTURE_BIT) invalidates cached wraps and filters.
+        Shadow.glPushAttrib(0x40000);
+        Shadow.glTexParameteri(0x0de1, 0x2802, 0x2900);
+        require(Shadow.consumeTexParamNoOp(), "cached before pop");
+        Shadow.glPopAttrib();
+        Shadow.glTexParameteri(0x0de1, 0x2802, 0x2900);
+        require(!Shadow.consumeTexParamNoOp(), "glPopAttrib(TEXTURE_BIT) invalidated WRAP_S");
+
+        // Invalid enum value, unknown pname, non-2D target, and texture 0 are never deduplicated.
+        Shadow.glTexParameteri(0x0de1, 0x2801, 12345);
+        require(!Shadow.consumeTexParamNoOp(), "invalid enum not deduped 1");
+        Shadow.glTexParameteri(0x0de1, 0x2801, 12345);
+        require(!Shadow.consumeTexParamNoOp(), "invalid enum never cached");
+        Shadow.glTexParameteri(0x0de1, 0x813d, 4); // GL_TEXTURE_MAX_LEVEL
+        require(!Shadow.consumeTexParamNoOp(), "untracked pname not deduped");
+        Shadow.glTexParameteri(0x8513, 0x2801, 0x2601); // cube map
+        require(!Shadow.consumeTexParamNoOp(), "non-2D target not deduped");
+        Shadow.glBindTexture(0x0de1, 0);
+        Shadow.glTexParameteri(0x0de1, 0x2801, 0x2601);
+        Shadow.glTexParameteri(0x0de1, 0x2801, 0x2601);
+        require(!Shadow.consumeTexParamNoOp(), "texture 0 never deduped");
+
+        // Deferred setFilters coordinates cleanly with glTexParameteri.
+        Shadow.glBindTexture(0x0de1, 20);
+        Shadow.filtersSet(0x2601, 0x2601, false);
+        Shadow.glTexParameteri(0x0de1, 0x2801, 0x2601);
+        require(Shadow.consumeTexParamNoOp(), "deferred setFilters MIN dedupes matching glTexParameteri");
+        Shadow.glTexParameteri(0x0de1, 0x2800, 0x2601);
+        require(Shadow.consumeTexParamNoOp(), "deferred setFilters MAG dedupes matching glTexParameteri");
+        Shadow.glTexParameteri(0x0de1, 0x2801, 0x2600);
+        require(!Shadow.consumeTexParamNoOp(), "glTexParameteri overriding deferred MIN is not no-op");
+        require(!Shadow.sameFilters(0x2601, 0x2601), "overridden MIN no longer matches old filters");
+        require(Shadow.sameFilters(0x2600, 0x2601), "overridden MIN updated filters[]");
+    }
+
     private static void attributes() {
         Shadow.headless();
         ByteBuffer state = block();
@@ -1421,6 +1525,7 @@ public final class ShadowTest implements Opcodes {
         replay();
         packing();
         filters();
+        samplerDedupe();
         attributes();
         scanFilter();
         redirection();
