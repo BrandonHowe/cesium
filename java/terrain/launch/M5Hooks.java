@@ -326,5 +326,88 @@ final class M5Hooks implements Opcodes {
                         new MethodInsnNode(INVOKESTATIC, API, "finish", "()V", false));
             }
         }
+        if (!Boolean.getBoolean("nativeterrain.noM5Reposition")
+                && !Boolean.getBoolean("nativeterrain.noPositionCache")) {
+            patchReposition(method);
+        }
+        if (!Boolean.getBoolean("nativeterrain.noM5RebuildSkip")
+                && !Boolean.getBoolean("nativeterrain.noRebuildCache")) {
+            patchRebuilds(method);
+        }
+    }
+
+    private static void patchReposition(MethodNode method) {
+        for (AbstractInsnNode n : method.instructions.toArray()) {
+            if (n.getOpcode() != INVOKEVIRTUAL) continue;
+            MethodInsnNode move = (MethodInsnNode) n;
+            if ("net/minecraft/client/renderer/ViewFrustum".equals(move.owner)
+                    && "func_178163_a".equals(move.name) && "(DD)V".equals(move.desc)) {
+                method.instructions.set(move, new MethodInsnNode(INVOKESTATIC, API, "reposition",
+                        "(" + VIEW + "DD)V", false));
+            }
+        }
+    }
+
+    // Match OptiFine M5's rebuildNear loop after Lagometer.timerChunkUpdate.start()
+    // and replace this.renderInfos.iterator() with M5Queue.rebuilds(this.renderInfos, set).iterator().
+    private static void patchRebuilds(MethodNode method) {
+        for (AbstractInsnNode n : method.instructions.toArray()) {
+            if (!call(n, INVOKEINTERFACE, "java/util/List", "iterator", "()Ljava/util/Iterator;")) continue;
+            AbstractInsnNode m1 = step(n, -1);
+            AbstractInsnNode m2 = step(n, -2);
+            if (!fieldRead(m1, GLOBAL, "field_72755_R", LIST) || !local(m2, ALOAD, 0)) continue;
+            // Verify previous handover: this.chunksToUpdate = Sets.newLinkedHashSet() after saving old set
+            AbstractInsnNode m3 = step(n, -3);
+            AbstractInsnNode m4 = step(n, -4);
+            AbstractInsnNode m5 = step(n, -5);
+            AbstractInsnNode m6 = step(n, -6);
+            AbstractInsnNode m7 = step(n, -7);
+            AbstractInsnNode m8 = step(n, -8);
+            AbstractInsnNode m9 = step(n, -9);
+            AbstractInsnNode m10 = step(n, -10);
+            if (m10 == null) continue;
+            // Allow optional Lagometer.timerChunkUpdate.start() (2 ops: GETSTATIC + INVOKEVIRTUAL)
+            AbstractInsnNode putSet = m5;
+            AbstractInsnNode newSet = m6;
+            AbstractInsnNode loadThis2 = m7;
+            AbstractInsnNode storePrior = m8;
+            AbstractInsnNode getSet = m9;
+            AbstractInsnNode loadThis1 = m10;
+            if (!call(m3, INVOKEVIRTUAL, "net/optifine/Lagometer$TimerNano", "start", "()V")
+                    || m4.getOpcode() != GETSTATIC) {
+                putSet = m3;
+                newSet = m4;
+                loadThis2 = m5;
+                storePrior = m6;
+                getSet = m7;
+                loadThis1 = m8;
+            }
+            if (putSet == null || putSet.getOpcode() != PUTFIELD
+                    || !GLOBAL.equals(((FieldInsnNode) putSet).owner)
+                    || !"field_175009_l".equals(((FieldInsnNode) putSet).name)
+                    || !call(newSet, INVOKESTATIC, "com/google/common/collect/Sets", "newLinkedHashSet",
+                            "()Ljava/util/LinkedHashSet;")
+                    || !local(loadThis2, ALOAD, 0)
+                    || storePrior == null || storePrior.getOpcode() != ASTORE
+                    || !fieldRead(getSet, GLOBAL, "field_175009_l", "Ljava/util/Set;")
+                    || !local(loadThis1, ALOAD, 0)) continue;
+            int priorVar = ((VarInsnNode) storePrior).var;
+            // Verify loop body checks renderChunk.isNeedsUpdate() || prior.contains(renderChunk)
+            AbstractInsnNode a1 = step(n, 1);   // ASTORE iter
+            AbstractInsnNode a13 = step(n, 13); // INVOKEVIRTUAL RenderChunk.func_178569_m
+            AbstractInsnNode a15 = step(n, 15); // ALOAD prior
+            AbstractInsnNode a17 = step(n, 17); // INVOKEINTERFACE Set.contains
+            if (a1 == null || a1.getOpcode() != ASTORE
+                    || !call(a13, INVOKEVIRTUAL, SECTION_TYPE, "func_178569_m", "()Z")
+                    || !local(a15, ALOAD, priorVar)
+                    || !call(a17, INVOKEINTERFACE, "java/util/Set", "contains", "(Ljava/lang/Object;)Z")) continue;
+
+            InsnList filter = new InsnList();
+            filter.add(new VarInsnNode(ALOAD, priorVar));
+            filter.add(new MethodInsnNode(INVOKESTATIC, API, "rebuilds",
+                    "(" + LIST + "Ljava/util/Set;)" + LIST, false));
+            method.instructions.insertBefore(n, filter);
+            return;
+        }
     }
 }

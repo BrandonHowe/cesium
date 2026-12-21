@@ -1,9 +1,14 @@
 package terrain.client;
 
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import net.minecraft.client.multiplayer.ChunkProviderClient;
+import net.minecraft.client.renderer.ViewFrustum;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
 import net.minecraft.client.renderer.chunk.RenderChunk;
 import net.minecraft.util.BlockPos;
@@ -52,7 +57,16 @@ final class M5BulkTest {
         }
 
         // Avoid GL calls from RenderChunk.initModelviewMatrix during construction.
-        @Override public void func_178576_a(BlockPos pos) {}
+        BlockPos pos;
+        int setPosCalls;
+        int dirtyChecks;
+        @Override public void func_178576_a(BlockPos pos) {
+            this.pos = pos;
+            setPosCalls++;
+        }
+        @Override public BlockPos func_178568_j() {
+            return pos != null ? pos : super.func_178568_j();
+        }
 
         @Override public boolean func_178577_a(int frame) {
             if (stamps != null) {
@@ -65,7 +79,10 @@ final class M5BulkTest {
             return true;
         }
 
-        @Override public boolean func_178569_m() { return dirty; }
+        @Override public boolean func_178569_m() {
+            dirtyChecks++;
+            return dirty;
+        }
 
         @Override public void func_178575_a(boolean value) {
             dirty = value;
@@ -430,7 +447,7 @@ final class M5BulkTest {
         }
         require(c0 == 1 && c1 == 1 && c2 == 1, "frame 1 expected 1/1/1 lookups, got " + c0 + "/" + c1 + "/" + c2);
 
-        // Frame 2 (same chunkEpoch): loaded columns re-check once, unloaded col 2 has ZERO nt$chunk() calls!
+        // Frame 2 (same chunkEpoch): both loaded (colChunk) and unloaded columns have ZERO nt$chunk() calls!
         infos.clear(); entities.clear(); tiles.clear();
         plan.setTraversalForTest(count, slots, routes);
         queue.prepareForTest(root, 101, count, ver, SectionSearch.updateVersion(), 0, 0, 0);
@@ -445,8 +462,34 @@ final class M5BulkTest {
             grid[slots[16 + y]].chunkLookups = 0;
             grid[slots[32 + y]].chunkLookups = 0;
         }
-        require(c0 == 1 && c1 == 1 && c2 == 0,
-                "frame 2 expected 1/1/0 lookups (col 2 cached unloaded), got " + c0 + "/" + c1 + "/" + c2);
+        require(c0 == 0 && c1 == 0 && c2 == 0,
+                "frame 2 expected 0/0/0 lookups (loaded+unloaded cached), got " + c0 + "/" + c1 + "/" + c2);
+
+        // Toggle live Chunk.hasEntities on cached loaded col 0 without chunkEpoch bump -> must reflect immediately!
+        col0Chunk.func_177409_g(false);
+        infos.clear(); entities.clear(); tiles.clear();
+        plan.setTraversalForTest(count, slots, routes);
+        queue.prepareForTest(root, 1011, count, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        require(M5Queue.drain(queue, infos, entities, tiles), "frame 2b drain");
+        require(entities.size() == 0, "live hasEntities toggle on cached col 0 must take effect");
+        for (int y = 0; y < 16; ++y) {
+            require(grid[slots[y]].chunkLookups == 0, "col 0 must stay cached while isLoaded==true");
+        }
+        // Mark col 0 unloaded (isChunkLoaded=false) -> must fall back and re-query nt$chunk()!
+        col0Chunk.func_177417_c(false);
+        col0Chunk.func_177409_g(true);
+        infos.clear(); entities.clear(); tiles.clear();
+        plan.setTraversalForTest(count, slots, routes);
+        queue.prepareForTest(root, 1012, count, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        require(M5Queue.drain(queue, infos, entities, tiles), "frame 2c drain");
+        require(entities.size() == 16, "re-queried col 0 with entities must appear");
+        c0 = 0;
+        for (int y = 0; y < 16; ++y) {
+            c0 += grid[slots[y]].chunkLookups;
+            grid[slots[y]].chunkLookups = 0;
+        }
+        require(c0 == 1, "unloaded cached col 0 must re-query nt$chunk once, got " + c0);
+        col0Chunk.func_177417_c(true);
 
         // Now simulate a real chunk loading into col 2 with entities + SectionSearch.chunkChanged()!
         Chunk col2Loaded = new Chunk(null, 2, 0);
@@ -799,13 +842,163 @@ final class M5BulkTest {
         require(plan.m5CacheHits == hits, "camera ULP change must miss");
     }
 
+    private static void setField(Class<?> owner, Object target, String name, Object value) {
+        try {
+            Field f = owner.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(target, value);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static ViewFrustum allocateViewFrustum(int width, FakeSection[] grid) {
+        try {
+            Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+            Field uf = unsafeCls.getDeclaredField("theUnsafe");
+            uf.setAccessible(true);
+            Object unsafe = uf.get(null);
+            ViewFrustum view = (ViewFrustum) unsafeCls.getMethod("allocateInstance", Class.class)
+                    .invoke(unsafe, ViewFrustum.class);
+            setField(ViewFrustum.class, view, "field_178165_d", Integer.valueOf(width));
+            setField(ViewFrustum.class, view, "field_178168_c", Integer.valueOf(16));
+            setField(ViewFrustum.class, view, "field_178166_e", Integer.valueOf(width));
+            view.field_178164_f = grid;
+            return view;
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void testRepositionAndIncrementalWrap() {
+        M5Queue.clearReposition();
+        int width = 7;
+        int total = width * width * 16;
+        FakeSection[] grid = new FakeSection[total];
+        FakeSection[] refGrid = new FakeSection[total];
+        for (int i = 0; i < total; ++i) {
+            grid[i] = new FakeSection(new BlockPos(0, 0, 0), null);
+            refGrid[i] = new FakeSection(new BlockPos(0, 0, 0), null);
+        }
+        ViewFrustum view = allocateViewFrustum(width, grid);
+        ViewFrustum ref = allocateViewFrustum(width, refGrid);
+
+        // Initial reposition populates repo cache and matches vanilla ViewFrustum.func_178163_a
+        M5Queue.reposition(view, 8.5, 8.5);
+        ref.func_178163_a(8.5, 8.5);
+        for (int i = 0; i < total; ++i) {
+            require(grid[i].func_178568_j().equals(refGrid[i].func_178568_j()), "initial reposition mismatch at " + i);
+            grid[i].setPosCalls = 0;
+        }
+
+        // Sub-chunk move (same center): O(1) skip with ZERO setPosition calls
+        M5Queue.reposition(view, 12.25, 14.9);
+        ref.func_178163_a(12.25, 14.9);
+        int subMoves = 0;
+        for (int i = 0; i < total; ++i) {
+            subMoves += grid[i].setPosCalls;
+            require(grid[i].func_178568_j().equals(refGrid[i].func_178568_j()), "sub-chunk mismatch at " + i);
+        }
+        require(subMoves == 0, "same-chunk reposition must perform 0 setPosition calls, got " + subMoves);
+
+        // 1-chunk and 2-chunk incremental crossings in all directions including negative coords
+        double[][] steps = {
+            {24.5, 14.9},    // +1 X (only 1 column = 7*16 = 112 sections should update)
+            {24.5, -2.5},    // -1 Z
+            {56.1, -34.2},   // +2 X, -2 Z (incremental diagonal wrap)
+            {40.0, -18.0},   // -1 X, +1 Z
+            {-400.3, 612.7}, // large teleport (dx > 2 -> full fallback)
+            {-384.1, 612.7}, // +1 X after teleport (incremental again)
+        };
+        for (int s = 0; s < steps.length; ++s) {
+            double x = steps[s][0], z = steps[s][1];
+            for (int i = 0; i < total; ++i) grid[i].setPosCalls = 0;
+            M5Queue.reposition(view, x, z);
+            ref.func_178163_a(x, z);
+            int moved = 0;
+            for (int i = 0; i < total; ++i) {
+                moved += grid[i].setPosCalls;
+                require(grid[i].func_178568_j().equals(refGrid[i].func_178568_j()),
+                        "reposition step " + s + " mismatch at slot " + i
+                                + " got=" + grid[i].func_178568_j() + " exp=" + refGrid[i].func_178568_j());
+            }
+            if (s == 0 || s == 5) {
+                require(moved == width * 16, "1-chunk X wrap must move exactly width*16="
+                        + (width * 16) + " sections, got " + moved);
+            }
+        }
+        M5Queue.clearReposition();
+    }
+
+    private static void testRebuildsCleanSkip() {
+        M5Queue.reset();
+        int width = 3;
+        int total = width * width * 16;
+        FakeSection[] grid = new FakeSection[total];
+        int[] stamps = new int[total];
+        Chunk ch = new Chunk(null, 0, 0);
+        ch.func_177417_c(true);
+        ch.func_177409_g(false);
+        for (int i = 0; i < total; ++i) {
+            grid[i] = new FakeSection(new BlockPos((i % width) * 16, ((i / width) % 16) * 16, (i / (width * 16)) * 16), ch);
+            grid[i].nt$attach(stamps, i);
+        }
+        NativeWalk plan = new NativeWalk(width, grid, buildAdjacent(width), stamps);
+        // Mark 4 sections non-empty so they enter renderInfos and are adopted
+        int[] slots = {0, 1, 2, 3};
+        int[] routes = {0, ((EnumFacing.EAST.ordinal() + 1) << 6) | 32,
+                ((EnumFacing.EAST.ordinal() + 1) << 6) | 32,
+                ((EnumFacing.UP.ordinal() + 1) << 6) | 2};
+        for (int s : slots) plan.setLayerForTest(s, (byte) 1);
+        M5Queue queue = new M5Queue(grid, width, plan);
+        FakeInfo root = new FakeInfo(grid[0]);
+        List<Object> infos = new ArrayList<>(), ents = new ArrayList<>(), tiles = new ArrayList<>();
+        plan.setTraversalForTest(4, slots, routes);
+        // Wire activeQueue/terrain/traversal via package-private reflection for unit test
+        setField(M5Queue.class, null, "activeQueue", queue);
+        setField(M5Queue.class, null, "terrain", infos);
+        setField(M5Queue.class, null, "traversal", plan);
+        queue.prepareForTest(root, 400, 4, Visibility.version(), SectionSearch.updateVersion(), 0, 0, 0);
+        require(M5Queue.drain(queue, infos, ents, tiles), "drain for rebuilds test");
+        require(infos.size() == 4, "expected 4 renderInfos");
+
+        Set<Object> prior = new HashSet<>();
+        for (int s : slots) grid[s].dirtyChecks = 0;
+        // First rebuilds() call verifies clean and populates cleanBits -> returns empty list
+        List<?> r1 = M5Queue.rebuilds(infos, prior);
+        require(r1.isEmpty(), "clean visible sections must skip rebuildNear scan");
+        // Second rebuilds() call at same updateVersion hits cleanBits with ZERO isNeedsUpdate() calls!
+        for (int s : slots) grid[s].dirtyChecks = 0;
+        List<?> r2 = M5Queue.rebuilds(infos, prior);
+        require(r2.isEmpty(), "cached clean visible sections must still skip");
+        for (int s : slots) require(grid[s].dirtyChecks == 0, "cleanBits must avoid repeat isNeedsUpdate() check");
+
+        // Non-empty prior set must bypass skip and return original source
+        prior.add(grid[0]);
+        require(M5Queue.rebuilds(infos, prior) == infos, "non-empty prior set must not skip");
+        prior.clear();
+
+        // Dirtying a visible section bumps updateVersion -> clears cleanBits -> returns source!
+        grid[2].func_178575_a(true);
+        require(M5Queue.rebuilds(infos, prior) == infos, "dirty visible section must return full source");
+        // Clearing dirty flag allows skip again on subsequent check
+        grid[2].func_178575_a(false);
+        require(M5Queue.rebuilds(infos, prior).isEmpty(), "re-cleaned section must skip again");
+
+        // Reset invalidates activeQueue -> returns source
+        M5Queue.reset();
+        require(M5Queue.rebuilds(infos, prior) == infos, "after reset must return full source");
+    }
+
     static void run() {
         testChunkHasEntities();
         testBulkDrainAndCaching();
         testUnloadedColumnCache();
         testLoadedBoundsAndUnloadTransition();
         testM5CameraReuseCache();
-        System.out.println("PASS M5Queue bulk drain, column Chunk cache, unloaded-col cache, loaded-chunk bounds, M5 camera cache, cleanAt tracking, pre-indexed adopt and audit");
+        testRepositionAndIncrementalWrap();
+        testRebuildsCleanSkip();
+        System.out.println("PASS M5Queue bulk drain, column Chunk cache, unloaded-col cache, loaded-chunk bounds, M5 camera cache, incremental reposition, rebuild skip, cleanBits tracking, pre-indexed adopt and audit");
     }
 
     private M5BulkTest() {}

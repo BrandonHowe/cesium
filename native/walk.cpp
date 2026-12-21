@@ -290,15 +290,17 @@ namespace {
 struct M5Clip {
     struct alignas(16) Terms { float v[8]; };
     Terms x[limit], y[16], z[limit], offset;
+    int32_t coordX[limit], coordZ[limit];
     uint8_t exitX[limit], exitZ[limit], exitY[16];
     uint32_t radiusX[limit], radiusZ[limit];
     const double *camera;
 
-    void project(Terms &terms, int start, int axis) const {
+    static void project(Terms &terms, const double *cam, int start, int axis) {
         for (int p = 0; p < 6; ++p) {
-            float n = float(camera[3 + 4*p + axis]);
-            terms.v[p] = float(double(start) + (n > 0 ? 16 : 0) - camera[axis]) * n;
+            float n = float(cam[3 + 4*p + axis]);
+            terms.v[p] = float(double(start) + (n > 0 ? 16 : 0) - cam[axis]) * n;
         }
+        terms.v[6] = terms.v[7] = 0.0f;
     }
 
     void prepare(const Node *grid, int width, const double *eye, int ox, int oz, int maxY,
@@ -307,73 +309,92 @@ struct M5Clip {
         camera = eye;
         // Test circular wrap once per row or column. Fold the height and
         // convex loaded-chunk envelope limits into the same six-bit exit mask
-        // as portal visibility. Clamp distances outside any representable
-        // nonnegative radius.
+        // as portal visibility. Skip projecting columns/rows outside loaded
+        // bounds since the BFS can never enter them.
         auto square = [](int64_t delta) {
             return delta > 65535 || delta < -65535 ? UINT32_MAX : uint32_t(delta*delta);
         };
+        const int stride = width * 16;
         for (int i = 0; i < width; ++i) {
-            const int left = i == 0 ? width-1 : i-1, right = i+1 < width ? i+1 : 0;
-            int px = grid[i].x, pz = grid[i * width * 16].z;
-            project(x[i], px, 0);
-            project(z[i], pz, 2);
-            uint8_t ex = 15 | (int64_t(px)-grid[left].x == 16 ? 16 : 0)
-                            | (int64_t(px)-grid[right].x == -16 ? 32 : 0);
-            if (boundedX) {
-                if (px <= minBlockX) ex &= uint8_t(~16u);
-                if (px >= maxBlockX) ex &= uint8_t(~32u);
+            int px = grid[i].x;
+            coordX[i] = px;
+            if (!boundedX || (px >= minBlockX && px <= maxBlockX)) {
+                const int left = i == 0 ? width - 1 : i - 1;
+                const int right = i + 1 < width ? i + 1 : 0;
+                project(x[i], eye, px, 0);
+                uint8_t ex = 15 | (int64_t(px) - grid[left].x == 16 ? 16 : 0)
+                                | (int64_t(px) - grid[right].x == -16 ? 32 : 0);
+                if (boundedX) {
+                    if (px <= minBlockX) ex &= uint8_t(~16u);
+                    if (px >= maxBlockX) ex &= uint8_t(~32u);
+                }
+                exitX[i] = ex;
+                radiusX[i] = square(int64_t(px) - ox);
+            } else {
+                exitX[i] = 0;
             }
-            exitX[i] = ex;
-            uint8_t ez = 51 | (int64_t(pz)-grid[left*width*16].z == 16 ? 4 : 0)
-                            | (int64_t(pz)-grid[right*width*16].z == -16 ? 8 : 0);
-            if (boundedZ) {
-                if (pz <= minBlockZ) ez &= uint8_t(~4u);
-                if (pz >= maxBlockZ) ez &= uint8_t(~8u);
+            int pz = grid[i * stride].z;
+            coordZ[i] = pz;
+            if (!boundedZ || (pz >= minBlockZ && pz <= maxBlockZ)) {
+                const int left = i == 0 ? width - 1 : i - 1;
+                const int right = i + 1 < width ? i + 1 : 0;
+                project(z[i], eye, pz, 2);
+                uint8_t ez = 51 | (int64_t(pz) - grid[left * stride].z == 16 ? 4 : 0)
+                                | (int64_t(pz) - grid[right * stride].z == -16 ? 8 : 0);
+                if (boundedZ) {
+                    if (pz <= minBlockZ) ez &= uint8_t(~4u);
+                    if (pz >= maxBlockZ) ez &= uint8_t(~8u);
+                }
+                exitZ[i] = ez;
+                radiusZ[i] = square(int64_t(pz) - oz);
+            } else {
+                exitZ[i] = 0;
             }
-            exitZ[i] = ez;
-            radiusX[i] = square(int64_t(px)-ox);
-            radiusZ[i] = square(int64_t(pz)-oz);
         }
         for (int i = 0; i < 16; ++i) {
-            project(y[i], i*16, 1);
-            exitY[i] = ((i-1)*16 <= maxY ? 1 : 0) | ((i+1)*16 <= maxY ? 2 : 0)
-                    | (i*16 <= maxY ? 60 : 0);
+            project(y[i], eye, i * 16, 1);
+            exitY[i] = ((i > 0 && (i - 1) * 16 <= maxY) ? 1 : 0)
+                     | ((i < 15 && (i + 1) * 16 <= maxY) ? 2 : 0)
+                     | (i * 16 <= maxY ? 60 : 0);
         }
-        for (int p = 0; p < 6; ++p) offset.v[p] = float(camera[6 + 4*p]);
+        for (int p = 0; p < 6; ++p) offset.v[p] = float(eye[6 + 4*p]);
+        offset.v[6] = offset.v[7] = 0.0f;
     }
 
     // A parent needs every corner inside the four side planes, but only
     // one corner inside each of the depth planes. This can admit a child
     // beyond a depth plane. Preserve that result as well as its queue order.
-    bool parent(int px, int py, int pz) const {
+    bool parent(unsigned ix, unsigned iy, unsigned iz) const {
+        const int px = coordX[ix], py = int(iy) * 16, pz = coordZ[iz];
         for (int p = 0; p < 6; ++p) {
             auto term = [&](int start, int axis) {
                 float n = float(camera[3 + 4*p + axis]);
                 int corner = (start & ~31) + ((p < 4 ? n < 0 : n > 0) ? 32 : 0);
                 return float(double(corner) - camera[axis]) * n;
             };
-            if (term(px, 0) + term(py, 1) + term(pz, 2) + offset.v[p] <= 0) return false;
+            if (term(px, 0) + term(py, 1) + term(pz, 2) + offset.v[p] <= 0.0f) return false;
         }
         return true;
     }
 
-    bool visible(const Node &node, unsigned ix, unsigned iy, unsigned iz) const {
+    bool visible(unsigned ix, unsigned iy, unsigned iz) const {
         const auto &a = x[ix], &b = y[iy], &c = z[iz];
         __m128 d = _mm_add_ps(_mm_load_ps(a.v), _mm_load_ps(b.v));
         d = _mm_add_ps(d, _mm_load_ps(c.v));
         d = _mm_add_ps(d, _mm_load_ps(offset.v));
         if (_mm_movemask_ps(_mm_cmple_ps(d, _mm_setzero_ps()))) return false;
-        for (int p = 4; p < 6; ++p) {
-            if (a.v[p] + b.v[p] + c.v[p] + offset.v[p] <= 0)
-                return parent(node.x, int(iy) * 16, node.z);
+        if (a.v[4] + b.v[4] + c.v[4] + offset.v[4] <= 0.0f
+                || a.v[5] + b.v[5] + c.v[5] + offset.v[5] <= 0.0f) {
+            return parent(ix, iy, iz);
         }
         return true;
     }
 };
-struct M5Seen {
-    uint16_t stamp[16 * limit * limit];
-    uint16_t gen;
-
+struct M5Scratch {
+    static constexpr int cap = 16 * limit * limit;
+    uint16_t stamp[cap];
+    uint32_t coords[cap];
+    uint16_t gen = 0;
     uint16_t next() {
         if (++gen == 0) {
             std::memset(stamp, 0, sizeof(stamp));
@@ -382,7 +403,7 @@ struct M5Seen {
         return gen;
     }
 };
-thread_local std::unique_ptr<M5Seen> m5Seen;
+thread_local std::unique_ptr<M5Scratch> m5Scratch;
 }
 
 JNIEXPORT jlong JNICALL Java_terrain_client_NativeBridge_traverseM5(
@@ -390,7 +411,8 @@ JNIEXPORT jlong JNICALL Java_terrain_client_NativeBridge_traverseM5(
         jint root, jboolean smart, jint distanceSq, jint maxY,
         jint minBlockX, jint maxBlockX, jint minBlockZ, jint maxBlockZ) {
     if (width < 3 || width > limit || !(width & 1)) return 0;
-    int size = width * width * 16;
+    const int stride = width * 16;
+    const int size = width * stride;
     if (root < 0 || root >= size) return 0;
     const auto *grid = static_cast<const Node *>(address(env, nodes, size * sizeof(Node)));
     auto *steps = static_cast<Step *>(address(env, output, indexBytes(size)));
@@ -411,56 +433,84 @@ JNIEXPORT jlong JNICALL Java_terrain_client_NativeBridge_traverseM5(
         if (rz < minBlockZ) minBlockZ = rz;
         if (rz > maxBlockZ) maxBlockZ = rz;
     }
+    unsigned rootIz = unsigned(root / stride);
+    unsigned rootRem = unsigned(root) - rootIz * unsigned(stride);
+    unsigned rootIy = rootRem / unsigned(width);
+    unsigned rootIx = rootRem - rootIy * unsigned(width);
+    uint64_t rootMeta = grid[root].meta;
+    if (((rootMeta >> 36) & 127) != rootIx || ((rootMeta >> 43) & 127) != rootIz
+            || ((rootMeta >> 50) & 15) != rootIy) return 0;
     M5Clip clip;
     clip.prepare(grid, width, planes, x, z, maxY,
                  boundedX, minBlockX, maxBlockX, boundedZ, minBlockZ, maxBlockZ);
-    auto run = [&](auto isSeen, auto markSeen) -> jlong {
-        markSeen(root);
-        steps[0] = {root, 0};
-        int tail = 1, rejected = 0;
-        for (int head = 0; head < tail; ++head) {
-            auto [slot, route] = steps[head];
-            const Node &node = grid[slot];
-            int path = route & 63, entry = route >> 6;
-            unsigned ix = (node.meta >> 36) & 127, iz = (node.meta >> 43) & 127;
-            if (ix >= unsigned(width) || iz >= unsigned(width)) return 0;
-            unsigned allowed = clip.exitX[ix] & clip.exitZ[iz] & clip.exitY[(node.meta >> 50) & 15];
-            if (smart && entry) {
-                unsigned opposite = ((unsigned(path) & 21) << 1) | ((unsigned(path) & 42) >> 1);
-                allowed &= unsigned(node.meta >> ((entry-1)*6)) & ~opposite & 63;
-            }
-            #pragma GCC unroll 6
-            for (unsigned f = 0; f < 6; ++f) {
-                if (!(allowed & (1u << f))) continue;
-                int next = node.adjacent[f];
-                if (unsigned(next) >= unsigned(size) || isSeen(next)) continue;
-                const Node &child = grid[next];
-                unsigned ny = (child.meta >> 50) & 15;
-                unsigned nx = (child.meta >> 36) & 127, nz = (child.meta >> 43) & 127;
-                if (nx >= unsigned(width) || nz >= unsigned(width)) return 0;
-                // A node outside the fog cylinder is unreachable by any path.
-                markSeen(next);
-                if (distanceSq >= 0 && uint64_t(clip.radiusX[nx]) + clip.radiusZ[nz] > unsigned(distanceSq)) continue;
-                if (!clip.visible(child, nx, ny, nz)) {
-                    hidden[rejected++] = next;
-                    continue;
-                }
-                steps[tail++] = {next, (int(f + 1) << 6) | path | (1 << f)};
-            }
+    if (!m5Scratch) m5Scratch.reset(new (std::nothrow) M5Scratch{});
+    M5Scratch *scratch = m5Scratch.get();
+    if (!scratch) return 0;
+    uint16_t *stamp = scratch->stamp;
+    uint32_t *qCoords = scratch->coords;
+    const uint16_t gen = scratch->next();
+
+    const int wMinus1 = width - 1;
+    const int wrapZ = wMinus1 * stride;
+    const bool useFog = distanceSq >= 0;
+    const uint64_t fogLimit = useFog ? uint64_t(uint32_t(distanceSq)) : UINT64_MAX;
+    const bool useSmart = bool(smart);
+
+    stamp[root] = gen;
+    steps[0] = {root, 0};
+    qCoords[0] = rootIx | (rootIy << 7) | (rootIz << 11);
+    int tail = 1, rejected = 0;
+
+    auto visit = [&](unsigned f, int next, unsigned nx, unsigned ny, unsigned nz, int path) __attribute__((always_inline)) {
+        if (stamp[next] == gen) return;
+        stamp[next] = gen;
+        // A node outside the fog cylinder is unreachable by any path.
+        if (useFog && uint64_t(clip.radiusX[nx]) + clip.radiusZ[nz] > fogLimit) return;
+        if (!clip.visible(nx, ny, nz)) {
+            hidden[rejected++] = next;
+            return;
         }
-        return (jlong(rejected) << 32) | tail;
+        steps[tail] = {next, (int(f + 1) << 6) | path | (1 << f)};
+        qCoords[tail++] = nx | (ny << 7) | (nz << 11);
     };
-    if (!m5Seen) m5Seen.reset(new (std::nothrow) M5Seen{});
-    if (M5Seen *table = m5Seen.get()) {
-        uint16_t *stamp = table->stamp;
-        uint16_t gen = table->next();
-        return run([stamp, gen](int s) { return stamp[s] == gen; },
-                   [stamp, gen](int s) { stamp[s] = gen; });
+
+    for (int head = 0; head < tail; ++head) {
+        if (useSmart && head + 8 < tail) {
+            __builtin_prefetch(&grid[steps[head + 8].slot].meta, 0, 1);
+        }
+        const int slot = steps[head].slot;
+        const int route = steps[head].route;
+        const uint32_t coord = qCoords[head];
+        const unsigned ix = coord & 127u;
+        const unsigned iy = (coord >> 7) & 15u;
+        const unsigned iz = coord >> 11;
+        unsigned allowed = clip.exitX[ix] & clip.exitZ[iz] & clip.exitY[iy];
+        const int path = route & 63;
+        const int entry = route >> 6;
+        if (useSmart && entry) {
+            unsigned opposite = ((unsigned(path) & 21u) << 1) | ((unsigned(path) & 42u) >> 1);
+            allowed &= unsigned(grid[slot].meta >> ((entry - 1) * 6)) & ~opposite & 63u;
+        }
+        if (allowed & 1u) visit(0, slot - width, ix, iy - 1u, iz, path);
+        if (allowed & 2u) visit(1, slot + width, ix, iy + 1u, iz, path);
+        if (allowed & 4u) {
+            if (iz) visit(2, slot - stride, ix, iy, iz - 1u, path);
+            else visit(2, slot + wrapZ, ix, iy, unsigned(wMinus1), path);
+        }
+        if (allowed & 8u) {
+            if (int(iz) < wMinus1) visit(3, slot + stride, ix, iy, iz + 1u, path);
+            else visit(3, slot - wrapZ, ix, iy, 0u, path);
+        }
+        if (allowed & 16u) {
+            if (ix) visit(4, slot - 1, ix - 1u, iy, iz, path);
+            else visit(4, slot + wMinus1, unsigned(wMinus1), iy, iz, path);
+        }
+        if (allowed & 32u) {
+            if (int(ix) < wMinus1) visit(5, slot + 1, ix + 1u, iy, iz, path);
+            else visit(5, slot - wMinus1, 0u, iy, iz, path);
+        }
     }
-    auto *seen = reinterpret_cast<uint8_t *>(hidden + size);
-    std::memset(seen, 0, size);
-    return run([seen](int s) { return seen[s] != 0; },
-               [seen](int s) { seen[s] = 1; });
+    return (jlong(rejected) << 32) | tail;
 }
 
 namespace {

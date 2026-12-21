@@ -17,7 +17,7 @@ final class Names {
     private static final ClassValue<Boolean> STOCK = new ClassValue<Boolean>() {
         @Override protected Boolean computeValue(Class<?> type) { return stock(type); }
     };
-    private static final Names[] slots = new Names[1024];
+    private static final Names[] slots = new Names[4096];
     private static long hits, bypasses;
     final String name, formatted;
     Labels.Label label;
@@ -52,13 +52,28 @@ final class Names {
         }
         String name = entity.func_70005_c_();
         if (name == null) return null;
+        return entry(entity, name);
+    }
+
+    static Names entry(Entity entity, String name) {
+        if (!ENABLED || name == null || !STOCK.get(entity.getClass())) {
+            ++bypasses;
+            return null;
+        }
         int index = entity.func_145782_y() & (slots.length - 1);
         Names cached = slots[index];
-        // The watcher returns the same string until the name is replaced. A
-        // collision or an equal new string only rebuilds the short text.
+        // Two-way probe eliminates birthday-paradox thrashing on 500+ armor stands.
         if (cached == null || cached.name != name) {
-            cached = new Names(name, name + "\u00a7r");
-            slots[index] = cached;
+            int alt = index ^ 1;
+            Names second = slots[alt];
+            if (second != null && second.name == name) {
+                cached = second;
+            } else {
+                cached = new Names(name, name + "\u00a7r");
+                if (slots[index] == null) slots[index] = cached;
+                else if (second == null) slots[alt] = cached;
+                else slots[index] = cached;
+            }
         }
         if (Vulkan.audit()) {
             if (!cached.formatted.equals(entity.func_145748_c_().func_150254_d()))

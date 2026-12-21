@@ -1,5 +1,9 @@
 package terrain.launch;
 
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
@@ -17,6 +21,7 @@ import org.objectweb.asm.tree.VarInsnNode;
 import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.AnalyzerException;
 import org.objectweb.asm.tree.analysis.BasicVerifier;
+import org.objectweb.asm.util.CheckClassAdapter;
 
 /** Verify OptiFineHooks and M5Hooks ASM transforms, idempotency, and bytecode frames. */
 public final class OptiFineHooksTest implements Opcodes {
@@ -416,13 +421,158 @@ public final class OptiFineHooksTest implements Opcodes {
         verify(custom, cm);
     }
 
+    @SuppressWarnings("unchecked")
+    private static void testDynamicLightsMap() {
+        String dlm = "net/optifine/DynamicLightsMap";
+        String dl = "net/optifine/DynamicLight";
+        ClassNode type = new ClassNode(ASM5);
+        type.version = V1_6;
+        type.access = ACC_PUBLIC;
+        type.name = dlm;
+        type.superName = "java/lang/Object";
+        type.fields.add(new FieldNode(ACC_PRIVATE, "map", "Ljava/util/Map;", null, null));
+
+        // get(int) -> DynamicLight
+        MethodNode get = new MethodNode(ACC_PUBLIC, "get", "(I)L" + dl + ";", null, null);
+        get.instructions.add(new VarInsnNode(ALOAD, 0));
+        get.instructions.add(new FieldInsnNode(GETFIELD, dlm, "map", "Ljava/util/Map;"));
+        get.instructions.add(new VarInsnNode(ILOAD, 1));
+        get.instructions.add(new MethodInsnNode(INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false));
+        get.instructions.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/Map", "get", "(Ljava/lang/Object;)Ljava/lang/Object;", true));
+        get.instructions.add(new TypeInsnNode(CHECKCAST, dl));
+        get.instructions.add(new InsnNode(ARETURN));
+        type.methods.add(get);
+
+        // remove(int) -> DynamicLight (with null branch and stack frame)
+        MethodNode remove = new MethodNode(ACC_PUBLIC, "remove", "(I)L" + dl + ";", null, null);
+        LabelNode done = new LabelNode();
+        remove.instructions.add(new VarInsnNode(ALOAD, 0));
+        remove.instructions.add(new FieldInsnNode(GETFIELD, dlm, "map", "Ljava/util/Map;"));
+        remove.instructions.add(new VarInsnNode(ILOAD, 1));
+        remove.instructions.add(new MethodInsnNode(INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;", false));
+        remove.instructions.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/Map", "remove", "(Ljava/lang/Object;)Ljava/lang/Object;", true));
+        remove.instructions.add(new TypeInsnNode(CHECKCAST, dl));
+        remove.instructions.add(new VarInsnNode(ASTORE, 2));
+        remove.instructions.add(new VarInsnNode(ALOAD, 2));
+        remove.instructions.add(new JumpInsnNode(IFNULL, done));
+        remove.instructions.add(new VarInsnNode(ALOAD, 0));
+        remove.instructions.add(new MethodInsnNode(INVOKESPECIAL, dlm, "setDirty", "()V", false));
+        remove.instructions.add(done);
+        remove.instructions.add(new FrameNode(F_APPEND, 1, new Object[]{dl}, 0, null));
+        remove.instructions.add(new VarInsnNode(ALOAD, 2));
+        remove.instructions.add(new InsnNode(ARETURN));
+        type.methods.add(remove);
+
+        // setDirty() helper so CheckClassAdapter is happy
+        MethodNode setDirty = new MethodNode(ACC_PRIVATE, "setDirty", "()V", null, null);
+        setDirty.instructions.add(new InsnNode(RETURN));
+        type.methods.add(setDirty);
+
+        if (!OptiFineHooks.targets("net.optifine.DynamicLightsMap"))
+            throw new AssertionError("DynamicLightsMap not targeted");
+        if (!OptiFineHooks.patch(type))
+            throw new AssertionError("DynamicLightsMap not patched");
+        if (OptiFineHooks.patch(type))
+            throw new AssertionError("DynamicLightsMap patch not idempotent");
+        if (countCalls(get, "java/util/Map", "isEmpty") != 1
+                || countCalls(remove, "java/util/Map", "isEmpty") != 1)
+            throw new AssertionError("Expected empty-map fast-path in both get and remove");
+        verify(type, get);
+        verify(type, remove);
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        type.accept(cw);
+        StringWriter sw = new StringWriter();
+        CheckClassAdapter.verify(new ClassReader(cw.toByteArray()), OptiFineHooksTest.class.getClassLoader(), false,
+                new PrintWriter(sw));
+        if (!sw.toString().isEmpty())
+            throw new AssertionError("DynamicLightsMap CheckClassAdapter failed:\n" + sw);
+
+        // Kill-switch check
+        System.setProperty("nativeterrain.noDynamicLightsDebox", "true");
+        try {
+            if (OptiFineHooks.targets("net.optifine.DynamicLightsMap"))
+                throw new AssertionError("noDynamicLightsDebox failed to disable target");
+        } finally {
+            System.clearProperty("nativeterrain.noDynamicLightsDebox");
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void testM5RepositionAndRebuildsHooks() {
+        ClassNode type = buildM5RenderGlobal(false);
+        type.fields.add(new FieldNode(ACC_PRIVATE, "field_175009_l", "Ljava/util/Set;", null, null));
+        MethodNode m = (MethodNode) type.methods.get(0);
+        // Prepend ViewFrustum.func_178163_a(DD)V call before setupTerrain loop
+        InsnList repo = new InsnList();
+        repo.add(new VarInsnNode(ALOAD, 0));
+        repo.add(new FieldInsnNode(GETFIELD, GLOBAL, "field_175008_n", "Lnet/minecraft/client/renderer/ViewFrustum;"));
+        repo.add(new InsnNode(DCONST_0));
+        repo.add(new InsnNode(DCONST_0));
+        repo.add(new MethodInsnNode(INVOKEVIRTUAL, "net/minecraft/client/renderer/ViewFrustum",
+                "func_178163_a", "(DD)V", false));
+        m.instructions.insert(repo);
+
+        // Append M5 rebuildNear loop before final RETURN
+        AbstractInsnNode ret = m.instructions.getLast();
+        while (ret != null && ret.getOpcode() != RETURN) ret = ret.getPrevious();
+        LabelNode rebLoop = new LabelNode(), rebBody = new LabelNode(), rebEnd = new LabelNode();
+        InsnList reb = new InsnList();
+        reb.add(new VarInsnNode(ALOAD, 0));
+        reb.add(new FieldInsnNode(GETFIELD, GLOBAL, "field_175009_l", "Ljava/util/Set;"));
+        reb.add(new VarInsnNode(ASTORE, 33));
+        reb.add(new VarInsnNode(ALOAD, 0));
+        reb.add(new MethodInsnNode(INVOKESTATIC, "com/google/common/collect/Sets", "newLinkedHashSet",
+                "()Ljava/util/LinkedHashSet;", false));
+        reb.add(new FieldInsnNode(PUTFIELD, GLOBAL, "field_175009_l", "Ljava/util/Set;"));
+        reb.add(new FieldInsnNode(GETSTATIC, "net/optifine/Lagometer", "timerChunkUpdate",
+                "Lnet/optifine/Lagometer$TimerNano;"));
+        reb.add(new MethodInsnNode(INVOKEVIRTUAL, "net/optifine/Lagometer$TimerNano", "start", "()V", false));
+        reb.add(new VarInsnNode(ALOAD, 0));
+        reb.add(new FieldInsnNode(GETFIELD, GLOBAL, "field_72755_R", "Ljava/util/List;"));
+        reb.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/List", "iterator", "()Ljava/util/Iterator;", true));
+        reb.add(new VarInsnNode(ASTORE, 34));
+        reb.add(rebLoop);
+        reb.add(new VarInsnNode(ALOAD, 34));
+        reb.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/Iterator", "hasNext", "()Z", true));
+        reb.add(new JumpInsnNode(IFEQ, rebEnd));
+        reb.add(new VarInsnNode(ALOAD, 34));
+        reb.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/Iterator", "next", "()Ljava/lang/Object;", true));
+        reb.add(new TypeInsnNode(CHECKCAST, INFO));
+        reb.add(new VarInsnNode(ASTORE, 35));
+        reb.add(new VarInsnNode(ALOAD, 35));
+        reb.add(new FieldInsnNode(GETFIELD, INFO, "field_178036_a", "L" + SECTION + ";"));
+        reb.add(new VarInsnNode(ASTORE, 36));
+        reb.add(new VarInsnNode(ALOAD, 36));
+        reb.add(new MethodInsnNode(INVOKEVIRTUAL, SECTION, "func_178569_m", "()Z", false));
+        reb.add(new JumpInsnNode(IFNE, rebBody));
+        reb.add(new VarInsnNode(ALOAD, 33));
+        reb.add(new VarInsnNode(ALOAD, 36));
+        reb.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/Set", "contains", "(Ljava/lang/Object;)Z", true));
+        reb.add(new JumpInsnNode(IFEQ, rebLoop));
+        reb.add(rebBody);
+        reb.add(new JumpInsnNode(GOTO, rebLoop));
+        reb.add(rebEnd);
+        m.instructions.insertBefore(ret, reb);
+
+        M5Hooks.patch(type, m, true, false);
+        if (countCalls(m, "terrain/client/M5Queue", "reposition") != 1)
+            throw new AssertionError("Expected M5Queue.reposition in setupTerrain");
+        if (countCalls(m, "net/minecraft/client/renderer/ViewFrustum", "func_178163_a") != 0)
+            throw new AssertionError("Unrouted ViewFrustum.func_178163_a remained");
+        if (countCalls(m, "terrain/client/M5Queue", "rebuilds") != 1)
+            throw new AssertionError("Expected M5Queue.rebuilds in setupTerrain rebuildNear loop");
+        verify(type, m);
+    }
+
     public static void run() {
         testReflectorForge();
         testChunkUtils();
+        testDynamicLightsMap();
         testRenderChunkRebuild();
         testM5SectionHooks();
         testM5RenderGlobalHooks();
-        System.out.println("PASS OptiFineHooks deboxing & M5Hooks bulk-drain bytecode tests");
+        testM5RepositionAndRebuildsHooks();
+        System.out.println("PASS OptiFineHooks deboxing (incl. DynamicLightsMap) & M5Hooks bulk-drain/reposition/rebuilds bytecode tests");
     }
 
     private OptiFineHooksTest() {}

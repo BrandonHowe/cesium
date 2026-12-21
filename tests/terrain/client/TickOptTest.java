@@ -25,10 +25,17 @@ import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.renderer.vertex.VertexFormat;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.boss.IBossDisplayData;
 import net.minecraft.entity.item.EntityBoat;
 import net.minecraft.entity.item.EntityItem;
+import net.minecraft.scoreboard.ScorePlayerTeam;
+import net.minecraft.scoreboard.Scoreboard;
 import net.minecraft.util.AxisAlignedBB;
+import net.minecraft.util.ChatComponentStyle;
+import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.ClassInheritanceMultiMap;
+import net.minecraft.util.EnumChatFormatting;
+import net.minecraft.util.IChatComponent;
 import net.minecraft.util.MathHelper;
 import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraft.world.World;
@@ -596,6 +603,176 @@ public final class TickOptTest {
                 0, false, 0, 0.0, 0.0, 0.0, true, true, 0, 0, 0, 20.0f, true, false, true, false), "targets");
     }
 
+    private static final class CustomLightFX extends EntityFX {
+        int customCalls;
+        CustomLightFX() { super(null, 0, 0, 0); }
+        @Override public int func_70070_b(float partial) {
+            customCalls++;
+            return 0x00F000F0;
+        }
+    }
+
+    private static final class StockBossEntity extends Entity implements IBossDisplayData {
+        String name = "Wither Boss";
+        StockBossEntity() { super(null); }
+        @Override public String func_70005_c_() { return name; }
+        @Override public float func_110138_aP() { return 300.0F; }
+        @Override public float func_110143_aJ() { return 150.0F; }
+        @Override protected void func_70088_a() {}
+        @Override protected void func_70037_a(net.minecraft.nbt.NBTTagCompound tag) {}
+        @Override protected void func_70014_b(net.minecraft.nbt.NBTTagCompound tag) {}
+    }
+
+    private static final class CustomNameBoss extends Entity implements IBossDisplayData {
+        int displayCalls;
+        CustomNameBoss() { super(null); }
+        @Override public IChatComponent func_145748_c_() {
+            displayCalls++;
+            return new ChatComponentText("CustomDisplay");
+        }
+        @Override public float func_110138_aP() { return 100.0F; }
+        @Override public float func_110143_aJ() { return 50.0F; }
+        @Override protected void func_70088_a() {}
+        @Override protected void func_70037_a(net.minecraft.nbt.NBTTagCompound tag) {}
+        @Override protected void func_70014_b(net.minecraft.nbt.NBTTagCompound tag) {}
+    }
+
+    private static final class CustomScoreTeam extends ScorePlayerTeam {
+        CustomScoreTeam(Scoreboard sb, String name) { super(sb, name); }
+        @Override public String func_142053_d(String input) { return "[" + input + "]"; }
+    }
+
+    private static void testParticleBrightness() {
+        CustomLightFX custom = allocate(CustomLightFX.class);
+        int lit = TickOpt.particleBrightness(custom, 0.5F);
+        require(lit == 0x00F000F0 && custom.customCalls == 1,
+                "EntityFX subclass overriding func_70070_b must invoke its override");
+    }
+
+    private static final class DynamicChatComponent extends ChatComponentStyle {
+        String text = "dyn1";
+        @Override public String func_150261_e() { return text; }
+        @Override public IChatComponent func_150259_f() {
+            DynamicChatComponent copy = new DynamicChatComponent();
+            copy.text = this.text;
+            return copy;
+        }
+    }
+
+    private static void testCachedChatText() {
+        TickOpt.clearChatCacheForTest();
+        require("".equals(TickOpt.cachedChatText(null)), "null chat component -> empty string");
+
+        ChatComponentText line = new ChatComponentText("");
+        ChatComponentText s1 = new ChatComponentText("Hello ");
+        s1.func_150256_b().func_150238_a(EnumChatFormatting.GOLD);
+        ChatComponentText s2 = new ChatComponentText("Hypixel");
+        s2.func_150256_b().func_150227_a(Boolean.TRUE);
+        line.func_150257_a(s1);
+        line.func_150257_a(s2);
+
+        String expected = line.func_150254_d();
+        String first = TickOpt.cachedChatText(line);
+        String second = TickOpt.cachedChatText(line);
+        require(expected.equals(first), "chat text must match vanilla");
+        require(first == second, "repeat chat text call must return cached String identity");
+
+        // Appending a sibling invalidates immediately via sibling count check
+        line.func_150257_a(new ChatComponentText("!"));
+        String updated = TickOpt.cachedChatText(line);
+        require(line.func_150254_d().equals(updated) && !updated.equals(first),
+                "appending sibling must invalidate chat cache");
+
+        // Dynamic non-ChatComponentText root or sibling must NOT be cached
+        DynamicChatComponent dynRoot = new DynamicChatComponent();
+        require(dynRoot.func_150254_d().equals(TickOpt.cachedChatText(dynRoot)), "dynamic root fallback 1");
+        dynRoot.text = "dyn2";
+        require(dynRoot.func_150254_d().equals(TickOpt.cachedChatText(dynRoot)), "dynamic root must not cache");
+
+        ChatComponentText withDynamicSib = new ChatComponentText("");
+        DynamicChatComponent dynSib = new DynamicChatComponent();
+        withDynamicSib.func_150257_a(dynSib);
+        String d1 = TickOpt.cachedChatText(withDynamicSib);
+        dynSib.text = "changed";
+        String d2 = TickOpt.cachedChatText(withDynamicSib);
+        require(withDynamicSib.func_150254_d().equals(d2) && !d1.equals(d2),
+                "ChatComponentText with non-ChatComponentText sibling must not be cached");
+
+        // Nested grandchild (depth > 1) must NOT be cached (mutable subtree protection)
+        ChatComponentText withGrandchild = new ChatComponentText("");
+        ChatComponentText child = new ChatComponentText("child");
+        child.func_150257_a(new ChatComponentText("grandchild"));
+        withGrandchild.func_150257_a(child);
+        String g1 = TickOpt.cachedChatText(withGrandchild);
+        child.func_150257_a(new ChatComponentText("2"));
+        String g2 = TickOpt.cachedChatText(withGrandchild);
+        require(withGrandchild.func_150254_d().equals(g2) && !g1.equals(g2),
+                "nested grandchild mutation must never serve stale text");
+
+        TickOpt.clearVisualCaches();
+    }
+
+    private static void testBossDisplayName() {
+        TickOpt.clearBossCacheForTest();
+        StockBossEntity boss = allocate(StockBossEntity.class);
+        boss.name = "\u00a7eHypixel Lobby";
+        String n1 = TickOpt.bossDisplayName(boss);
+        String n2 = TickOpt.bossDisplayName(boss);
+        require("\u00a7eHypixel Lobby\u00a7r".equals(n1) && n1 == n2,
+                "stock boss display name must cache formatted String");
+
+        boss.name = "\u00a7bSkyWars";
+        String n3 = TickOpt.bossDisplayName(boss);
+        require("\u00a7bSkyWars\u00a7r".equals(n3) && n3 != n1,
+                "changed boss name must update cached formatted String");
+
+        CustomNameBoss custom = allocate(CustomNameBoss.class);
+        String cn = TickOpt.bossDisplayName(custom);
+        require("CustomDisplay\u00a7r".equals(cn) && custom.displayCalls == 1,
+                "boss overriding func_145748_c_ must bypass cache");
+
+        TickOpt.clearVisualCaches();
+    }
+
+    private static void testScoreboardHelpers() {
+        TickOpt.clearScoreboardCacheForTest();
+        Scoreboard sb = new Scoreboard();
+        ScorePlayerTeam team = sb.func_96527_f("t1");
+        team.func_96666_b("\u00a7a[MVP] ");
+        team.func_96662_c(" \u00a77#1");
+
+        String p = "Player1";
+        require(p == TickOpt.formatScoreTeamName(null, p), "null team returns playerName");
+        String f1 = TickOpt.formatScoreTeamName(team, p);
+        String f2 = TickOpt.formatScoreTeamName(team, p);
+        require(ScorePlayerTeam.func_96667_a(team, p).equals(f1) && f1 == f2,
+                "repeat team format must return cached String identity");
+
+        // Changing prefix must miss and return updated string
+        team.func_96666_b("\u00a7b[MVP+] ");
+        String f3 = TickOpt.formatScoreTeamName(team, p);
+        require(ScorePlayerTeam.func_96667_a(team, p).equals(f3) && !f3.equals(f1),
+                "updated team prefix must invalidate cache");
+
+        // Custom ScorePlayerTeam subclass must bypass cache and use override
+        CustomScoreTeam customTeam = new CustomScoreTeam(sb, "t2");
+        require("[Player1]".equals(TickOpt.formatScoreTeamName(customTeam, p)),
+                "ScorePlayerTeam subclass must use its func_142053_d override");
+
+        // Score points cache [-64..255] and out-of-range fallback
+        for (int pts : new int[]{-100, -64, 0, 15, 255, 256, 9999}) {
+            String s1 = TickOpt.formatScorePoints(pts);
+            String s2 = TickOpt.formatScorePoints(pts);
+            String exp = EnumChatFormatting.RED + "" + pts;
+            require(exp.equals(s1), "score points mismatch for " + pts);
+            if (pts >= -64 && pts < 256) {
+                require(s1 == s2, "in-range score points must be pooled for " + pts);
+            }
+        }
+        TickOpt.clearScoreboardWidthCache();
+        TickOpt.clearVisualCaches();
+    }
+
     public static void run() {
         try {
             testActiveChunkCache();
@@ -605,9 +782,13 @@ public final class TickOptTest {
             testFormatCodeIndex();
             testSortVertexData();
             testArmorStandFastTickGuards();
+            testParticleBrightness();
+            testCachedChatText();
+            testBossDisplayName();
+            testScoreboardHelpers();
         } catch (Exception e) {
             throw new AssertionError(e);
         }
-        System.out.println("PASS Wave 6A/8B TickOpt (active-chunk cache + resumable iterator, particle compaction, fast entity collisions, format lookup, stable primitive quad sort, armor stand fast-path)");
+        System.out.println("PASS Wave 6A/8B/9B-2 TickOpt (active-chunk cache + resumable iterator, particle compaction, fast entity collisions, format lookup, stable primitive quad sort, armor stand fast-path, particle light, chat cache, boss name cache, scoreboard helpers)");
     }
 }

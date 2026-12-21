@@ -5,14 +5,21 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import net.minecraft.client.gui.FontRenderer;
+import net.minecraft.client.gui.Gui;
+import net.minecraft.client.gui.GuiIngame;
+import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.multiplayer.WorldClient;
 import net.minecraft.client.particle.EntityFX;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
@@ -20,10 +27,19 @@ import net.minecraft.client.renderer.vertex.VertexFormat;
 import net.minecraft.entity.DataWatcher;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.EntityLivingBase;
+import net.minecraft.entity.boss.IBossDisplayData;
 import net.minecraft.entity.item.EntityArmorStand;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.scoreboard.Score;
+import net.minecraft.scoreboard.ScoreObjective;
+import net.minecraft.scoreboard.ScorePlayerTeam;
+import net.minecraft.scoreboard.Scoreboard;
 import net.minecraft.util.AxisAlignedBB;
+import net.minecraft.util.BlockPos;
+import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.ClassInheritanceMultiMap;
+import net.minecraft.util.EnumChatFormatting;
+import net.minecraft.util.IChatComponent;
 import net.minecraft.util.MathHelper;
 import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraft.world.World;
@@ -157,6 +173,94 @@ public final class TickOpt {
     private static int auditActiveChecks;
     private static int auditRetainChecks;
     private static int auditCollisionChecks;
+    private static int auditParticleLightChecks;
+    private static int auditChatChecks;
+    private static int auditBossChecks;
+    private static int auditScoreboardChecks;
+
+    // ---- 7. Zero-alloc particle brightness (EntityFX.func_180434_a) ----
+    private static final ClassValue<Boolean> STOCK_PARTICLE_LIGHT = new ClassValue<Boolean>() {
+        @Override protected Boolean computeValue(Class<?> type) {
+            if (!Entity.class.isAssignableFrom(type)) return Boolean.FALSE;
+            try {
+                for (Class<?> c = type; c != Entity.class; c = c.getSuperclass()) {
+                    for (Method m : c.getDeclaredMethods()) {
+                        if ("func_70070_b".equals(m.getName()) && m.getParameterTypes().length == 1
+                                && m.getParameterTypes()[0] == float.class) {
+                            return Boolean.FALSE;
+                        }
+                    }
+                }
+                return Boolean.TRUE;
+            } catch (LinkageError | SecurityException e) {
+                return Boolean.FALSE;
+            }
+        }
+    };
+    private static final BlockPos.MutableBlockPos PARTICLE_POS = new BlockPos.MutableBlockPos();
+
+    // ---- 8. Cached GuiNewChat formatted text (GuiNewChat.func_146230_a) ----
+    private static final int CHAT_CACHE_SIZE = 64;
+    private static final int CHAT_CACHE_MASK = CHAT_CACHE_SIZE - 1;
+    private static final class ChatEntry {
+        final WeakReference<IChatComponent> ref;
+        final String text;
+        final int siblings;
+        ChatEntry(IChatComponent component, String text, int siblings) {
+            this.ref = new WeakReference<>(component);
+            this.text = text;
+            this.siblings = siblings;
+        }
+    }
+    private static final ChatEntry[] chatEntries = new ChatEntry[CHAT_CACHE_SIZE];
+
+    // ---- 9. Cached BossStatus display name (BossStatus.func_82824_a) ----
+    private static final ClassValue<Boolean> STOCK_BOSS_NAME = new ClassValue<Boolean>() {
+        @Override protected Boolean computeValue(Class<?> type) {
+            if (!Entity.class.isAssignableFrom(type)) return Boolean.FALSE;
+            try {
+                for (Class<?> c = type; c != Entity.class; c = c.getSuperclass()) {
+                    for (Method m : c.getDeclaredMethods()) {
+                        if (m.getParameterTypes().length != 0) continue;
+                        String name = m.getName();
+                        if ("func_145748_c_".equals(name) || "func_174823_aP".equals(name)
+                                || "func_110124_au".equals(name)) {
+                            return Boolean.FALSE;
+                        }
+                    }
+                }
+                return Boolean.TRUE;
+            } catch (LinkageError | SecurityException e) {
+                return Boolean.FALSE;
+            }
+        }
+    };
+    private static String lastBossRawName;
+    private static String lastBossFormattedName;
+
+    // ---- 10. Zero-alloc GuiIngame scoreboard rendering (GuiIngame.func_180475_a) ----
+    private static final int SCORE_RED_MIN = -64;
+    private static final int SCORE_RED_MAX = 256;
+    private static final String[] SCORE_RED_STRINGS = new String[SCORE_RED_MAX - SCORE_RED_MIN];
+    static {
+        for (int i = SCORE_RED_MIN; i < SCORE_RED_MAX; ++i) {
+            SCORE_RED_STRINGS[i - SCORE_RED_MIN] = EnumChatFormatting.RED + "" + i;
+        }
+    }
+    private static final int SB_CACHE_SIZE = 32;
+    private static final int SB_CACHE_MASK = SB_CACHE_SIZE - 1;
+    private static final String[] sbPrefix = new String[SB_CACHE_SIZE];
+    private static final String[] sbPlayer = new String[SB_CACHE_SIZE];
+    private static final String[] sbSuffix = new String[SB_CACHE_SIZE];
+    private static final String[] sbFormatted = new String[SB_CACHE_SIZE];
+    private static final String[] sbWidthName = new String[SB_CACHE_SIZE];
+    private static final String[] sbWidthScore = new String[SB_CACHE_SIZE];
+    private static final FontRenderer[] sbWidthFont = new FontRenderer[SB_CACHE_SIZE];
+    private static final int[] sbWidthVal = new int[SB_CACHE_SIZE];
+    private static int sbWidthFontFlags = -1;
+    private static final ArrayList<Score> sbScratch = new ArrayList<>(32);
+    private static final String[] sbRowNames = new String[15];
+    private static final String[] sbRowScores = new String[15];
 
     private static final class SortScratch {
         float[] distances = new float[256];
@@ -949,5 +1053,287 @@ public final class TickOpt {
             coll = entityIn.func_70114_g(other);
             if (coll != null && coll.func_72326_a(bb)) out.add(coll);
         }
+    }
+
+    // ---- 7. Zero-alloc particle brightness (EntityFX.func_180434_a) ----
+
+    /**
+     * Exact zero-allocation replacement for {@code fx.func_70070_b(partialTicks)} in
+     * {@code EntityFX.func_180434_a}, reusing a single {@code MutableBlockPos} on the client render thread.
+     */
+    public static int particleBrightness(EntityFX fx, float partialTicks) {
+        if (fx != null && STOCK_PARTICLE_LIGHT.get(fx.getClass()).booleanValue()) {
+            World world = fx.field_70170_p;
+            if (world != null && world.getClass() == WorldClient.class) {
+                BlockPos.MutableBlockPos pos = PARTICLE_POS.func_181079_c(
+                        MathHelper.func_76128_c(fx.field_70165_t),
+                        MathHelper.func_76128_c(fx.field_70163_u + (double) fx.func_70047_e()),
+                        MathHelper.func_76128_c(fx.field_70161_v));
+                int light = world.func_175667_e(pos) ? world.func_175626_b(pos, 0) : 0;
+                if (Vulkan.audit() && auditParticleLightChecks < AUDIT_LIMIT) {
+                    if (light != fx.func_70070_b(partialTicks)) {
+                        throw new AssertionError("Particle brightness diverged for " + fx.getClass().getName());
+                    }
+                    auditParticleLightChecks++;
+                }
+                return light;
+            }
+        }
+        return fx.func_70070_b(partialTicks);
+    }
+
+    // ---- 8. Cached GuiNewChat formatted text (GuiNewChat.func_146230_a) ----
+
+    private static boolean isPureLeafTextTree(IChatComponent root, List<IChatComponent> siblings) {
+        if (root.getClass() != ChatComponentText.class) return false;
+        for (int i = 0, n = siblings.size(); i < n; ++i) {
+            IChatComponent sib = siblings.get(i);
+            if (sib == null || sib.getClass() != ChatComponentText.class || !sib.func_150253_a().isEmpty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Identity-keyed weak cache for {@code IChatComponent.func_150254_d()} in {@code GuiNewChat.drawChat},
+     * eliminating per-frame {@code StringBuilder}/{@code char[]} allocations across visible chat lines.
+     */
+    public static String cachedChatText(IChatComponent component) {
+        if (component == null) return "";
+        if (component.getClass() != ChatComponentText.class) {
+            return component.func_150254_d();
+        }
+        List<IChatComponent> siblings = component.func_150253_a();
+        int sibs = siblings.size();
+        int idx = System.identityHashCode(component) & CHAT_CACHE_MASK;
+        ChatEntry e1 = chatEntries[idx];
+        if (e1 != null && e1.ref.get() == component && e1.siblings == sibs) {
+            if (Vulkan.audit() && auditChatChecks < AUDIT_LIMIT) {
+                if (!e1.text.equals(component.func_150254_d()))
+                    throw new AssertionError("Cached chat text diverged");
+                auditChatChecks++;
+            }
+            return e1.text;
+        }
+        int alt = idx ^ 1;
+        ChatEntry e2 = chatEntries[alt];
+        if (e2 != null && e2.ref.get() == component && e2.siblings == sibs) {
+            if (Vulkan.audit() && auditChatChecks < AUDIT_LIMIT) {
+                if (!e2.text.equals(component.func_150254_d()))
+                    throw new AssertionError("Cached chat text diverged");
+                auditChatChecks++;
+            }
+            return e2.text;
+        }
+        String text = component.func_150254_d();
+        if (isPureLeafTextTree(component, siblings)) {
+            int dst = (e1 == null || e1.ref.get() == null) ? idx
+                    : (e2 == null || e2.ref.get() == null) ? alt : idx;
+            chatEntries[dst] = new ChatEntry(component, text, sibs);
+        }
+        return text;
+    }
+
+    static void clearChatCacheForTest() {
+        Arrays.fill(chatEntries, null);
+        auditChatChecks = 0;
+    }
+
+    // ---- 9. Cached BossStatus display name (BossStatus.func_82824_a) ----
+
+    /**
+     * Zero-allocation replacement for {@code boss.func_145748_c_().func_150254_d()} in
+     * {@code BossStatus.setBossStatus}, avoiding per-frame UUID/NBT hover serialization.
+     */
+    public static String bossDisplayName(IBossDisplayData boss) {
+        if (boss instanceof Entity && STOCK_BOSS_NAME.get(boss.getClass()).booleanValue()) {
+            String raw = ((Entity) boss).func_70005_c_();
+            if (raw != null) {
+                String formatted;
+                if (raw == lastBossRawName && lastBossFormattedName != null) {
+                    formatted = lastBossFormattedName;
+                } else {
+                    formatted = raw + "\u00a7r";
+                    lastBossRawName = raw;
+                    lastBossFormattedName = formatted;
+                }
+                if (Vulkan.audit() && auditBossChecks < AUDIT_LIMIT) {
+                    if (!formatted.equals(boss.func_145748_c_().func_150254_d()))
+                        throw new AssertionError("Boss display name diverged");
+                    auditBossChecks++;
+                }
+                return formatted;
+            }
+        }
+        return boss.func_145748_c_().func_150254_d();
+    }
+
+    static void clearBossCacheForTest() {
+        lastBossRawName = null;
+        lastBossFormattedName = null;
+        auditBossChecks = 0;
+    }
+
+    // ---- 10. Zero-alloc GuiIngame scoreboard rendering (GuiIngame.func_180475_a) ----
+
+    static String formatScoreTeamName(ScorePlayerTeam team, String playerName) {
+        if (team == null) return playerName;
+        if (team.getClass() != ScorePlayerTeam.class) return ScorePlayerTeam.func_96667_a(team, playerName);
+        String pre = team.func_96668_e();
+        String suf = team.func_96663_f();
+        if (pre == null) pre = "";
+        if (suf == null) suf = "";
+        if (pre.isEmpty() && suf.isEmpty()) return playerName;
+        int idx = (System.identityHashCode(pre) ^ (System.identityHashCode(playerName) * 31)
+                ^ (System.identityHashCode(suf) * 17)) & SB_CACHE_MASK;
+        if (sbPrefix[idx] == pre && sbPlayer[idx] == playerName && sbSuffix[idx] == suf) {
+            return sbFormatted[idx];
+        }
+        String formatted = ScorePlayerTeam.func_96667_a(team, playerName);
+        sbPrefix[idx] = pre;
+        sbPlayer[idx] = playerName;
+        sbSuffix[idx] = suf;
+        sbFormatted[idx] = formatted;
+        return formatted;
+    }
+
+    static String formatScorePoints(int points) {
+        if (points >= SCORE_RED_MIN && points < SCORE_RED_MAX) {
+            return SCORE_RED_STRINGS[points - SCORE_RED_MIN];
+        }
+        return EnumChatFormatting.RED + "" + points;
+    }
+
+    private static int cachedScoreRowWidth(FontRenderer font, String rowName, String scoreStr) {
+        int flags = (font.func_82883_a() ? 1 : 0) | (font.func_78260_a() ? 2 : 0);
+        if (flags != sbWidthFontFlags) {
+            Arrays.fill(sbWidthFont, null);
+            Arrays.fill(sbWidthName, null);
+            Arrays.fill(sbWidthScore, null);
+            Arrays.fill(sbWidthVal, 0);
+            sbWidthFontFlags = flags;
+        }
+        int idx = (System.identityHashCode(rowName) ^ (System.identityHashCode(scoreStr) * 31)) & SB_CACHE_MASK;
+        if (sbWidthFont[idx] == font && sbWidthName[idx] == rowName && sbWidthScore[idx] == scoreStr) {
+            return sbWidthVal[idx];
+        }
+        int w = font.func_78256_a(rowName + ": " + scoreStr);
+        sbWidthFont[idx] = font;
+        sbWidthName[idx] = rowName;
+        sbWidthScore[idx] = scoreStr;
+        sbWidthVal[idx] = w;
+        return w;
+    }
+
+    /**
+     * Exact zero-allocation replacement for {@code GuiIngame.func_180475_a} (renderScoreboard).
+     * Reuses a scratch list and small identity caches for team formatting, red score strings,
+     * and row widths while preserving exact vanilla truncation and draw order.
+     */
+    public static boolean renderScoreboard(GuiIngame gui, ScoreObjective objective, ScaledResolution scaledRes) {
+        if (gui == null || objective == null || scaledRes == null) return false;
+        FontRenderer font = gui.func_175179_f();
+        if (font == null) return false;
+        Scoreboard scoreboard = objective.func_96682_a();
+        Collection<Score> raw = scoreboard.func_96534_i(objective);
+        sbScratch.clear();
+        for (Score s : raw) {
+            if (s != null) {
+                String name = s.func_96653_e();
+                if (name != null && !name.startsWith("#")) {
+                    sbScratch.add(s);
+                }
+            }
+        }
+        int filteredSize = sbScratch.size();
+        int start = 0;
+        if (filteredSize > 15) {
+            int skip = raw.size() - 15;
+            if (skip > 0) start = Math.min(filteredSize, skip);
+        }
+        int count = filteredSize - start;
+        if (count > sbRowNames.length) {
+            sbScratch.clear();
+            return false;
+        }
+        String title = objective.func_96678_d();
+        int maxWidth = font.func_78256_a(title);
+        boolean audit = Vulkan.audit() && auditScoreboardChecks < AUDIT_LIMIT;
+        for (int i = 0; i < count; ++i) {
+            Score score = sbScratch.get(start + i);
+            String playerName = score.func_96653_e();
+            ScorePlayerTeam team = scoreboard.func_96509_i(playerName);
+            String rowName = formatScoreTeamName(team, playerName);
+            String scoreStr = formatScorePoints(score.func_96652_c());
+            sbRowNames[i] = rowName;
+            sbRowScores[i] = scoreStr;
+            int w = cachedScoreRowWidth(font, rowName, scoreStr);
+            if (audit) {
+                String expectedName = ScorePlayerTeam.func_96667_a(team, playerName);
+                String expectedScore = EnumChatFormatting.RED + "" + score.func_96652_c();
+                if (!rowName.equals(expectedName) || !scoreStr.equals(expectedScore)
+                        || w != font.func_78256_a(expectedName + ": " + expectedScore)) {
+                    throw new AssertionError("Scoreboard cache diverged from vanilla");
+                }
+            }
+            if (w > maxWidth) maxWidth = w;
+        }
+        if (audit) auditScoreboardChecks++;
+        int fontH = font.field_78288_b;
+        int totalH = count * fontH;
+        int baseY = scaledRes.func_78328_b() / 2 + totalH / 3;
+        int margin = 3;
+        int leftX = scaledRes.func_78326_a() - maxWidth - margin;
+        int rightX = scaledRes.func_78326_a() - margin + 2;
+        for (int i = 0; i < count; ++i) {
+            int row = i + 1;
+            int y = baseY - row * fontH;
+            String rowName = sbRowNames[i];
+            String scoreStr = sbRowScores[i];
+            Gui.func_73734_a(leftX - 2, y, rightX, y + fontH, 1342177280);
+            font.func_78276_b(rowName, leftX, y, 553648127);
+            font.func_78276_b(scoreStr, rightX - font.func_78256_a(scoreStr), y, 553648127);
+            if (row == count) {
+                Gui.func_73734_a(leftX - 2, y - fontH - 1, rightX, y - 1, 1610612736);
+                Gui.func_73734_a(leftX - 2, y - 1, rightX, y, 1342177280);
+                font.func_78276_b(title, leftX + maxWidth / 2 - font.func_78256_a(title) / 2,
+                        y - fontH, 553648127);
+            }
+        }
+        sbScratch.clear();
+        for (int i = 0; i < count; ++i) {
+            sbRowNames[i] = null;
+            sbRowScores[i] = null;
+        }
+        return true;
+    }
+
+    public static void clearScoreboardWidthCache() {
+        Arrays.fill(sbWidthName, null);
+        Arrays.fill(sbWidthScore, null);
+        Arrays.fill(sbWidthFont, null);
+        Arrays.fill(sbWidthVal, 0);
+        sbWidthFontFlags = -1;
+    }
+
+    public static void clearVisualCaches() {
+        Arrays.fill(chatEntries, null);
+        lastBossRawName = null;
+        lastBossFormattedName = null;
+        Arrays.fill(sbPrefix, null);
+        Arrays.fill(sbPlayer, null);
+        Arrays.fill(sbSuffix, null);
+        Arrays.fill(sbFormatted, null);
+        clearScoreboardWidthCache();
+    }
+
+    static void clearScoreboardCacheForTest() {
+        Arrays.fill(sbPrefix, null);
+        Arrays.fill(sbPlayer, null);
+        Arrays.fill(sbSuffix, null);
+        Arrays.fill(sbFormatted, null);
+        clearScoreboardWidthCache();
+        auditScoreboardChecks = 0;
     }
 }

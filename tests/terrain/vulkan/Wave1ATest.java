@@ -8,6 +8,7 @@ import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.entity.layers.LayerArmorBase;
 import net.minecraft.client.renderer.entity.layers.LayerBipedArmor;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.item.EntityArmorStand;
 import net.minecraft.item.ItemArmor;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
@@ -118,6 +119,26 @@ public final class Wave1ATest {
             throw new AssertionError("Valid count drifted after eviction: " + Labels.validCount());
         if (overflow.dim.id != first.dim.id)
             throw new AssertionError("Evicted label mesh ID was not reused");
+
+        // Multi-atlas plate eligibility checks
+        Labels.Label multi = Labels.resolve("Multi-Atlas", null, 40);
+        multi.dim.draws = 2;
+        multi.dim.x = -20;
+        multi.dim.y = 0;
+        multi.bright.draws = 3;
+        multi.bright.x = -20;
+        multi.bright.y = 0;
+        if (Labels.canReplayPlate(multi, 20, 0))
+            throw new AssertionError("Multi-draw label must not qualify as singlePlate");
+        if (!Labels.canReplayMultiPlate(multi, 20, 0))
+            throw new AssertionError("Valid multi-draw label must qualify for multiPlate");
+        if (Labels.canReplayMultiPlate(multi, 20, -10))
+            throw new AssertionError("Y-offset mismatch must reject multiPlate");
+        multi.bright.draws = Labels.ATLASES + 1;
+        if (Labels.canReplayMultiPlate(multi, 20, 0))
+            throw new AssertionError("Overflowed atlas count must reject multiPlate");
+        if (Labels.canReplayMultiPlate(Labels.UNCACHEABLE, 20, 0))
+            throw new AssertionError("UNCACHEABLE sentinel must reject multiPlate");
         if (!Labels.isCachedNegative(obfuscated))
             throw new AssertionError("Negative entry was unexpectedly evicted by valid insertion");
 
@@ -305,12 +326,54 @@ public final class Wave1ATest {
         }
     }
 
+    private static void testNamesAndEntityLight() throws Exception {
+        // Two-way Names cache: two entities whose entityIds collide mod 4096 must not thrash
+        Names.clear();
+        if (!Names.stock(EntityArmorStand.class))
+            throw new AssertionError("EntityArmorStand must be recognized as stock display name");
+        StubEntity entA = new StubEntity(0, 0, 0, new AxisAlignedBB(0, 0, 0, 1, 2, 1));
+        StubEntity entB = new StubEntity(0, 0, 0, new AxisAlignedBB(0, 0, 0, 1, 2, 1));
+        entA.func_145769_d(42);
+        entB.func_145769_d(42 + 4096);
+        String nameA = "\u00a76Hypixel Top #1";
+        String nameB = "\u00a7bHypixel Top #2";
+        Names eA1 = Names.entry(entA, nameA);
+        Names eB1 = Names.entry(entB, nameB);
+        if (eA1 == null || eB1 == null
+                || !"\u00a76Hypixel Top #1\u00a7r".equals(eA1.formatted)
+                || !"\u00a7bHypixel Top #2\u00a7r".equals(eB1.formatted)) {
+            throw new AssertionError("Names.entry formatted mismatch");
+        }
+        if (Names.entry(entA, nameA) != eA1 || Names.entry(entB, nameB) != eB1) {
+            throw new AssertionError("2-way Names cache thrashed colliding entityIds mod 4096");
+        }
+        Names.clear();
+
+        // EntityLight.packPos injectivity across negative/positive coords and Y [0..255]
+        int[][] coords = {
+            {0, 0, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 255, 0},
+            {-33554432, 0, -33554432}, {33554431, 255, 33554431},
+            {-123456, 64, 654321}, {123456, 65, -654321}
+        };
+        long[] packed = new long[coords.length];
+        for (int i = 0; i < coords.length; ++i) {
+            packed[i] = EntityLight.packPos(coords[i][0], coords[i][1], coords[i][2]);
+            int slot = EntityLight.posSlot(coords[i][0], coords[i][1], coords[i][2]);
+            if (slot < 0 || slot >= 1024) throw new AssertionError("EntityLight.posSlot out of bounds: " + slot);
+            for (int j = 0; j < i; ++j) {
+                if (packed[i] == packed[j]) throw new AssertionError("EntityLight.packPos collision between " + i + " and " + j);
+            }
+        }
+        EntityLight.clear();
+    }
+
     public static void run() throws Exception {
         testLabels();
         testEvents();
         testHolograms();
+        testNamesAndEntityLight();
         testArmor();
-        System.out.println("PASS Wave 1A runtime tests (Labels, Events, Holograms, Armor)");
+        System.out.println("PASS Wave 1A/9B-2 runtime tests (Labels, Events, Holograms, Names, EntityLight, Armor)");
     }
 
     private Wave1ATest() {}

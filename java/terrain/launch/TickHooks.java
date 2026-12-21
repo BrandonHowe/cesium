@@ -34,6 +34,12 @@ final class TickHooks implements Opcodes {
     private static final String WORLD_CLIENT = "net/minecraft/client/multiplayer/WorldClient";
     private static final String EFFECT_RENDERER = "net/minecraft/client/particle/EffectRenderer";
     private static final String ENTITY_FX = "net/minecraft/client/particle/EntityFX";
+    private static final String GUI_NEW_CHAT = "net/minecraft/client/gui/GuiNewChat";
+    private static final String CHAT_LINE = "net/minecraft/client/gui/ChatLine";
+    private static final String CHAT_COMPONENT = "net/minecraft/util/IChatComponent";
+    private static final String GUI_INGAME = "net/minecraft/client/gui/GuiIngame";
+    private static final String BOSS_STATUS = "net/minecraft/entity/boss/BossStatus";
+    private static final String BOSS_DISPLAY = "net/minecraft/entity/boss/IBossDisplayData";
     private static final String ENTITY = "net/minecraft/entity/Entity";
     private static final String AABB = "net/minecraft/util/AxisAlignedBB";
     private static final String FONT = "net/minecraft/client/gui/FontRenderer";
@@ -54,6 +60,14 @@ final class TickHooks implements Opcodes {
             return !Boolean.getBoolean("nativeterrain.noActiveChunkCache");
         if ("net.minecraft.client.particle.EffectRenderer".equals(mappedName))
             return !Boolean.getBoolean("nativeterrain.noFastParticleTick");
+        if ("net.minecraft.client.particle.EntityFX".equals(mappedName))
+            return !Boolean.getBoolean("nativeterrain.noFastParticleLight");
+        if ("net.minecraft.client.gui.GuiNewChat".equals(mappedName))
+            return !Boolean.getBoolean("nativeterrain.noChatTextCache");
+        if ("net.minecraft.client.gui.GuiIngame".equals(mappedName))
+            return !Boolean.getBoolean("nativeterrain.noFastScoreboard");
+        if ("net.minecraft.entity.boss.BossStatus".equals(mappedName))
+            return !Boolean.getBoolean("nativeterrain.noBossNameCache");
         if ("net.minecraft.client.gui.FontRenderer".equals(mappedName))
             return !Boolean.getBoolean("nativeterrain.noFontAllocFix");
         if ("net.minecraft.client.renderer.WorldRenderer".equals(mappedName))
@@ -78,6 +92,18 @@ final class TickHooks implements Opcodes {
         }
         if (EFFECT_RENDERER.equals(type.name)) {
             return !Boolean.getBoolean("nativeterrain.noFastParticleTick") && patchEffectRendererLayer(type);
+        }
+        if (ENTITY_FX.equals(type.name)) {
+            return !Boolean.getBoolean("nativeterrain.noFastParticleLight") && patchParticleLight(type);
+        }
+        if (GUI_NEW_CHAT.equals(type.name)) {
+            return !Boolean.getBoolean("nativeterrain.noChatTextCache") && patchGuiNewChat(type);
+        }
+        if (GUI_INGAME.equals(type.name)) {
+            return !Boolean.getBoolean("nativeterrain.noFastScoreboard") && patchGuiIngameScoreboard(type);
+        }
+        if (BOSS_STATUS.equals(type.name)) {
+            return !Boolean.getBoolean("nativeterrain.noBossNameCache") && patchBossStatus(type);
         }
         if (FONT.equals(type.name)) {
             return !Boolean.getBoolean("nativeterrain.noFontAllocFix") && patchFontFormatLookup(type);
@@ -634,6 +660,117 @@ final class TickHooks implements Opcodes {
 
             method.instructions.insertBefore(op0, guard);
             method.instructions.insert(op1, join);
+            return true;
+        }
+        return false;
+    }
+
+    // ---- 5. EntityFX.func_180434_a (renderParticle zero-alloc brightness) ----
+
+    static boolean patchParticleLight(ClassNode type) {
+        if (!ENTITY_FX.equals(type.name)) return false;
+        String desc = "(L" + WORLD_RENDERER + ";L" + ENTITY + ";FFFFFF)V";
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_180434_a".equals(method.name) || !desc.equals(method.desc)) continue;
+            if (callsOpt(method, "particleBrightness")) return false;
+            boolean changed = false;
+            for (AbstractInsnNode n : method.instructions.toArray()) {
+                if (n.getOpcode() != INVOKEVIRTUAL) continue;
+                MethodInsnNode call = (MethodInsnNode) n;
+                if ("func_70070_b".equals(call.name) && "(F)I".equals(call.desc)
+                        && (ENTITY_FX.equals(call.owner) || ENTITY.equals(call.owner))) {
+                    method.instructions.set(n, new MethodInsnNode(INVOKESTATIC, OPT, "particleBrightness",
+                            "(L" + ENTITY_FX + ";F)I", false));
+                    changed = true;
+                }
+            }
+            if (changed) return true;
+        }
+        return false;
+    }
+
+    // ---- 6. GuiNewChat.func_146230_a (drawChat cached formatted text) ----
+
+    static boolean patchGuiNewChat(ClassNode type) {
+        if (!GUI_NEW_CHAT.equals(type.name)) return false;
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_146230_a".equals(method.name) || !"(I)V".equals(method.desc)) continue;
+            if (callsOpt(method, "cachedChatText")) return false;
+            boolean changed = false;
+            for (AbstractInsnNode n : method.instructions.toArray()) {
+                if (!isCall(n, INVOKEVIRTUAL, CHAT_LINE, "func_151461_a", "()L" + CHAT_COMPONENT + ";")) continue;
+                AbstractInsnNode next = nextStraightOp(n);
+                if (!isCall(next, INVOKEINTERFACE, CHAT_COMPONENT, "func_150254_d", "()Ljava/lang/String;")) continue;
+                method.instructions.set(next, new MethodInsnNode(INVOKESTATIC, OPT, "cachedChatText",
+                        "(L" + CHAT_COMPONENT + ";)Ljava/lang/String;", false));
+                changed = true;
+            }
+            if (changed) return true;
+        }
+        return false;
+    }
+
+    // ---- 7. BossStatus.func_82824_a (setBossStatus cached display name) ----
+
+    static boolean patchBossStatus(ClassNode type) {
+        if (!BOSS_STATUS.equals(type.name)) return false;
+        String desc = "(L" + BOSS_DISPLAY + ";Z)V";
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_82824_a".equals(method.name) || !desc.equals(method.desc)) continue;
+            if (callsOpt(method, "bossDisplayName")) return false;
+            for (AbstractInsnNode n : method.instructions.toArray()) {
+                if (!isCall(n, INVOKEINTERFACE, BOSS_DISPLAY, "func_145748_c_", "()L" + CHAT_COMPONENT + ";"))
+                    continue;
+                AbstractInsnNode next = nextStraightOp(n);
+                if (!isCall(next, INVOKEINTERFACE, CHAT_COMPONENT, "func_150254_d", "()Ljava/lang/String;"))
+                    continue;
+                method.instructions.remove(next);
+                method.instructions.set(n, new MethodInsnNode(INVOKESTATIC, OPT, "bossDisplayName",
+                        "(L" + BOSS_DISPLAY + ";)Ljava/lang/String;", false));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ---- 8. GuiIngame.func_180475_a (renderScoreboard zero-alloc path) ----
+
+    static boolean patchGuiIngameScoreboard(ClassNode type) {
+        if (!GUI_INGAME.equals(type.name)) return false;
+        String desc = "(Lnet/minecraft/scoreboard/ScoreObjective;Lnet/minecraft/client/gui/ScaledResolution;)V";
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_180475_a".equals(method.name) || !desc.equals(method.desc)) continue;
+            if (callsOpt(method, "renderScoreboard")) return false;
+            boolean hasFilter = false, hasFormatTeam = false, hasDrawRect = false;
+            for (AbstractInsnNode n : method.instructions.toArray()) {
+                if (isCall(n, INVOKESTATIC, "com/google/common/collect/Iterables", "filter",
+                        "(Ljava/lang/Iterable;Lcom/google/common/base/Predicate;)Ljava/lang/Iterable;"))
+                    hasFilter = true;
+                if (isCall(n, INVOKESTATIC, "net/minecraft/scoreboard/ScorePlayerTeam", "func_96667_a",
+                        "(Lnet/minecraft/scoreboard/Team;Ljava/lang/String;)Ljava/lang/String;"))
+                    hasFormatTeam = true;
+                if (isCall(n, INVOKESTATIC, GUI_INGAME, "func_73734_a", "(IIIII)V")
+                        || isCall(n, INVOKESTATIC, "net/minecraft/client/gui/Gui", "func_73734_a", "(IIIII)V"))
+                    hasDrawRect = true;
+            }
+            if (!hasFilter || !hasFormatTeam || !hasDrawRect) return false;
+
+            LabelNode fallback = new LabelNode();
+            InsnList hook = new InsnList();
+            hook.add(new VarInsnNode(ALOAD, 0));
+            hook.add(new VarInsnNode(ALOAD, 1));
+            hook.add(new VarInsnNode(ALOAD, 2));
+            hook.add(new MethodInsnNode(INVOKESTATIC, OPT, "renderScoreboard",
+                    "(L" + GUI_INGAME + ";" + desc.substring(1, desc.length() - 1) + "Z", false));
+            hook.add(new JumpInsnNode(IFEQ, fallback));
+            hook.add(new InsnNode(RETURN));
+            hook.add(fallback);
+            hook.add(new FrameNode(F_SAME, 0, null, 0, null));
+            method.instructions.insert(hook);
             return true;
         }
         return false;

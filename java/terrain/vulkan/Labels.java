@@ -233,6 +233,23 @@ public final class Labels {
                 && a.x == -half && b.x == -half && a.y == y && b.y == y;
     }
 
+    static boolean canReplayMultiPlate(Label label, int half, int y) {
+        if (label == null || label == UNCACHEABLE) return false;
+        Run a = label.dim, b = label.bright;
+        return a.draws >= 1 && a.draws <= ATLASES && b.draws >= 1 && b.draws <= ATLASES
+                && a.x == -half && b.x == -half && a.y == y && b.y == y;
+    }
+
+    static void replayRun(Run run) {
+        hits++;
+        GlStateManager.func_179141_d();
+        GlStateManager.func_179131_c(run.red, run.green, run.blue, run.alpha);
+        for (int i = 0; i < run.draws; ++i) {
+            GlStateManager.func_179144_i(run.texture[i]);
+            Vulkan.playMesh(run.id + i);
+        }
+    }
+
     static boolean replayPlate(Label label, int half, int y) {
         if (!canReplayPlate(label, half, y)) return false;
         Run a = label.dim, b = label.bright;
@@ -361,6 +378,7 @@ public final class Labels {
         lastLabel = null;
         cache.clear();
         source = null;
+        terrain.client.TickOpt.clearScoreboardWidthCache();
     }
 
     private Labels() {}

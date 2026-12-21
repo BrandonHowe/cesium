@@ -166,6 +166,44 @@ public final class TickHooksTest implements Opcodes {
             throw new AssertionError("Missing TickOpt.fastArmorStandBaseTick in EntityArmorStand.func_70071_h_");
         if (countCall(standTick, "net/minecraft/entity/EntityLivingBase", "func_70071_h_") != 1)
             throw new AssertionError("Fallback super.onUpdate missing in EntityArmorStand.func_70071_h_");
+
+        // 6. EntityFX.func_180434_a: zero-alloc particle brightness
+        byte[] efxRaw = readClass("net/minecraft/client/particle/EntityFX");
+        byte[] efxPatched = transformAndCheckIdempotent("net/minecraft/client/particle/EntityFX", efxRaw);
+        ClassNode efxNode = verifyAndRead(efxPatched);
+        MethodNode efxRender = findMethod(efxNode, "func_180434_a",
+                "(Lnet/minecraft/client/renderer/WorldRenderer;Lnet/minecraft/entity/Entity;FFFFFF)V");
+        if (countCall(efxRender, OPT, "particleBrightness") != 1)
+            throw new AssertionError("Missing TickOpt.particleBrightness in EntityFX.func_180434_a");
+        if (countCall(efxRender, "net/minecraft/client/particle/EntityFX", "func_70070_b") != 0
+                || countCall(efxRender, "net/minecraft/entity/Entity", "func_70070_b") != 0)
+            throw new AssertionError("Unrouted func_70070_b remained in EntityFX.func_180434_a");
+
+        // 7. GuiNewChat.func_146230_a: cached formatted chat text
+        byte[] chatRaw = readClass("net/minecraft/client/gui/GuiNewChat");
+        byte[] chatPatched = transformAndCheckIdempotent("net/minecraft/client/gui/GuiNewChat", chatRaw);
+        ClassNode chatNode = verifyAndRead(chatPatched);
+        MethodNode drawChat = findMethod(chatNode, "func_146230_a", "(I)V");
+        if (countCall(drawChat, OPT, "cachedChatText") != 1)
+            throw new AssertionError("Missing TickOpt.cachedChatText in GuiNewChat.func_146230_a");
+
+        // 8. BossStatus.func_82824_a: cached boss display name
+        byte[] bossRaw = readClass("net/minecraft/entity/boss/BossStatus");
+        byte[] bossPatched = transformAndCheckIdempotent("net/minecraft/entity/boss/BossStatus", bossRaw);
+        ClassNode bossNode = verifyAndRead(bossPatched);
+        MethodNode setBoss = findMethod(bossNode, "func_82824_a",
+                "(Lnet/minecraft/entity/boss/IBossDisplayData;Z)V");
+        if (countCall(setBoss, OPT, "bossDisplayName") != 1)
+            throw new AssertionError("Missing TickOpt.bossDisplayName in BossStatus.func_82824_a");
+
+        // 9. GuiIngame.func_180475_a: zero-alloc scoreboard rendering
+        byte[] ingameRaw = readClass("net/minecraft/client/gui/GuiIngame");
+        byte[] ingamePatched = transformAndCheckIdempotent("net/minecraft/client/gui/GuiIngame", ingameRaw);
+        ClassNode ingameNode = verifyAndRead(ingamePatched);
+        MethodNode scoreboard = findMethod(ingameNode, "func_180475_a",
+                "(Lnet/minecraft/scoreboard/ScoreObjective;Lnet/minecraft/client/gui/ScaledResolution;)V");
+        if (countCall(scoreboard, OPT, "renderScoreboard") != 1)
+            throw new AssertionError("Missing TickOpt.renderScoreboard in GuiIngame.func_180475_a");
     }
 
     @SuppressWarnings("unchecked")
@@ -286,6 +324,54 @@ public final class TickHooksTest implements Opcodes {
         } finally {
             System.clearProperty("nativeterrain.noStandTickFast");
         }
+
+        // 5. noFastParticleLight
+        System.setProperty("nativeterrain.noFastParticleLight", "true");
+        try {
+            if (TickHooks.targets("net.minecraft.client.particle.EntityFX"))
+                throw new AssertionError("noFastParticleLight failed to disable target");
+            ClassNode efx = new ClassNode(ASM5);
+            new ClassReader(readClass("net/minecraft/client/particle/EntityFX")).accept(efx, 0);
+            if (TickHooks.patch(efx)) throw new AssertionError("EntityFX patched despite noFastParticleLight");
+        } finally {
+            System.clearProperty("nativeterrain.noFastParticleLight");
+        }
+
+        // 6. noChatTextCache
+        System.setProperty("nativeterrain.noChatTextCache", "true");
+        try {
+            if (TickHooks.targets("net.minecraft.client.gui.GuiNewChat"))
+                throw new AssertionError("noChatTextCache failed to disable target");
+            ClassNode chat = new ClassNode(ASM5);
+            new ClassReader(readClass("net/minecraft/client/gui/GuiNewChat")).accept(chat, 0);
+            if (TickHooks.patch(chat)) throw new AssertionError("GuiNewChat patched despite noChatTextCache");
+        } finally {
+            System.clearProperty("nativeterrain.noChatTextCache");
+        }
+
+        // 7. noBossNameCache
+        System.setProperty("nativeterrain.noBossNameCache", "true");
+        try {
+            if (TickHooks.targets("net.minecraft.entity.boss.BossStatus"))
+                throw new AssertionError("noBossNameCache failed to disable target");
+            ClassNode boss = new ClassNode(ASM5);
+            new ClassReader(readClass("net/minecraft/entity/boss/BossStatus")).accept(boss, 0);
+            if (TickHooks.patch(boss)) throw new AssertionError("BossStatus patched despite noBossNameCache");
+        } finally {
+            System.clearProperty("nativeterrain.noBossNameCache");
+        }
+
+        // 8. noFastScoreboard
+        System.setProperty("nativeterrain.noFastScoreboard", "true");
+        try {
+            if (TickHooks.targets("net.minecraft.client.gui.GuiIngame"))
+                throw new AssertionError("noFastScoreboard failed to disable target");
+            ClassNode ingame = new ClassNode(ASM5);
+            new ClassReader(readClass("net/minecraft/client/gui/GuiIngame")).accept(ingame, 0);
+            if (TickHooks.patch(ingame)) throw new AssertionError("GuiIngame patched despite noFastScoreboard");
+        } finally {
+            System.clearProperty("nativeterrain.noFastScoreboard");
+        }
     }
 
     public static void run() {
@@ -297,6 +383,6 @@ public final class TickHooksTest implements Opcodes {
         } catch (Exception e) {
             throw new AssertionError(e);
         }
-        System.out.println("PASS Wave 6A/8B TickHooks (World, WorldClient, EffectRenderer, FontRenderer, WorldRenderer, EntityArmorStand)");
+        System.out.println("PASS Wave 6A/8B/9B-2 TickHooks (World, WorldClient, EffectRenderer, EntityFX, GuiNewChat, BossStatus, GuiIngame, FontRenderer, WorldRenderer, EntityArmorStand)");
     }
 }

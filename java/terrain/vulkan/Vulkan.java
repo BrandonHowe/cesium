@@ -682,6 +682,7 @@ public final class Vulkan {
         Tiles.clear();
         EndPortals.clear();
         EntityCull.clear();
+        terrain.client.TickOpt.clearVisualCaches();
     }
     static void recordItem(int id, int mode, int count) {
         CommandRing.flush(CommandRing.FLUSH_MESH);

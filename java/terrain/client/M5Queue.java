@@ -7,8 +7,10 @@ import java.lang.reflect.Field;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
+import java.util.Set;
 import net.minecraft.client.multiplayer.ChunkProviderClient;
 import net.minecraft.client.renderer.ViewFrustum;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
@@ -16,6 +18,7 @@ import net.minecraft.client.renderer.chunk.RenderChunk;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
+import net.minecraft.util.MathHelper;
 import net.minecraft.world.World;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.EmptyChunk;
@@ -33,23 +36,43 @@ public final class M5Queue extends ArrayDeque<Object> {
     private static final boolean VERIFY_ALL = Boolean.getBoolean("nativeterrain.verifyWalk");
     private static final boolean NO_BULK = Boolean.getBoolean("nativeterrain.noM5Bulk");
     private static final boolean UNLOADED_COL_CACHE = !Boolean.getBoolean("nativeterrain.noUnloadedColCache");
+    private static final boolean LOADED_COL_CACHE = !Boolean.getBoolean("nativeterrain.noLoadedColCache")
+            && UNLOADED_COL_CACHE;
     private static final boolean NO_LOADED_BOUNDS = Boolean.getBoolean("nativeterrain.noLoadedBounds")
             || !UNLOADED_COL_CACHE;
+    private static final boolean NO_REPOSITION = Boolean.getBoolean("nativeterrain.noM5Reposition")
+            || Boolean.getBoolean("nativeterrain.noPositionCache");
+    private static final boolean NO_REBUILD_SKIP = Boolean.getBoolean("nativeterrain.noM5RebuildSkip")
+            || Boolean.getBoolean("nativeterrain.noRebuildCache");
     private static final MethodHandle CHUNK_ENTITIES = resolveChunkEntities();
     private static final MethodHandle VIEW_WORLD = resolveViewWorld();
+    private static final MethodHandle VIEW_COUNT_X = resolveViewInt("field_178165_d", "countChunksX");
+    private static final MethodHandle VIEW_COUNT_Y = resolveViewInt("field_178168_c", "countChunksY");
+    private static final MethodHandle VIEW_COUNT_Z = resolveViewInt("field_178166_e", "countChunksZ");
     private static final MethodHandle CHUNK_LISTING = resolveChunkListing();
     private static M5Queue audit;
+    private static M5Queue activeQueue;
     static int applied, bulkApplied;
     private static List<?> terrain;
     private static NativeWalk traversal;
+    private static ViewFrustum repoView;
+    private static RenderChunk[] repoGrid;
+    private static int repoWidth, repoCenterX, repoCenterZ, repoX0, repoZ0;
+    private static boolean repoValid;
+    private static final boolean[] repoColMoved = new boolean[65];
+    private static final int[] repoColX = new int[65];
     private final RenderChunk[] grid;
     private final int width;
     private final NativeWalk plan;
     private final short[] slotCol;
     private final int[] colState;
     private final int[] unloadedAt;
-    private final int[] cleanAt;
-    private long cleanEpochHi, unloadedEpochHi;
+    private final Chunk[] colChunk;
+    private boolean colChunkPopulated;
+    private int lastUnloadedKey;
+    private final long[] cleanBits;
+    private long cleanVer;
+    private long unloadedEpochHi;
     private int drainEpoch;
     private int frame, checked, version;
     private int index, end;
@@ -111,6 +134,32 @@ public final class M5Queue extends ArrayDeque<Object> {
         return null;
     }
 
+    private static MethodHandle resolveViewInt(String srg, String mcp) {
+        for (String name : new String[]{srg, mcp}) {
+            try {
+                Field field = ViewFrustum.class.getDeclaredField(name);
+                if (field.getType() != int.class) continue;
+                field.setAccessible(true);
+                return MethodHandles.lookup().unreflectGetter(field)
+                        .asType(MethodType.methodType(int.class, ViewFrustum.class));
+            } catch (ReflectiveOperationException | RuntimeException ignored) {}
+        }
+        return null;
+    }
+
+    private static int viewSquareWidth(ViewFrustum view, int length) {
+        if (VIEW_COUNT_X == null || VIEW_COUNT_Y == null || VIEW_COUNT_Z == null) return 0;
+        try {
+            int cx = (int) VIEW_COUNT_X.invokeExact(view);
+            int cy = (int) VIEW_COUNT_Y.invokeExact(view);
+            int cz = (int) VIEW_COUNT_Z.invokeExact(view);
+            if (cy == 16 && cx == cz && cx >= 3 && cx <= 65 && (cx & 1) == 1 && cx * cx * 16 == length) {
+                return cx;
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
     private static MethodHandle resolveChunkListing() {
         for (String name : new String[]{"field_73237_c", "chunkListing"}) {
             try {
@@ -160,7 +209,8 @@ public final class M5Queue extends ArrayDeque<Object> {
         int columns = width * width;
         colState = new int[columns];
         unloadedAt = new int[columns];
-        cleanAt = new int[grid.length];
+        colChunk = new Chunk[columns];
+        cleanBits = new long[(grid.length + 63) >>> 6];
         slotCol = new short[grid.length];
         int stride = width * 16;
         for (int s = 0; s < grid.length; ++s)
@@ -169,10 +219,161 @@ public final class M5Queue extends ArrayDeque<Object> {
 
     public static void reset() {
         audit = null;
+        activeQueue = null;
         if (traversal != null) traversal.clearAdopt();
         if (terrain != null) Visibility.rebuilding(terrain);
         terrain = null;
         traversal = null;
+    }
+
+    static void clearReposition() {
+        repoView = null;
+        repoGrid = null;
+        repoValid = false;
+    }
+
+    static int baseCoord(int base, int size, int index) {
+        int i = index << 4;
+        int j = i - base + (size >> 1);
+        if (j < 0) j -= size - 1;
+        return i - (j / size) * size;
+    }
+
+    /**
+     * Skip or incrementally update ViewFrustum.func_178163_a on OptiFine M5.
+     * Staying inside the same chunk is O(1); crossing 1-2 chunk boundaries only
+     * updates the wrapped rows/columns whose coordinates actually changed.
+     */
+    public static void reposition(ViewFrustum view, double x, double z) {
+        if (NO_REPOSITION || view == null || view.getClass() != ViewFrustum.class
+                || !(Math.abs(x) <= 30000000.0D && Math.abs(z) <= 30000000.0D)) {
+            if (view != null) view.func_178163_a(x, z);
+            clearReposition();
+            return;
+        }
+        RenderChunk[] chunks = view.field_178164_f;
+        if (chunks == null || chunks.length == 0 || (chunks.length & 15) != 0) {
+            view.func_178163_a(x, z);
+            clearReposition();
+            return;
+        }
+        int cx = SectionSearch.center(x);
+        int cz = SectionSearch.center(z);
+        if (repoValid && repoView == view && repoGrid == chunks && chunks[0] != null) {
+            BlockPos p0 = chunks[0].func_178568_j();
+            if (p0.func_177958_n() == repoX0 && p0.func_177956_o() == 0 && p0.func_177952_p() == repoZ0) {
+                if (cx == repoCenterX && cz == repoCenterZ) {
+                    if (NativeWalk.VERIFY) {
+                        long before = SectionSearch.chunkEpoch();
+                        view.func_178163_a(x, z);
+                        if (SectionSearch.chunkEpoch() != before)
+                            throw new AssertionError("M5 reposition missed section movement");
+                    }
+                    return;
+                }
+                int dx = Math.abs(cx - repoCenterX);
+                int dz = Math.abs(cz - repoCenterZ);
+                int w = repoWidth;
+                if (w >= 3 && w <= 65 && (w & 1) == 1 && dx <= 2 && dz <= 2 && w * w * 16 == chunks.length) {
+                    int baseX = MathHelper.func_76128_c(x) - 8;
+                    int baseZ = MathHelper.func_76128_c(z) - 8;
+                    int size = w << 4;
+                    int stride = w << 4;
+                    boolean[] colMoved = repoColMoved;
+                    int[] colX = repoColX;
+                    for (int ix = 0; ix < w; ++ix) {
+                        int nx = baseCoord(baseX, size, ix);
+                        colX[ix] = nx;
+                        colMoved[ix] = chunks[ix].func_178568_j().func_177958_n() != nx;
+                    }
+                    for (int iz = 0; iz < w; ++iz) {
+                        int nz = baseCoord(baseZ, size, iz);
+                        int rowBase = iz * stride;
+                        boolean rowMoved = chunks[rowBase].func_178568_j().func_177952_p() != nz;
+                        for (int ix = 0; ix < w; ++ix) {
+                            if (!rowMoved && !colMoved[ix]) continue;
+                            int nx = colX[ix];
+                            for (int iy = 0; iy < 16; ++iy) {
+                                RenderChunk rc = chunks[rowBase + iy * w + ix];
+                                BlockPos cur = rc.func_178568_j();
+                                int ny = iy << 4;
+                                if (cur.func_177958_n() != nx || cur.func_177956_o() != ny
+                                        || cur.func_177952_p() != nz) {
+                                    rc.func_178576_a(new BlockPos(nx, ny, nz));
+                                }
+                            }
+                        }
+                    }
+                    if (NativeWalk.VERIFY) {
+                        long before = SectionSearch.chunkEpoch();
+                        view.func_178163_a(x, z);
+                        if (SectionSearch.chunkEpoch() != before)
+                            throw new AssertionError("M5 incremental reposition missed section movement");
+                    }
+                    repoCenterX = cx;
+                    repoCenterZ = cz;
+                    repoX0 = colX[0];
+                    repoZ0 = baseCoord(baseZ, size, 0);
+                    return;
+                }
+            }
+        }
+        view.func_178163_a(x, z);
+        int w = viewSquareWidth(view, chunks.length);
+        if (w > 0 && chunks[0] != null) {
+            BlockPos p0 = chunks[0].func_178568_j();
+            if (p0.func_177956_o() == 0) {
+                repoView = view;
+                repoGrid = chunks;
+                repoWidth = w;
+                repoCenterX = cx;
+                repoCenterZ = cz;
+                repoX0 = p0.func_177958_n();
+                repoZ0 = p0.func_177952_p();
+                repoValid = true;
+                return;
+            }
+        }
+        clearReposition();
+    }
+
+    /**
+     * Skip the RenderGlobal.setupTerrain rebuildNear scan over renderInfos when
+     * chunksToUpdate is empty and every visible section is verified clean in
+     * cleanBits at the current updateVersion.
+     */
+    public static List<?> rebuilds(List<?> source, Set<?> prior) {
+        M5Queue q = activeQueue;
+        if (NO_REBUILD_SKIP || q == null || prior == null || !prior.isEmpty()
+                || source == null || source != terrain || traversal != q.plan
+                || q.grid.length == 0 || !(q.grid[0] instanceof SectionStamp.Updates)
+                || !q.plan.hasAdopted(source)) {
+            return source;
+        }
+        long dv = SectionSearch.updateVersion();
+        if (dv == 0L) return source;
+        q.syncCleanVersion(dv);
+        long[] bits = q.cleanBits;
+        RenderChunk[] chunks = q.grid;
+        NativeWalk walk = q.plan;
+        int n = source.size();
+        for (int i = 0; i < n; ++i) {
+            int slot = walk.adoptedSlot(i);
+            long mask = 1L << slot;
+            if ((bits[slot >>> 6] & mask) != 0L) continue;
+            if (chunks[slot].func_178569_m()) return source;
+            bits[slot >>> 6] |= mask;
+        }
+        if (SectionSearch.updateVersion() != dv) return source;
+        if (NativeWalk.VERIFY) {
+            for (int i = 0; i < n; ++i) {
+                RenderChunk sec = ((Info) source.get(i)).nt$section();
+                if (sec != chunks[walk.adoptedSlot(i)]) throw new AssertionError("M5 rebuilds order mismatch");
+                if (sec.func_178569_m() && SectionSearch.updateVersion() == dv)
+                    throw new AssertionError("M5 rebuilds missed dirty section");
+            }
+        }
+        return Collections.emptyList();
     }
 
     static NativeWalk order(List<?> source) { return source == terrain ? traversal : null; }
@@ -255,7 +456,7 @@ public final class M5Queue extends ArrayDeque<Object> {
             boolean anyLoaded = false;
             for (int i = 0, n = listing.size(); i < n; ++i) {
                 Chunk c = listing.get(i);
-                if (c == null) continue;
+                if (c == null || c instanceof EmptyChunk) continue;
                 int bx = c.field_76635_g << 4;
                 int bz = c.field_76647_h << 4;
                 if (bx < lMinX) lMinX = bx;
@@ -324,6 +525,7 @@ public final class M5Queue extends ArrayDeque<Object> {
         if (!ok || version != Visibility.version()) return original;
         terrain = sections;
         traversal = plan;
+        activeQueue = this;
         // Alternate during image audits so both the queue comparison and
         // its production consumer are exercised in the same world.
         if (auditFrame) {
@@ -388,16 +590,13 @@ public final class M5Queue extends ArrayDeque<Object> {
         return epoch2;
     }
 
-    private int resolveDirtyKey(boolean trackDirty, long dirtyVer) {
-        if (!trackDirty || dirtyVer == 0L) return 0;
-        long hi = dirtyVer >>> 31;
-        int lo = (int) (dirtyVer & 0x7fffffffL);
-        if (lo == 0) return 0;
-        if (hi != cleanEpochHi) {
-            Arrays.fill(cleanAt, 0);
-            cleanEpochHi = hi;
+    private boolean syncCleanVersion(long dirtyVer) {
+        if (dirtyVer == 0L) return false;
+        if (dirtyVer != cleanVer) {
+            Arrays.fill(cleanBits, 0L);
+            cleanVer = dirtyVer;
         }
-        return lo;
+        return true;
     }
 
     private int resolveUnloadedKey(long chunkVer) {
@@ -407,7 +606,18 @@ public final class M5Queue extends ArrayDeque<Object> {
         if (lo == 0) return 0;
         if (hi != unloadedEpochHi) {
             Arrays.fill(unloadedAt, 0);
+            if (colChunkPopulated) {
+                Arrays.fill(colChunk, null);
+                colChunkPopulated = false;
+            }
             unloadedEpochHi = hi;
+            lastUnloadedKey = lo;
+        } else if (lo != lastUnloadedKey) {
+            if (colChunkPopulated) {
+                Arrays.fill(colChunk, null);
+                colChunkPopulated = false;
+            }
+            lastUnloadedKey = lo;
         }
         return lo;
     }
@@ -431,7 +641,7 @@ public final class M5Queue extends ArrayDeque<Object> {
         final int[] stamps = plan.stamps;
         final int frame = this.frame;
         final boolean trackDirty = grid[0] instanceof SectionStamp.Updates;
-        final int dirtyKey = resolveDirtyKey(trackDirty, trackDirty ? SectionSearch.updateVersion() : 0L);
+        final boolean useClean = trackDirty && syncCleanVersion(SectionSearch.updateVersion());
         final int unloadedKey = resolveUnloadedKey(UNLOADED_COL_CACHE ? SectionSearch.chunkEpoch() : 0L);
         final boolean preindex = plan.canPreindex() && infos.isEmpty();
         final boolean fresh = version == Visibility.version();
@@ -463,7 +673,9 @@ public final class M5Queue extends ArrayDeque<Object> {
         final short[] slotCol = this.slotCol;
         final int[] colState = this.colState;
         final int[] unloadedAt = this.unloadedAt;
-        final int[] cleanAt = this.cleanAt;
+        final Chunk[] colChunk = this.colChunk;
+        final long[] cleanBits = this.cleanBits;
+        final boolean cacheLoaded = LOADED_COL_CACHE && unloadedKey != 0;
         final EnumFacing[] faces = FACES;
 
         int[] sub0 = null, sub1 = null, sub2 = null, sub3 = null, sub4 = null;
@@ -494,27 +706,54 @@ public final class M5Queue extends ArrayDeque<Object> {
                 mask0 = (compiled.func_178489_a() ? 0 : 1) | (compiled.func_178485_b().isEmpty() ? 0 : 16);
             }
             boolean addInfo0 = (mask0 & 15) != 0;
-            if (!addInfo0 && (dirtyKey == 0 || cleanAt[slot0] != dirtyKey)) {
+            if (!addInfo0 && (!useClean || (cleanBits[slot0 >>> 6] & (1L << slot0)) == 0L)) {
                 if (sec0 == null) sec0 = grid[slot0];
                 if (sec0.func_178569_m()) addInfo0 = true;
-                else if (dirtyKey != 0) cleanAt[slot0] = dirtyKey;
+                else if (useClean) cleanBits[slot0 >>> 6] |= (1L << slot0);
             }
             final int col0 = slotCol[slot0];
             final boolean addEnt0;
             if (unloadedKey != 0 && unloadedAt[col0] == unloadedKey) {
-                if (NativeWalk.VERIFY) {
+                Chunk cached0 = colChunk[col0];
+                if (cached0 == null) {
+                    if (NativeWalk.VERIFY) {
+                        if (sec0 == null) sec0 = grid[slot0];
+                        verifyUnloadedCol(col0, slot0, ((Node) sec0).nt$chunk());
+                    }
+                    addEnt0 = false;
+                    colState[col0] = epoch2;
+                } else if (cached0.func_177410_o()) {
+                    addEnt0 = chunkHasEntities(cached0);
+                    colState[col0] = epoch2 | (addEnt0 ? 1 : 0);
+                } else {
                     if (sec0 == null) sec0 = grid[slot0];
-                    verifyUnloadedCol(col0, slot0, ((Node) sec0).nt$chunk());
+                    Chunk ch0 = ((Node) sec0).nt$chunk();
+                    addEnt0 = chunkHasEntities(ch0);
+                    colState[col0] = epoch2 | (addEnt0 ? 1 : 0);
+                    if (!addEnt0 && isUnloadedEmpty(ch0)) {
+                        colChunk[col0] = null;
+                    } else if (cacheLoaded && ch0 != null && ch0.func_177410_o()) {
+                        colChunk[col0] = ch0;
+                        colChunkPopulated = true;
+                    } else {
+                        colChunk[col0] = null;
+                        unloadedAt[col0] = 0;
+                    }
                 }
-                addEnt0 = false;
-                colState[col0] = epoch2;
             } else {
                 if (sec0 == null) sec0 = grid[slot0];
                 Chunk ch0 = ((Node) sec0).nt$chunk();
                 addEnt0 = chunkHasEntities(ch0);
                 colState[col0] = epoch2 | (addEnt0 ? 1 : 0);
-                if (!addEnt0 && unloadedKey != 0 && isUnloadedEmpty(ch0)) {
-                    unloadedAt[col0] = unloadedKey;
+                if (unloadedKey != 0) {
+                    if (!addEnt0 && isUnloadedEmpty(ch0)) {
+                        colChunk[col0] = null;
+                        unloadedAt[col0] = unloadedKey;
+                    } else if (cacheLoaded && ch0 != null && ch0.func_177410_o()) {
+                        colChunk[col0] = ch0;
+                        colChunkPopulated = true;
+                        unloadedAt[col0] = unloadedKey;
+                    }
                 }
             }
             final boolean addTile0 = (mask0 & 16) != 0;
@@ -554,12 +793,12 @@ public final class M5Queue extends ArrayDeque<Object> {
 
                 boolean addInfo = (mask & 15) != 0;
                 RenderChunk section = null;
-                if (!addInfo && (dirtyKey == 0 || cleanAt[slot] != dirtyKey)) {
+                if (!addInfo && (!useClean || (cleanBits[slot >>> 6] & (1L << slot)) == 0L)) {
                     section = grid[slot];
                     if (section.func_178569_m()) {
                         addInfo = true;
-                    } else if (dirtyKey != 0) {
-                        cleanAt[slot] = dirtyKey;
+                    } else if (useClean) {
+                        cleanBits[slot >>> 6] |= (1L << slot);
                     }
                 }
 
@@ -569,19 +808,46 @@ public final class M5Queue extends ArrayDeque<Object> {
                 if ((cs & ~1) == epoch2) {
                     addEnt = (cs & 1) != 0;
                 } else if (unloadedKey != 0 && unloadedAt[col] == unloadedKey) {
-                    if (NativeWalk.VERIFY) {
+                    Chunk cached = colChunk[col];
+                    if (cached == null) {
+                        if (NativeWalk.VERIFY) {
+                            if (section == null) section = grid[slot];
+                            verifyUnloadedCol(col, slot, ((Node) section).nt$chunk());
+                        }
+                        addEnt = false;
+                        colState[col] = epoch2;
+                    } else if (cached.func_177410_o()) {
+                        addEnt = chunkHasEntities(cached);
+                        colState[col] = epoch2 | (addEnt ? 1 : 0);
+                    } else {
                         if (section == null) section = grid[slot];
-                        verifyUnloadedCol(col, slot, ((Node) section).nt$chunk());
+                        Chunk ch = ((Node) section).nt$chunk();
+                        addEnt = chunkHasEntities(ch);
+                        colState[col] = epoch2 | (addEnt ? 1 : 0);
+                        if (!addEnt && isUnloadedEmpty(ch)) {
+                            colChunk[col] = null;
+                        } else if (cacheLoaded && ch != null && ch.func_177410_o()) {
+                            colChunk[col] = ch;
+                            colChunkPopulated = true;
+                        } else {
+                            colChunk[col] = null;
+                            unloadedAt[col] = 0;
+                        }
                     }
-                    addEnt = false;
-                    colState[col] = epoch2;
                 } else {
                     if (section == null) section = grid[slot];
                     Chunk ch = ((Node) section).nt$chunk();
                     addEnt = chunkHasEntities(ch);
                     colState[col] = epoch2 | (addEnt ? 1 : 0);
-                    if (!addEnt && unloadedKey != 0 && isUnloadedEmpty(ch)) {
-                        unloadedAt[col] = unloadedKey;
+                    if (unloadedKey != 0) {
+                        if (!addEnt && isUnloadedEmpty(ch)) {
+                            colChunk[col] = null;
+                            unloadedAt[col] = unloadedKey;
+                        } else if (cacheLoaded && ch != null && ch.func_177410_o()) {
+                            colChunk[col] = ch;
+                            colChunkPopulated = true;
+                            unloadedAt[col] = unloadedKey;
+                        }
                     }
                 }
 
@@ -636,12 +902,12 @@ public final class M5Queue extends ArrayDeque<Object> {
                 }
 
                 boolean addInfo = (mask & 15) != 0;
-                if (!addInfo && (dirtyKey == 0 || cleanAt[slot] != dirtyKey)) {
+                if (!addInfo && (!useClean || (cleanBits[slot >>> 6] & (1L << slot)) == 0L)) {
                     if (section == null) section = grid[slot];
                     if (section.func_178569_m()) {
                         addInfo = true;
-                    } else if (dirtyKey != 0) {
-                        cleanAt[slot] = dirtyKey;
+                    } else if (useClean) {
+                        cleanBits[slot >>> 6] |= (1L << slot);
                     }
                 }
 
@@ -651,19 +917,46 @@ public final class M5Queue extends ArrayDeque<Object> {
                 if ((cs & ~1) == epoch2) {
                     addEnt = (cs & 1) != 0;
                 } else if (unloadedKey != 0 && unloadedAt[col] == unloadedKey) {
-                    if (NativeWalk.VERIFY) {
+                    Chunk cached = colChunk[col];
+                    if (cached == null) {
+                        if (NativeWalk.VERIFY) {
+                            if (section == null) section = grid[slot];
+                            verifyUnloadedCol(col, slot, ((Node) section).nt$chunk());
+                        }
+                        addEnt = false;
+                        colState[col] = epoch2;
+                    } else if (cached.func_177410_o()) {
+                        addEnt = chunkHasEntities(cached);
+                        colState[col] = epoch2 | (addEnt ? 1 : 0);
+                    } else {
                         if (section == null) section = grid[slot];
-                        verifyUnloadedCol(col, slot, ((Node) section).nt$chunk());
+                        Chunk ch = ((Node) section).nt$chunk();
+                        addEnt = chunkHasEntities(ch);
+                        colState[col] = epoch2 | (addEnt ? 1 : 0);
+                        if (!addEnt && isUnloadedEmpty(ch)) {
+                            colChunk[col] = null;
+                        } else if (cacheLoaded && ch != null && ch.func_177410_o()) {
+                            colChunk[col] = ch;
+                            colChunkPopulated = true;
+                        } else {
+                            colChunk[col] = null;
+                            unloadedAt[col] = 0;
+                        }
                     }
-                    addEnt = false;
-                    colState[col] = epoch2;
                 } else {
                     if (section == null) section = grid[slot];
                     Chunk ch = ((Node) section).nt$chunk();
                     addEnt = chunkHasEntities(ch);
                     colState[col] = epoch2 | (addEnt ? 1 : 0);
-                    if (!addEnt && unloadedKey != 0 && isUnloadedEmpty(ch)) {
-                        unloadedAt[col] = unloadedKey;
+                    if (unloadedKey != 0) {
+                        if (!addEnt && isUnloadedEmpty(ch)) {
+                            colChunk[col] = null;
+                            unloadedAt[col] = unloadedKey;
+                        } else if (cacheLoaded && ch != null && ch.func_177410_o()) {
+                            colChunk[col] = ch;
+                            colChunkPopulated = true;
+                            unloadedAt[col] = unloadedKey;
+                        }
                     }
                 }
 
@@ -770,7 +1063,7 @@ public final class M5Queue extends ArrayDeque<Object> {
         auditEntities.clear();
         auditTiles.clear();
         final int epoch2 = nextColEpoch();
-        final int dirtyKey = resolveDirtyKey(trackDirty, auditDirtyVer);
+        final boolean useClean = trackDirty && syncCleanVersion(auditDirtyVer);
         final int unloadedKey = resolveUnloadedKey(auditChunkVer);
         final int total = plan.size();
         final byte[] layers = plan.layers;
@@ -780,12 +1073,12 @@ public final class M5Queue extends ArrayDeque<Object> {
             final int mask = layers[slot] & 31;
             boolean addInfo = (mask & 15) != 0;
             if (!addInfo) {
-                boolean cachedClean = dirtyKey != 0 && cleanAt[slot] == dirtyKey;
+                boolean cachedClean = useClean && (cleanBits[slot >>> 6] & (1L << slot)) != 0L;
                 boolean dirty = section.func_178569_m();
                 if (cachedClean && dirty)
                     throw new AssertionError("M5 bulk cleanAt missed dirty flag at slot " + slot);
                 addInfo = dirty;
-                if (!dirty && dirtyKey != 0) cleanAt[slot] = dirtyKey;
+                if (!dirty && useClean) cleanBits[slot >>> 6] |= (1L << slot);
             }
             final int col = slotCol[slot];
             final int cs = colState[col];
@@ -793,16 +1086,27 @@ public final class M5Queue extends ArrayDeque<Object> {
             if ((cs & ~1) == epoch2) {
                 addEnt = (cs & 1) != 0;
             } else {
-                boolean cachedUnloaded = unloadedKey != 0 && unloadedAt[col] == unloadedKey;
+                boolean cachedCol = unloadedKey != 0 && unloadedAt[col] == unloadedKey;
+                Chunk cachedObj = cachedCol ? colChunk[col] : null;
                 Chunk ch = ((Node) section).nt$chunk();
                 addEnt = chunkHasEntities(ch);
-                if (cachedUnloaded && (addEnt || !isUnloadedEmpty(ch))) {
+                if (cachedCol && cachedObj == null && (addEnt || !isUnloadedEmpty(ch))) {
                     throw new AssertionError("M5 bulk unloadedAt missed loaded chunk at col " + col
                             + " slot " + slot + " hasEntities=" + addEnt + " chunk=" + ch);
                 }
+                if (cachedCol && cachedObj != null && cachedObj.func_177410_o() && cachedObj != ch) {
+                    throw new AssertionError("M5 bulk colChunk stale at col " + col + " slot " + slot);
+                }
                 colState[col] = epoch2 | (addEnt ? 1 : 0);
-                if (!addEnt && unloadedKey != 0 && isUnloadedEmpty(ch)) {
-                    unloadedAt[col] = unloadedKey;
+                if (unloadedKey != 0) {
+                    if (!addEnt && isUnloadedEmpty(ch)) {
+                        colChunk[col] = null;
+                        unloadedAt[col] = unloadedKey;
+                    } else if (LOADED_COL_CACHE && ch != null && ch.func_177410_o()) {
+                        colChunk[col] = ch;
+                        colChunkPopulated = true;
+                        unloadedAt[col] = unloadedKey;
+                    }
                 }
             }
             final boolean addTile = (mask & 16) != 0;

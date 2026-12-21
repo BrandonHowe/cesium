@@ -28,6 +28,8 @@ final class OptiFineHooks implements Opcodes {
     private static final String REFLECTOR_FIELD = "Lnet/optifine/reflect/ReflectorField;";
     private static final String REFLECTOR_FORGE = "net/optifine/reflect/ReflectorForge";
     private static final String CHUNK_UTILS = "net/optifine/util/ChunkUtils";
+    private static final String DYNAMIC_LIGHTS_MAP = "net/optifine/DynamicLightsMap";
+    private static final String DYNAMIC_LIGHT = "Lnet/optifine/DynamicLight;";
     private static final String RENDER_CHUNK = "net/minecraft/client/renderer/chunk/RenderChunk";
     private static final String BLOCK = "net/minecraft/block/Block";
     private static final String STATE = "net/minecraft/block/state/IBlockState";
@@ -39,12 +41,15 @@ final class OptiFineHooks implements Opcodes {
 
     static boolean targets(String mappedName) {
         return "net.optifine.reflect.ReflectorForge".equals(mappedName)
-                || "net.optifine.util.ChunkUtils".equals(mappedName);
+                || "net.optifine.util.ChunkUtils".equals(mappedName)
+                || ("net.optifine.DynamicLightsMap".equals(mappedName)
+                        && !Boolean.getBoolean("nativeterrain.noDynamicLightsDebox"));
     }
 
     static boolean patch(ClassNode type) {
         if (REFLECTOR_FORGE.equals(type.name)) return patchReflectorForge(type);
         if (CHUNK_UTILS.equals(type.name)) return patchChunkUtils(type);
+        if (DYNAMIC_LIGHTS_MAP.equals(type.name)) return patchDynamicLightsMap(type);
         return false;
     }
 
@@ -153,6 +158,44 @@ final class OptiFineHooks implements Opcodes {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Guard DynamicLightsMap.get(int) and remove(int) with an empty-map fast path
+     * ({@code if (this.map.isEmpty()) return null;}) so DynamicLights.update does not
+     * box Integer.valueOf(entityId) for hundreds of non-light entities when no dynamic
+     * lights are active.
+     */
+    static boolean patchDynamicLightsMap(ClassNode type) {
+        if (!DYNAMIC_LIGHTS_MAP.equals(type.name)) return false;
+        String desc = "(I)" + DYNAMIC_LIGHT;
+        boolean changed = false;
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if ((method.access & ACC_STATIC) != 0 || !desc.equals(method.desc)) continue;
+            if (!"remove".equals(method.name) && !"get".equals(method.name)) continue;
+            List<AbstractInsnNode> ops = opsOf(method);
+            if (ops.size() < 4) continue;
+            if (!isLocal(ops.get(0), ALOAD, 0)
+                    || !isField(ops.get(1), GETFIELD, DYNAMIC_LIGHTS_MAP, "map", "Ljava/util/Map;")
+                    || !isLocal(ops.get(2), ILOAD, 1)
+                    || !isCall(ops.get(3), INVOKESTATIC, "java/lang/Integer", "valueOf", "(I)Ljava/lang/Integer;")) {
+                continue;
+            }
+            LabelNode nonEmpty = new LabelNode();
+            InsnList guard = new InsnList();
+            guard.add(new VarInsnNode(ALOAD, 0));
+            guard.add(new FieldInsnNode(GETFIELD, DYNAMIC_LIGHTS_MAP, "map", "Ljava/util/Map;"));
+            guard.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/Map", "isEmpty", "()Z", true));
+            guard.add(new JumpInsnNode(IFEQ, nonEmpty));
+            guard.add(new InsnNode(ACONST_NULL));
+            guard.add(new InsnNode(ARETURN));
+            guard.add(nonEmpty);
+            guard.add(new FrameNode(F_SAME, 0, null, 0, null));
+            method.instructions.insert(guard);
+            changed = true;
+        }
+        return changed;
     }
 
     /**

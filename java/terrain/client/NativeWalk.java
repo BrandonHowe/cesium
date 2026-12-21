@@ -37,6 +37,7 @@ final class NativeWalk {
     private final ArrayList<RenderChunk> changed = new ArrayList<>();
     final byte[] layers;
     private final byte[] colNonEmpty;
+    private int nonEmptyCols;
     private int nonEmptyVersion = 1;
     final int[] stamps;
     private final LayerTable tables;
@@ -169,7 +170,13 @@ final class NativeWalk {
             int col = (slot / (16 * width)) * width + (slot % width);
             int c = colNonEmpty[col] + (isNonEmpty ? 1 : -1);
             colNonEmpty[col] = (byte) c;
-            if (c == 0 || (c == 1 && isNonEmpty)) ++nonEmptyVersion;
+            if (c == 0) {
+                --nonEmptyCols;
+                ++nonEmptyVersion;
+            } else if (c == 1 && isNonEmpty) {
+                ++nonEmptyCols;
+                ++nonEmptyVersion;
+            }
         } else if (isNonEmpty && (oldX != x || oldZ != z)) {
             ++nonEmptyVersion;
         }
@@ -211,6 +218,7 @@ final class NativeWalk {
      * (block geometry or tile entities). Caller must call sync() first.
      */
     boolean expandNonEmptyBounds(int[] bounds) {
+        if (nonEmptyCols <= 0) return false;
         int minX = bounds[0], maxX = bounds[1], minZ = bounds[2], maxZ = bounds[3];
         boolean any = false;
         int stride = width * 16;
@@ -269,6 +277,12 @@ final class NativeWalk {
     }
 
     int[] adoptStepBuffer() { return stepBuffer(); }
+
+    boolean hasAdopted(List<?> source) {
+        return adoptedSource == source && adoptedCount == source.size() && stepBuf != null;
+    }
+
+    int adoptedSlot(int i) { return stepBuf[i << 1]; }
 
     int[] readM5Steps(int total) {
         int[] buf = m5StepBuf;
@@ -543,7 +557,13 @@ final class NativeWalk {
             int col = (slot / (16 * width)) * width + (slot % width);
             int c = colNonEmpty[col] + (isNonEmpty ? 1 : -1);
             colNonEmpty[col] = (byte) c;
-            if (c == 0 || (c == 1 && isNonEmpty)) ++nonEmptyVersion;
+            if (c == 0) {
+                --nonEmptyCols;
+                ++nonEmptyVersion;
+            } else if (c == 1 && isNonEmpty) {
+                ++nonEmptyCols;
+                ++nonEmptyVersion;
+            }
         }
     }
 

@@ -265,6 +265,8 @@ public final class SectionSearch {
     static void clear() {
         if (current != null && current.nativeWalk != null) current.nativeWalk.report();
         M5Queue.reset();
+        M5Queue.clearReposition();
+        TickOpt.clearVisualCaches();
         current = null;
         searches = 0;
         chunkChanged();
