@@ -30,12 +30,14 @@ final class NativeWalk {
     private List<?> source, adoptedSource;
     private int adoptedCount;
     private boolean adoptedIndexed;
-    private int[] stepBuf;
+    private int[] stepBuf, m5StepBuf;
     int[] subBuf0, subBuf1, subBuf2, subBuf3, subBuf4;
     private final int width;
     private final RenderChunk[] chunks;
     private final ArrayList<RenderChunk> changed = new ArrayList<>();
     final byte[] layers;
+    private final byte[] colNonEmpty;
+    private int nonEmptyVersion = 1;
     final int[] stamps;
     private final LayerTable tables;
     private volatile boolean pending = true;
@@ -43,8 +45,17 @@ final class NativeWalk {
     private int count, rejected, checked, traversals;
     // Only the render thread publishes snapshots. The worker queue never updates the grid itself.
     private static final boolean PREFIX = !Boolean.getBoolean("nativeterrain.noPrefix");
+    private static final boolean M5_CACHE = !Boolean.getBoolean("nativeterrain.noM5Cache");
     private static long nextRevision;
-    private long revision;
+    private long revision, graphVersion = 1;
+    private final long[] m5CameraBits = new long[27];
+    private long m5GraphVersion;
+    private int m5OriginX, m5OriginZ, m5Root, m5DistanceSq, m5MaxY;
+    private int m5MinBlockX, m5MaxBlockX, m5MinBlockZ, m5MaxBlockZ;
+    private boolean m5Smart;
+    private boolean m5Cached, m5OrderIntact, m5StepBufValid, m5FromCache;
+    private int m5Count, m5Rejected;
+    int m5CacheHits;
     static int total, verified;
     private CompiledChunk lastMesh;
     private long lastPortals;
@@ -62,6 +73,7 @@ final class NativeWalk {
         orderInts = order.asIntBuffer();
         for (int i = 0; i < subsets.length; ++i) subsets[i] = new Subset(i);
         layers = new byte[chunks.length];
+        colNonEmpty = new byte[width * width];
         this.stamps = stamps;
         tables = terrain.vulkan.Vulkan.layers() && !Boolean.getBoolean("nativeterrain.noGather")
                 ? new LayerTable(chunks) : null;
@@ -143,12 +155,25 @@ final class NativeWalk {
         }
         long key = lastPortals | (long) (slot % width) << 36
                 | (long) (slot / (16 * width)) << 43 | (long) (y >> 4) << 50;
+        int oldX = grid.getInt(slot * NODE + 24);
+        int oldZ = grid.getInt(slot * NODE + 28);
         grid.putInt(slot * NODE + 24, x);
         grid.putInt(slot * NODE + 28, z);
+        byte oldMask = layers[slot];
         byte mask = (byte) Visibility.mask(mesh);
-        masksChanged |= mask != layers[slot];
+        masksChanged |= mask != oldMask;
         layers[slot] = mask;
-        grid.putLong(slot * NODE + 32, key | (long) layers[slot] << 54);
+        boolean wasNonEmpty = oldMask != 0;
+        boolean isNonEmpty = mask != 0;
+        if (wasNonEmpty != isNonEmpty) {
+            int col = (slot / (16 * width)) * width + (slot % width);
+            int c = colNonEmpty[col] + (isNonEmpty ? 1 : -1);
+            colNonEmpty[col] = (byte) c;
+            if (c == 0 || (c == 1 && isNonEmpty)) ++nonEmptyVersion;
+        } else if (isNonEmpty && (oldX != x || oldZ != z)) {
+            ++nonEmptyVersion;
+        }
+        grid.putLong(slot * NODE + 32, key | (long) mask << 54);
         return true;
     }
 
@@ -167,8 +192,53 @@ final class NativeWalk {
         }
         lastMesh = null;
         changed.clear();
+        ++graphVersion;
         if (PREFIX) revision = ++nextRevision;
         pending = rebuild = false;
+    }
+
+    boolean sync() {
+        if (!supported) return false;
+        if (pending) update();
+        return supported;
+    }
+
+    int nonEmptyVersion() { return nonEmptyVersion; }
+
+    /**
+     * Expand bounds[0..3] = {minBlockX, maxBlockX, minBlockZ, maxBlockZ}
+     * with every column that currently has at least one non-empty CompiledChunk
+     * (block geometry or tile entities). Caller must call sync() first.
+     */
+    boolean expandNonEmptyBounds(int[] bounds) {
+        int minX = bounds[0], maxX = bounds[1], minZ = bounds[2], maxZ = bounds[3];
+        boolean any = false;
+        int stride = width * 16;
+        for (int iz = 0; iz < width; ++iz) {
+            int row = iz * width;
+            int rowZ = grid.getInt(iz * stride * NODE + 28);
+            for (int ix = 0; ix < width; ++ix) {
+                if (colNonEmpty[row + ix] == 0) continue;
+                int colX = grid.getInt(ix * NODE + 24);
+                if (colX < minX) minX = colX;
+                if (colX > maxX) maxX = colX;
+                if (rowZ < minZ) minZ = rowZ;
+                if (rowZ > maxZ) maxZ = rowZ;
+                any = true;
+            }
+        }
+        bounds[0] = minX;
+        bounds[1] = maxX;
+        bounds[2] = minZ;
+        bounds[3] = maxZ;
+        return any;
+    }
+
+    void invalidateM5Cache() {
+        m5Cached = false;
+        m5OrderIntact = false;
+        m5StepBufValid = false;
+        m5FromCache = false;
     }
 
     // A completed build can arrive between the walk and rendering. Keep
@@ -195,6 +265,20 @@ final class NativeWalk {
     private int[] stepBuffer() {
         int[] buf = stepBuf;
         if (buf == null) buf = stepBuf = new int[chunks.length << 1];
+        return buf;
+    }
+
+    int[] adoptStepBuffer() { return stepBuffer(); }
+
+    int[] readM5Steps(int total) {
+        int[] buf = m5StepBuf;
+        if (buf == null) buf = m5StepBuf = new int[chunks.length << 1];
+        if (m5FromCache && m5StepBufValid) return buf;
+        if (total > 0) {
+            orderInts.position(0);
+            orderInts.get(buf, 0, total << 1);
+            if (m5Cached && m5OrderIntact && total == m5Count) m5StepBufValid = true;
+        }
         return buf;
     }
 
@@ -249,6 +333,7 @@ final class NativeWalk {
         adoptedSource = source;
         adoptedCount = length;
         adoptedIndexed = indexed;
+        m5OrderIntact = false;
         if (length > 0) {
             orderInts.position(0);
             orderInts.put(stepBuf, 0, length << 1);
@@ -301,6 +386,7 @@ final class NativeWalk {
             }
         }
         count = n;
+        m5OrderIntact = false;
         orderInts.position(0);
         orderInts.put(steps, 0, n << 1);
         writeSubsets(n0, n1, n2, n3, n4);
@@ -334,17 +420,83 @@ final class NativeWalk {
         if (!supported || !SectionClip.capture(view, camera)) return false;
         if (pending) update();
         if (!supported) return false;
+        invalidateM5Cache();
         long length = NativeBridge.traverse(grid, order, camera, width, origin.func_177958_n(),
                 origin.func_177952_p(), root, smart, revision);
         return accept(length);
     }
 
     boolean searchM5(ICamera view, BlockPos origin, int root, boolean smart, int distanceSq, int maxY) {
-        if (!supported || !SectionClip.capture(view, camera, true)) return false;
-        if (pending) update();
-        return supported && accept(NativeBridge.traverseM5(grid, order, camera, width,
-                origin.func_177958_n(), origin.func_177952_p(), root, smart, distanceSq, maxY));
+        return searchM5(view, origin, root, smart, distanceSq, maxY, 1, 0, 1, 0);
     }
+
+    boolean searchM5(ICamera view, BlockPos origin, int root, boolean smart, int distanceSq, int maxY,
+                     int minBlockX, int maxBlockX, int minBlockZ, int maxBlockZ) {
+        if (!supported || !SectionClip.capture(view, camera, true)) return false;
+        if (!sync()) return false;
+        return searchM5Captured(origin.func_177958_n(), origin.func_177952_p(), root, smart, distanceSq, maxY,
+                minBlockX, maxBlockX, minBlockZ, maxBlockZ);
+    }
+
+    boolean searchM5Captured(int ox, int oz, int root, boolean smart, int distanceSq, int maxY,
+                             int minBlockX, int maxBlockX, int minBlockZ, int maxBlockZ) {
+        if (M5_CACHE && m5Cached && (m5OrderIntact || m5StepBufValid)
+                && m5GraphVersion == graphVersion
+                && m5OriginX == ox && m5OriginZ == oz && m5Root == root && m5Smart == smart
+                && m5DistanceSq == distanceSq && m5MaxY == maxY
+                && m5MinBlockX == minBlockX && m5MaxBlockX == maxBlockX
+                && m5MinBlockZ == minBlockZ && m5MaxBlockZ == maxBlockZ
+                && sameM5Camera()) {
+            count = m5Count;
+            rejected = m5Rejected;
+            m5FromCache = true;
+            ++m5CacheHits;
+            if (count > 0) {
+                traversals++;
+                ++total;
+            }
+            return count > 0;
+        }
+        invalidateM5Cache();
+        long length = NativeBridge.traverseM5(grid, order, camera, width, ox, oz, root, smart, distanceSq, maxY,
+                minBlockX, maxBlockX, minBlockZ, maxBlockZ);
+        if (!accept(length)) return false;
+        if (M5_CACHE) {
+            for (int i = 0; i < 27; ++i) m5CameraBits[i] = camera.getLong(i << 3);
+            m5GraphVersion = graphVersion;
+            m5OriginX = ox;
+            m5OriginZ = oz;
+            m5Root = root;
+            m5Smart = smart;
+            m5DistanceSq = distanceSq;
+            m5MaxY = maxY;
+            m5MinBlockX = minBlockX;
+            m5MaxBlockX = maxBlockX;
+            m5MinBlockZ = minBlockZ;
+            m5MaxBlockZ = maxBlockZ;
+            m5Count = count;
+            m5Rejected = rejected;
+            m5OrderIntact = true;
+            m5Cached = true;
+        }
+        return true;
+    }
+
+    private boolean sameM5Camera() {
+        for (int i = 0; i < 27; ++i) {
+            if (m5CameraBits[i] != camera.getLong(i << 3)) return false;
+        }
+        return true;
+    }
+
+    long verifyBoundedM5(int ox, int oz, int root, boolean smart, int distanceSq, int maxY,
+                         int minBlockX, int maxBlockX, int minBlockZ, int maxBlockZ) {
+        invalidateM5Cache();
+        return NativeBridge.traverseM5(grid, order, camera, width, ox, oz, root, smart, distanceSq, maxY,
+                minBlockX, maxBlockX, minBlockZ, maxBlockZ);
+    }
+
+    int orderSlot(int i) { return orderInts.get(i << 1); }
 
     private boolean accept(long length) {
         count = (int) length;
@@ -357,10 +509,11 @@ final class NativeWalk {
     }
 
     int size() { return count; }
-    int slot(int i) { return orderInts.get(i << 1); }
-    int route(int i) { return orderInts.get((i << 1) + 1); }
+    int slot(int i) { return m5FromCache && m5StepBufValid ? m5StepBuf[i << 1] : orderInts.get(i << 1); }
+    int route(int i) { return m5FromCache && m5StepBufValid ? m5StepBuf[(i << 1) + 1] : orderInts.get((i << 1) + 1); }
 
     void setTraversalForTest(int total, int[] slots, int[] routes) {
+        invalidateM5Cache();
         count = total;
         rejected = 0;
         pending = false;
@@ -373,12 +526,47 @@ final class NativeWalk {
     }
 
     void setRejectedForTest(int[] rejectedSlots) {
+        invalidateM5Cache();
         rejected = rejectedSlots.length;
         if (rejected > 0) {
             orderInts.position(chunks.length << 1);
             orderInts.put(rejectedSlots, 0, rejected);
         }
     }
+
+    void setLayerForTest(int slot, byte mask) {
+        byte old = layers[slot];
+        layers[slot] = mask;
+        boolean wasNonEmpty = old != 0;
+        boolean isNonEmpty = mask != 0;
+        if (wasNonEmpty != isNonEmpty) {
+            int col = (slot / (16 * width)) * width + (slot % width);
+            int c = colNonEmpty[col] + (isNonEmpty ? 1 : -1);
+            colNonEmpty[col] = (byte) c;
+            if (c == 0 || (c == 1 && isNonEmpty)) ++nonEmptyVersion;
+        }
+    }
+
+    void setNodeForTest(int slot, int x, int y, int z, long portals, byte mask) {
+        int ix = slot % width;
+        int iz = slot / (16 * width);
+        int oldX = grid.getInt(slot * NODE + 24);
+        int oldZ = grid.getInt(slot * NODE + 28);
+        grid.putInt(slot * NODE + 24, x);
+        grid.putInt(slot * NODE + 28, z);
+        setLayerForTest(slot, mask);
+        if (mask != 0 && (oldX != x || oldZ != z)) ++nonEmptyVersion;
+        long key = (portals & ((1L << 36) - 1)) | (long) ix << 36 | (long) iz << 43
+                | (long) (y >> 4) << 50 | (long) (mask & 31) << 54;
+        grid.putLong(slot * NODE + 32, key);
+        pending = false;
+        rebuild = false;
+        supported = true;
+    }
+
+    void bumpGraphVersionForTest() { ++graphVersion; }
+
+    ByteBuffer cameraForTest() { return camera; }
 
     int subsetCountForTest(int layer) { return orderInts.get(3 * chunks.length + layer); }
 

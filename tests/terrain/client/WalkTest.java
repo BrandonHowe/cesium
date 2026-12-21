@@ -184,6 +184,225 @@ final class WalkTest {
         }
         System.out.println("PASS 288 independent and 888 consecutive grid walks, material order, frame stamps, routes and clipping");
         System.out.println("PASS 288 M5 grid walks with fog, height bounds, child and parent frustum planes");
+        testBoundedM5();
         M5BulkTest.run();
+    }
+
+    private static void buildGrid(Random random, int width, int cx, int cz,
+                                  int islandMinCx, int islandMaxCx, int islandMinCz, int islandMaxCz,
+                                  ByteBuffer nodes) {
+        int distance = width / 2;
+        for (int x = cx - distance; x <= cx + distance; ++x) {
+            for (int z = cz - distance; z <= cz + distance; ++z) {
+                boolean inside = x >= islandMinCx && x <= islandMaxCx && z >= islandMinCz && z <= islandMaxCz;
+                for (int y = 0; y < 16; ++y) {
+                    int k = index(width, x, y, z) * 40;
+                    for (int f = 0; f < 6; ++f)
+                        nodes.putInt(k + f * 4, index(width, x + DX[f], y + DY[f], z + DZ[f]));
+                    // Loaded island has varied portals (including walls/caves); unloaded exterior is open air.
+                    long portals = (inside && random.nextInt(3) == 0 ? random.nextLong() : -1L) & ((1L << 36) - 1);
+                    nodes.putInt(k + 24, x * 16).putInt(k + 28, z * 16);
+                    nodes.putLong(k + 32, portals | (long) Math.floorMod(x, width) << 36
+                            | (long) Math.floorMod(z, width) << 43 | (long) y << 50
+                            | (long) (inside ? (1 + random.nextInt(31)) : 0) << 54);
+                }
+            }
+        }
+    }
+
+    private static void fillWideFrustum(ByteBuffer camera, double ex, double ey, double ez,
+                                        double yaw, double pitch, double farDist) {
+        camera.clear();
+        camera.putDouble(ex).putDouble(ey).putDouble(ez);
+        double cy = Math.cos(yaw), sy = Math.sin(yaw);
+        double cp = Math.cos(pitch), sp = Math.sin(pitch);
+        // Forward vector
+        double fx = -sy * cp, fy = sp, fz = cy * cp;
+        // Right vector
+        double rx = cy, ry = 0, rz = sy;
+        // Up vector
+        double ux = sy * sp, uy = cp, uz = -cy * sp;
+        // ~90 deg FOV frustum: 4 side planes + near/far
+        double s = 0.70710678;
+        // Right, Left, Bottom, Top, Far, Near
+        double[][] planes = {
+            { fx * s - rx * s, fy * s - ry * s, fz * s - rz * s, 0.0 },
+            { fx * s + rx * s, fy * s + ry * s, fz * s + rz * s, 0.0 },
+            { fx * s + ux * s, fy * s + uy * s, fz * s + uz * s, 0.0 },
+            { fx * s - ux * s, fy * s - uy * s, fz * s - uz * s, 0.0 },
+            { -fx, -fy, -fz, farDist },
+            { fx, fy, fz, 1.0 }
+        };
+        for (int p = 0; p < 6; ++p) {
+            camera.putDouble(planes[p][0]).putDouble(planes[p][1]).putDouble(planes[p][2]).putDouble(planes[p][3]);
+        }
+    }
+
+    private static void verifyBoundedMatchesIsland(
+            ByteBuffer nodes, ByteBuffer outUnbounded, ByteBuffer outBounded, ByteBuffer camera,
+            int width, int ox, int oz, int root, int distanceSq, int maxY,
+            int islandMinX, int islandMaxX, int islandMinZ, int islandMaxZ,
+            int passMinX, int passMaxX, int passMinZ, int passMaxZ) {
+        long unb = NativeBridge.traverseM5(nodes, outUnbounded, camera, width, ox, oz, root, true, distanceSq, maxY);
+        long bnd = NativeBridge.traverseM5(nodes, outBounded, camera, width, ox, oz, root, true, distanceSq, maxY,
+                passMinX, passMaxX, passMinZ, passMaxZ);
+        int unbCount = (int) unb, bndCount = (int) bnd;
+        if (unbCount <= 0 || bndCount <= 0 || bndCount > unbCount) {
+            throw new AssertionError("Invalid bounded counts: bounded=" + bndCount + " unbounded=" + unbCount);
+        }
+        int rootX = nodes.getInt(root * 40 + 24), rootZ = nodes.getInt(root * 40 + 28);
+        int effMinX = Math.min(passMinX, rootX), effMaxX = Math.max(passMaxX, rootX);
+        int effMinZ = Math.min(passMinZ, rootZ), effMaxZ = Math.max(passMaxZ, rootZ);
+        // Every node emitted by bounded walk must lie inside effective envelope.
+        for (int i = 0; i < bndCount; ++i) {
+            int slot = outBounded.getInt(i * 8);
+            int wx = nodes.getInt(slot * 40 + 24), wz = nodes.getInt(slot * 40 + 28);
+            if (wx < effMinX || wx > effMaxX || wz < effMinZ || wz > effMaxZ) {
+                throw new AssertionError("Bounded walk escaped envelope at (" + wx + "," + wz + ")");
+            }
+        }
+        // Filter unbounded output to nodes inside effective envelope: must match bounded output 1-for-1 (slot + route + order)!
+        int bi = 0;
+        int islandMatched = 0;
+        for (int ui = 0; ui < unbCount; ++ui) {
+            int slot = outUnbounded.getInt(ui * 8);
+            int route = outUnbounded.getInt(ui * 8 + 4);
+            int wx = nodes.getInt(slot * 40 + 24), wz = nodes.getInt(slot * 40 + 28);
+            if (wx >= effMinX && wx <= effMaxX && wz >= effMinZ && wz <= effMaxZ) {
+                if (bi >= bndCount) {
+                    throw new AssertionError("Bounded walk missed in-envelope node at unbounded index " + ui);
+                }
+                int bSlot = outBounded.getInt(bi * 8);
+                int bRoute = outBounded.getInt(bi * 8 + 4);
+                if (bSlot != slot || bRoute != route) {
+                    throw new AssertionError("Bounded walk diverged at " + bi + ": expected "
+                            + slot + "/" + route + " got " + bSlot + "/" + bRoute);
+                }
+                if (wx >= islandMinX && wx <= islandMaxX && wz >= islandMinZ && wz <= islandMaxZ) {
+                    ++islandMatched;
+                }
+                ++bi;
+            }
+        }
+        if (bi != bndCount) {
+            throw new AssertionError("Bounded walk had extra nodes: matched=" + bi + " bndCount=" + bndCount);
+        }
+        if (islandMatched == 0 && rootX >= islandMinX && rootX <= islandMaxX
+                && rootZ >= islandMinZ && rootZ <= islandMaxZ) {
+            throw new AssertionError("Expected non-zero island sections");
+        }
+    }
+
+    private static void testBoundedM5() {
+        Random random = new Random(8080801);
+        int width = 61; // 30-chunk render distance (61 x 61 x 16 = 59,536 sections)
+        int capacity = width * width * 16;
+        ByteBuffer nodes = Geometry.direct(capacity * 40);
+        int outBytes = capacity * 13 + 5 * (capacity + 1) * Integer.BYTES;
+        ByteBuffer outUnb = Geometry.direct(outBytes);
+        ByteBuffer outBnd = Geometry.direct(outBytes);
+        ByteBuffer camera = Geometry.direct(27 * 8);
+
+        // 1. 30-chunk grid with a 12x12 loaded island (144 columns out of 3,721), negative & positive world coords.
+        int centerCx = -100, centerCz = 250;
+        int islandMinCx = centerCx - 6, islandMaxCx = centerCx + 5;
+        int islandMinCz = centerCz - 6, islandMaxCz = centerCz + 5;
+        int minBlockX = islandMinCx << 4, maxBlockX = islandMaxCx << 4;
+        int minBlockZ = islandMinCz << 4, maxBlockZ = islandMaxCz << 4;
+        buildGrid(random, width, centerCx, centerCz, islandMinCx, islandMaxCx, islandMinCz, islandMaxCz, nodes);
+
+        long totalUnb = 0, totalBnd = 0;
+        double[] yaws = { 0.0, 0.78, 1.57, 2.35, 3.14, 4.2, 5.5 };
+        for (int i = 0; i < yaws.length; ++i) {
+            int ox = centerCx * 16 + 8, oz = centerCz * 16 + 8;
+            int root = index(width, centerCx, 4, centerCz);
+            fillWideFrustum(camera, ox, 68.0, oz, yaws[i], -0.1, 512.0);
+            int fog = (i & 1) == 0 ? 30 * 30 * 256 : -1;
+            verifyBoundedMatchesIsland(nodes, outUnb, outBnd, camera, width, ox, oz, root, fog, 255,
+                    minBlockX, maxBlockX, minBlockZ, maxBlockZ, minBlockX, maxBlockX, minBlockZ, maxBlockZ);
+            long u = NativeBridge.traverseM5(nodes, outUnb, camera, width, ox, oz, root, true, fog, 255);
+            long b = NativeBridge.traverseM5(nodes, outBnd, camera, width, ox, oz, root, true, fog, 255,
+                    minBlockX, maxBlockX, minBlockZ, maxBlockZ);
+            totalUnb += (int) u;
+            totalBnd += (int) b;
+        }
+        double ratio = (double) totalUnb / Math.max(1L, totalBnd);
+        if (ratio < 5.0) {
+            throw new AssertionError("Expected >5x visited section reduction at 30-chunk 12x12 island, got "
+                    + ratio + "x (unbounded=" + totalUnb + ", bounded=" + totalBnd + ")");
+        }
+
+        // 2. Root outside loaded island (flying outside island looking back in):
+        // verify BOTH pre-unioned bounds and raw island bounds (C++ auto-union of root).
+        int[][] outsideRoots = {
+            { centerCx + 14, 6, centerCz },
+            { centerCx - 15, 5, centerCz + 12 },
+            { centerCx, 8, centerCz - 16 }
+        };
+        for (int[] rc : outsideRoots) {
+            int rcx = rc[0], rcy = rc[1], rcz = rc[2];
+            int ox = rcx * 16 + 8, oz = rcz * 16 + 8;
+            int root = index(width, rcx, rcy, rcz);
+            double dx = (centerCx - rcx) * 16.0, dz = (centerCz - rcz) * 16.0;
+            double yaw = Math.atan2(-dx, dz);
+            fillWideFrustum(camera, ox, rcy * 16 + 8.0, oz, yaw, -0.1, 600.0);
+            // Pre-unioned
+            int uMinX = Math.min(minBlockX, rcx << 4), uMaxX = Math.max(maxBlockX, rcx << 4);
+            int uMinZ = Math.min(minBlockZ, rcz << 4), uMaxZ = Math.max(maxBlockZ, rcz << 4);
+            verifyBoundedMatchesIsland(nodes, outUnb, outBnd, camera, width, ox, oz, root, -1, 255,
+                    minBlockX, maxBlockX, minBlockZ, maxBlockZ, uMinX, uMaxX, uMinZ, uMaxZ);
+            // Raw island bounds (C++ must union root safely)
+            verifyBoundedMatchesIsland(nodes, outUnb, outBnd, camera, width, ox, oz, root, -1, 255,
+                    minBlockX, maxBlockX, minBlockZ, maxBlockZ, minBlockX, maxBlockX, minBlockZ, maxBlockZ);
+        }
+
+        // 3. smart == false must ignore bounds completely and match unbounded bit-for-bit!
+        {
+            int ox = centerCx * 16 + 8, oz = centerCz * 16 + 8;
+            int root = index(width, centerCx, 4, centerCz);
+            fillWideFrustum(camera, ox, 68.0, oz, 0.5, 0.0, 512.0);
+            long u = NativeBridge.traverseM5(nodes, outUnb, camera, width, ox, oz, root, false, -1, 255);
+            long b = NativeBridge.traverseM5(nodes, outBnd, camera, width, ox, oz, root, false, -1, 255,
+                    minBlockX, maxBlockX, minBlockZ, maxBlockZ);
+            if (u != b) {
+                throw new AssertionError("smart=false must ignore bounds: unbounded=" + u + " bounded=" + b);
+            }
+            int cnt = (int) u;
+            for (int i = 0; i < cnt; ++i) {
+                if (outUnb.getInt(i * 8) != outBnd.getInt(i * 8)
+                        || outUnb.getInt(i * 8 + 4) != outBnd.getInt(i * 8 + 4)) {
+                    throw new AssertionError("smart=false diverged at " + i);
+                }
+            }
+        }
+
+        // 4. Generation-stamped M5Seen wraparound stress test (> 65,536 calls across tiny width,
+        // then verify full 61-wide grid produces exact results with zero stale seen stamps).
+        {
+            int smallW = 3, smallCap = smallW * smallW * 16;
+            ByteBuffer sNodes = Geometry.direct(smallCap * 40);
+            ByteBuffer sOut = Geometry.direct(smallCap * 13 + 5 * (smallCap + 1) * Integer.BYTES);
+            buildGrid(random, smallW, 0, 0, 0, 0, 0, 0, sNodes);
+            fillWideFrustum(camera, 8.0, 68.0, 8.0, 0.0, 0.0, 128.0);
+            int sRoot = index(smallW, 0, 4, 0);
+            long expectedSmall = NativeBridge.traverseM5(sNodes, sOut, camera, smallW, 8, 8, sRoot, true, -1, 255,
+                    0, 0, 0, 0);
+            for (int i = 0; i < 65540; ++i) {
+                long r = NativeBridge.traverseM5(sNodes, sOut, camera, smallW, 8, 8, sRoot, true, -1, 255,
+                        0, 0, 0, 0);
+                if (r != expectedSmall) {
+                    throw new AssertionError("M5Seen generation wraparound diverged at call " + i);
+                }
+            }
+            // Now re-verify full 61-wide grid after wraparound
+            int ox = centerCx * 16 + 8, oz = centerCz * 16 + 8;
+            int root = index(width, centerCx, 4, centerCz);
+            fillWideFrustum(camera, ox, 68.0, oz, 1.1, -0.1, 512.0);
+            verifyBoundedMatchesIsland(nodes, outUnb, outBnd, camera, width, ox, oz, root, -1, 255,
+                    minBlockX, maxBlockX, minBlockZ, maxBlockZ, minBlockX, maxBlockX, minBlockZ, maxBlockZ);
+        }
+
+        System.out.printf("PASS Wave 8A bounded traverseM5 (30-chunk 12x12 island: unbounded=%d bounded=%d %.1fx reduction, outside-root, smart=false, 65540-call seen wrap)%n",
+                totalUnb, totalBnd, ratio);
     }
 }

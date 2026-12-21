@@ -50,8 +50,13 @@ public final class NativeBridge {
     }
     static native long traverse(ByteBuffer nodes, ByteBuffer output, ByteBuffer camera, int width,
                                 int x, int z, int root, boolean smart, long revision);
+    static long traverseM5(ByteBuffer nodes, ByteBuffer output, ByteBuffer camera, int width,
+                           int x, int z, int root, boolean smart, int distanceSq, int maxY) {
+        return traverseM5(nodes, output, camera, width, x, z, root, smart, distanceSq, maxY, 1, 0, 1, 0);
+    }
     static native long traverseM5(ByteBuffer nodes, ByteBuffer output, ByteBuffer camera, int width,
-                                  int x, int z, int root, boolean smart, int distanceSq, int maxY);
+                                  int x, int z, int root, boolean smart, int distanceSq, int maxY,
+                                  int minBlockX, int maxBlockX, int minBlockZ, int maxBlockZ);
     static native int gather(ByteBuffer grid, ByteBuffer order, int count, IntBuffer rows, ShortBuffer cuts,
                              IntBuffer out, int layer, int expected, double x, double y, double z, double guard,
                              double cameraX, double cameraY, double cameraZ);

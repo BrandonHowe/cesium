@@ -9,14 +9,17 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
+import net.minecraft.client.multiplayer.ChunkProviderClient;
 import net.minecraft.client.renderer.ViewFrustum;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
 import net.minecraft.client.renderer.chunk.RenderChunk;
 import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
+import net.minecraft.world.World;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.EmptyChunk;
+import net.minecraft.world.chunk.IChunkProvider;
 
 /**
  * In M5 the game builds three different render lists while draining a
@@ -30,7 +33,11 @@ public final class M5Queue extends ArrayDeque<Object> {
     private static final boolean VERIFY_ALL = Boolean.getBoolean("nativeterrain.verifyWalk");
     private static final boolean NO_BULK = Boolean.getBoolean("nativeterrain.noM5Bulk");
     private static final boolean UNLOADED_COL_CACHE = !Boolean.getBoolean("nativeterrain.noUnloadedColCache");
+    private static final boolean NO_LOADED_BOUNDS = Boolean.getBoolean("nativeterrain.noLoadedBounds")
+            || !UNLOADED_COL_CACHE;
     private static final MethodHandle CHUNK_ENTITIES = resolveChunkEntities();
+    private static final MethodHandle VIEW_WORLD = resolveViewWorld();
+    private static final MethodHandle CHUNK_LISTING = resolveChunkListing();
     private static M5Queue audit;
     static int applied, bulkApplied;
     private static List<?> terrain;
@@ -51,6 +58,21 @@ public final class M5Queue extends ArrayDeque<Object> {
     private long auditDirtyVer, auditChunkVer;
     private Info first, auditRoot;
     private ArrayList<Object> auditInfos, auditEntities, auditTiles;
+    private ArrayList<Object> auditBoundedInfos, auditBoundedEntities, auditBoundedTiles;
+    private ChunkProviderClient boundsProvider;
+    private long boundsChunkEpoch = -1L;
+    private int boundsNonEmptyVer = -1;
+    private boolean boundsValid;
+    private int boundsMinX, boundsMaxX, boundsMinZ, boundsMaxZ;
+    private boolean hasPrevLoaded;
+    private int prevLoadedMinX, prevLoadedMaxX, prevLoadedMinZ, prevLoadedMaxZ;
+    private int graceMinX, graceMaxX, graceMinZ, graceMaxZ;
+    private int unloadGraceFrames;
+    private boolean graceApplied;
+    private final int[] boundsOut = new int[4];
+    private boolean auditBounded, auditSmart;
+    private int auditOriginX, auditOriginZ, auditRootSlot, auditDistanceSq, auditMaxY;
+    private int auditMinX, auditMaxX, auditMinZ, auditMaxZ;
 
     public interface Info extends SectionEntry {
         EnumFacing nt$face();
@@ -74,6 +96,51 @@ public final class M5Queue extends ArrayDeque<Object> {
             } catch (ReflectiveOperationException | RuntimeException ignored) {}
         }
         return null;
+    }
+
+    private static MethodHandle resolveViewWorld() {
+        for (String name : new String[]{"field_178167_b", "world"}) {
+            try {
+                Field field = ViewFrustum.class.getDeclaredField(name);
+                if (field.getType() != World.class) continue;
+                field.setAccessible(true);
+                return MethodHandles.lookup().unreflectGetter(field)
+                        .asType(MethodType.methodType(World.class, ViewFrustum.class));
+            } catch (ReflectiveOperationException | RuntimeException ignored) {}
+        }
+        return null;
+    }
+
+    private static MethodHandle resolveChunkListing() {
+        for (String name : new String[]{"field_73237_c", "chunkListing"}) {
+            try {
+                Field field = ChunkProviderClient.class.getDeclaredField(name);
+                if (!List.class.isAssignableFrom(field.getType())) continue;
+                field.setAccessible(true);
+                return MethodHandles.lookup().unreflectGetter(field)
+                        .asType(MethodType.methodType(List.class, ChunkProviderClient.class));
+            } catch (ReflectiveOperationException | RuntimeException ignored) {}
+        }
+        return null;
+    }
+
+    static World viewWorld(ViewFrustum view) {
+        if (view == null || VIEW_WORLD == null) return null;
+        try {
+            return (World) VIEW_WORLD.invokeExact(view);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    static List<Chunk> chunkListing(ChunkProviderClient provider) {
+        if (provider == null || CHUNK_LISTING == null) return null;
+        try {
+            return (List<Chunk>) CHUNK_LISTING.invokeExact(provider);
+        } catch (Throwable e) {
+            return null;
+        }
     }
 
     /** Direct zero-reflection read of Chunk.hasEntities (field_76644_m). */
@@ -119,10 +186,124 @@ public final class M5Queue extends ArrayDeque<Object> {
         if (root.nt$face() != null || root.nt$bits() != 0 || !(root.nt$section() instanceof Node)) return original;
         M5Queue queue = SectionSearch.m5(view, distance, frame);
         if (queue == null || !queue.isEmpty()) return original;
-        return queue.start(original, root, origin, camera, frame, smart, fog ? distanceSq : -1, maxY, sections);
+        return queue.start(view, original, root, origin, camera, frame, smart, fog ? distanceSq : -1, maxY, sections);
     }
 
-    private Deque<?> start(Deque<?> original, Info root, BlockPos origin, ICamera camera, int frame,
+    private boolean resolveLoadedBounds(ViewFrustum view, boolean smart,
+                                        int rootBlockX, int rootBlockZ, int[] out) {
+        if (NO_LOADED_BOUNDS || !smart) return false;
+        World world = viewWorld(view);
+        if (world == null) return false;
+        IChunkProvider provider = world.func_72863_F();
+        if (!(provider instanceof ChunkProviderClient)) return false;
+        return resolveLoadedBounds((ChunkProviderClient) provider, true, rootBlockX, rootBlockZ, out);
+    }
+
+    boolean resolveLoadedBounds(ChunkProviderClient provider, boolean smart,
+                                int rootBlockX, int rootBlockZ, int[] out) {
+        if (NO_LOADED_BOUNDS || !smart || provider == null) return false;
+        long ce = SectionSearch.chunkEpoch();
+        int nev = plan.nonEmptyVersion();
+        if (provider != boundsProvider || ce != boundsChunkEpoch || nev != boundsNonEmptyVer
+                || unloadGraceFrames > 0 || graceApplied) {
+            recomputeBounds(provider, ce, nev);
+        }
+        if (!boundsValid) return false;
+        int minX = Math.min(boundsMinX, rootBlockX);
+        int maxX = Math.max(boundsMaxX, rootBlockX);
+        int minZ = Math.min(boundsMinZ, rootBlockZ);
+        int maxZ = Math.max(boundsMaxZ, rootBlockZ);
+        long spanX = (long) maxX - (long) minX;
+        long spanZ = (long) maxZ - (long) minZ;
+        long fullSpan = (long) (width - 2) * 16L;
+        if (spanX >= fullSpan && spanZ >= fullSpan) return false;
+        out[0] = minX;
+        out[1] = maxX;
+        out[2] = minZ;
+        out[3] = maxZ;
+        return true;
+    }
+
+    private void recomputeBounds(ChunkProviderClient provider, long ce, int nev) {
+        if (provider != boundsProvider) {
+            hasPrevLoaded = false;
+            unloadGraceFrames = 0;
+            graceApplied = false;
+        } else if (ce != boundsChunkEpoch && hasPrevLoaded) {
+            if (unloadGraceFrames > 0) {
+                if (prevLoadedMinX < graceMinX) graceMinX = prevLoadedMinX;
+                if (prevLoadedMaxX > graceMaxX) graceMaxX = prevLoadedMaxX;
+                if (prevLoadedMinZ < graceMinZ) graceMinZ = prevLoadedMinZ;
+                if (prevLoadedMaxZ > graceMaxZ) graceMaxZ = prevLoadedMaxZ;
+            } else {
+                graceMinX = prevLoadedMinX;
+                graceMaxX = prevLoadedMaxX;
+                graceMinZ = prevLoadedMinZ;
+                graceMaxZ = prevLoadedMaxZ;
+            }
+            unloadGraceFrames = 2;
+        }
+        List<Chunk> listing = chunkListing(provider);
+        if (listing == null || listing.isEmpty()) {
+            boundsValid = false;
+            hasPrevLoaded = false;
+            unloadGraceFrames = 0;
+            graceApplied = false;
+        } else {
+            int lMinX = Integer.MAX_VALUE, lMaxX = Integer.MIN_VALUE;
+            int lMinZ = Integer.MAX_VALUE, lMaxZ = Integer.MIN_VALUE;
+            boolean anyLoaded = false;
+            for (int i = 0, n = listing.size(); i < n; ++i) {
+                Chunk c = listing.get(i);
+                if (c == null) continue;
+                int bx = c.field_76635_g << 4;
+                int bz = c.field_76647_h << 4;
+                if (bx < lMinX) lMinX = bx;
+                if (bx > lMaxX) lMaxX = bx;
+                if (bz < lMinZ) lMinZ = bz;
+                if (bz > lMaxZ) lMaxZ = bz;
+                anyLoaded = true;
+            }
+            if (!anyLoaded) {
+                boundsValid = false;
+                hasPrevLoaded = false;
+                unloadGraceFrames = 0;
+                graceApplied = false;
+            } else {
+                int minX = lMinX, maxX = lMaxX, minZ = lMinZ, maxZ = lMaxZ;
+                if (unloadGraceFrames > 0) {
+                    if (graceMinX < minX) minX = graceMinX;
+                    if (graceMaxX > maxX) maxX = graceMaxX;
+                    if (graceMinZ < minZ) minZ = graceMinZ;
+                    if (graceMaxZ > maxZ) maxZ = graceMaxZ;
+                    --unloadGraceFrames;
+                    graceApplied = true;
+                } else {
+                    graceApplied = false;
+                }
+                boundsOut[0] = minX;
+                boundsOut[1] = maxX;
+                boundsOut[2] = minZ;
+                boundsOut[3] = maxZ;
+                plan.expandNonEmptyBounds(boundsOut);
+                boundsMinX = boundsOut[0];
+                boundsMaxX = boundsOut[1];
+                boundsMinZ = boundsOut[2];
+                boundsMaxZ = boundsOut[3];
+                prevLoadedMinX = lMinX;
+                prevLoadedMaxX = lMaxX;
+                prevLoadedMinZ = lMinZ;
+                prevLoadedMaxZ = lMaxZ;
+                hasPrevLoaded = true;
+                boundsValid = true;
+            }
+        }
+        boundsProvider = provider;
+        boundsChunkEpoch = ce;
+        boundsNonEmptyVer = nev;
+    }
+
+    private Deque<?> start(ViewFrustum view, Deque<?> original, Info root, BlockPos origin, ICamera camera, int frame,
                            boolean smart, int distanceSq, int maxY, List<?> sections) {
         BlockPos pos = root.nt$section().func_178568_j();
         int y = pos.func_177956_o() >> 4;
@@ -130,13 +311,22 @@ public final class M5Queue extends ArrayDeque<Object> {
         int slot = (Math.floorMod(pos.func_177952_p() >> 4, width)*16 + y)*width
                 + Math.floorMod(pos.func_177958_n() >> 4, width);
         version = Visibility.version();
-        if (grid[slot] != root.nt$section() || !plan.searchM5(camera, origin, slot, smart, distanceSq, maxY)
-                || version != Visibility.version()) return original;
+        if (grid[slot] != root.nt$section() || !plan.sync()) return original;
+        boolean auditFrame = VERIFY_ALL || (NativeWalk.VERIFY && (frame & 1) == 0);
+        boolean bounded = resolveLoadedBounds(view, smart, pos.func_177958_n(), pos.func_177952_p(), boundsOut);
+        int minX = bounded ? boundsOut[0] : 1;
+        int maxX = bounded ? boundsOut[1] : 0;
+        int minZ = bounded ? boundsOut[2] : 1;
+        int maxZ = bounded ? boundsOut[3] : 0;
+        boolean ok = auditFrame
+                ? plan.searchM5(camera, origin, slot, smart, distanceSq, maxY)
+                : plan.searchM5(camera, origin, slot, smart, distanceSq, maxY, minX, maxX, minZ, maxZ);
+        if (!ok || version != Visibility.version()) return original;
         terrain = sections;
         traversal = plan;
         // Alternate during image audits so both the queue comparison and
         // its production consumer are exercised in the same world.
-        if (VERIFY_ALL || (NativeWalk.VERIFY && (frame & 1) == 0)) {
+        if (auditFrame) {
             // In a verification launch, compare against the unmodified M5
             // algorithm on the same camera, frame, fog and compiled meshes.
             this.frame = frame;
@@ -144,6 +334,17 @@ public final class M5Queue extends ArrayDeque<Object> {
             auditRoot = root;
             auditDirtyVer = SectionSearch.updateVersion();
             auditChunkVer = SectionSearch.chunkEpoch();
+            auditBounded = bounded;
+            auditOriginX = origin.func_177958_n();
+            auditOriginZ = origin.func_177952_p();
+            auditRootSlot = slot;
+            auditSmart = smart;
+            auditDistanceSq = distanceSq;
+            auditMaxY = maxY;
+            auditMinX = minX;
+            auditMaxX = maxX;
+            auditMinZ = minZ;
+            auditMaxZ = maxZ;
             baseInfos = baseEntities = baseTiles = -1;
             audit = this;
             return original;
@@ -257,7 +458,8 @@ public final class M5Queue extends ArrayDeque<Object> {
             ((ArrayList<?>) tiles).ensureCapacity(Math.min(total, lastTiles + (lastTiles >>> 3) + 16));
 
         final int epoch2 = nextColEpoch();
-        final int[] steps = plan.readSteps(total);
+        final int[] steps = plan.readM5Steps(total);
+        final int[] adoptSteps = preindex ? plan.adoptStepBuffer() : null;
         final short[] slotCol = this.slotCol;
         final int[] colState = this.colState;
         final int[] unloadedAt = this.unloadedAt;
@@ -322,7 +524,7 @@ public final class M5Queue extends ArrayDeque<Object> {
                     if (infoArr != null) infoArr.add(root);
                     else infos.add(root);
                     if (preindex) {
-                        steps[0] = slot0;
+                        adoptSteps[0] = slot0;
                         if (fresh && mask0 != 0) {
                             if ((mask0 & 1) != 0) sub0[n0++] = 0;
                             if ((mask0 & 2) != 0) sub1[n1++] = 0;
@@ -393,7 +595,7 @@ public final class M5Queue extends ArrayDeque<Object> {
                         if (infoArr != null) infoArr.add(info);
                         else infos.add(info);
                         if (preindex) {
-                            steps[ri << 1] = slot;
+                            adoptSteps[ri << 1] = slot;
                             if (mask != 0) {
                                 if ((mask & 1) != 0) sub0[n0++] = ri;
                                 if ((mask & 2) != 0) sub1[n1++] = ri;
@@ -475,7 +677,7 @@ public final class M5Queue extends ArrayDeque<Object> {
                         if (infoArr != null) infoArr.add(info);
                         else infos.add(info);
                         if (preindex) {
-                            steps[ri << 1] = slot;
+                            adoptSteps[ri << 1] = slot;
                             ri++;
                         }
                     }
@@ -616,6 +818,80 @@ public final class M5Queue extends ArrayDeque<Object> {
         compareList("renderInfos", infos, baseInfos, auditInfos);
         compareList("renderInfosEntities", entities, baseEntities, auditEntities);
         compareList("renderInfosTileEntities", tiles, baseTiles, auditTiles);
+        if (auditBounded) {
+            verifyBoundedEquivalence(infos, entities, tiles, trackDirty);
+        }
+    }
+
+    private void verifyBoundedEquivalence(List<?> infos, List<?> entities, List<?> tiles, boolean trackDirty) {
+        if (version != Visibility.version() || (trackDirty && SectionSearch.updateVersion() != auditDirtyVer)
+                || (UNLOADED_COL_CACHE && SectionSearch.chunkEpoch() != auditChunkVer)) return;
+        long boundedLen = plan.verifyBoundedM5(auditOriginX, auditOriginZ, auditRootSlot, auditSmart,
+                auditDistanceSq, auditMaxY, auditMinX, auditMaxX, auditMinZ, auditMaxZ);
+        int boundedTotal = (int) boundedLen;
+        if (boundedTotal <= 0) {
+            throw new AssertionError("M5 bounded traversal failed on audit frame " + frame);
+        }
+        if (auditBoundedInfos == null) {
+            auditBoundedInfos = new ArrayList<>();
+            auditBoundedEntities = new ArrayList<>();
+            auditBoundedTiles = new ArrayList<>();
+        }
+        auditBoundedInfos.clear();
+        auditBoundedEntities.clear();
+        auditBoundedTiles.clear();
+        final int epoch2 = nextColEpoch();
+        final byte[] layers = plan.layers;
+        for (int i = 0; i < boundedTotal; ++i) {
+            final int slot = plan.orderSlot(i);
+            final RenderChunk section = grid[slot];
+            final int mask = layers[slot] & 31;
+            boolean addInfo = (mask & 15) != 0 || section.func_178569_m();
+            final int col = slotCol[slot];
+            final int cs = colState[col];
+            final boolean addEnt;
+            if ((cs & ~1) == epoch2) {
+                addEnt = (cs & 1) != 0;
+            } else {
+                addEnt = chunkHasEntities(((Node) section).nt$chunk());
+                colState[col] = epoch2 | (addEnt ? 1 : 0);
+            }
+            final boolean addTile = (mask & 16) != 0;
+            if (addInfo | addEnt | addTile) {
+                Object info = i == 0 ? auditRoot : ((Node) section).nt$info();
+                if (addInfo) auditBoundedInfos.add(info);
+                if (addEnt) auditBoundedEntities.add(info);
+                if (addTile) auditBoundedTiles.add(info);
+            }
+        }
+        if (version != Visibility.version() || (trackDirty && SectionSearch.updateVersion() != auditDirtyVer)
+                || (UNLOADED_COL_CACHE && SectionSearch.chunkEpoch() != auditChunkVer)) return;
+        compareList("bounded renderInfosEntities", entities, baseEntities, auditBoundedEntities);
+        compareList("bounded renderInfosTileEntities", tiles, baseTiles, auditBoundedTiles);
+        int bi = 0, bLen = auditBoundedInfos.size();
+        for (int ai = baseInfos, aEnd = infos.size(); ai < aEnd; ++ai) {
+            Object actual = infos.get(ai);
+            if (bi < bLen && auditBoundedInfos.get(bi) == actual) {
+                ++bi;
+                continue;
+            }
+            // Any section omitted by loaded-chunk bounds must be an empty unloaded
+            // section that only entered renderInfos due to needsUpdate == true.
+            RenderChunk sec = ((Info) actual).nt$section();
+            Chunk ch = ((Node) sec).nt$chunk();
+            CompiledChunk compiled = sec.func_178571_g();
+            if (!compiled.func_178489_a() || !compiled.func_178485_b().isEmpty()
+                    || !isUnloadedEmpty(ch) || !sec.func_178569_m()) {
+                throw new AssertionError("M5 bounded renderInfos frame " + frame
+                        + " omitted non-empty/loaded section at " + sec.func_178568_j()
+                        + " empty=" + compiled.func_178489_a() + " dirty=" + sec.func_178569_m()
+                        + " chunk=" + ch);
+            }
+        }
+        if (bi != bLen) {
+            throw new AssertionError("M5 bounded renderInfos frame " + frame
+                    + " had extra entry at " + bi + " / " + bLen);
+        }
     }
 
     private void compareList(String name, List<?> actual, int base, List<Object> expected) {
@@ -640,8 +916,24 @@ public final class M5Queue extends ArrayDeque<Object> {
         this.version = version;
         this.auditDirtyVer = auditDirtyVer;
         this.auditChunkVer = SectionSearch.chunkEpoch();
+        this.auditBounded = false;
         this.baseInfos = baseInfos;
         this.baseEntities = baseEntities;
         this.baseTiles = baseTiles;
+    }
+
+    void prepareBoundedAuditForTest(int originX, int originZ, int rootSlot, boolean smart,
+                                    int distanceSq, int maxY, int minX, int maxX, int minZ, int maxZ) {
+        this.auditBounded = true;
+        this.auditOriginX = originX;
+        this.auditOriginZ = originZ;
+        this.auditRootSlot = rootSlot;
+        this.auditSmart = smart;
+        this.auditDistanceSq = distanceSq;
+        this.auditMaxY = maxY;
+        this.auditMinX = minX;
+        this.auditMaxX = maxX;
+        this.auditMinZ = minZ;
+        this.auditMaxZ = maxZ;
     }
 }

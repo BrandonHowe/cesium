@@ -301,11 +301,14 @@ struct M5Clip {
         }
     }
 
-    void prepare(const Node *grid, int width, const double *eye, int ox, int oz, int maxY) {
+    void prepare(const Node *grid, int width, const double *eye, int ox, int oz, int maxY,
+                 bool boundedX, int minBlockX, int maxBlockX,
+                 bool boundedZ, int minBlockZ, int maxBlockZ) {
         camera = eye;
-        // Test circular wrap once per row or column. Fold the height
-        // limits into the same six-bit exit mask as portal visibility.
-        // Clamp distances outside any representable nonnegative radius.
+        // Test circular wrap once per row or column. Fold the height and
+        // convex loaded-chunk envelope limits into the same six-bit exit mask
+        // as portal visibility. Clamp distances outside any representable
+        // nonnegative radius.
         auto square = [](int64_t delta) {
             return delta > 65535 || delta < -65535 ? UINT32_MAX : uint32_t(delta*delta);
         };
@@ -314,10 +317,20 @@ struct M5Clip {
             int px = grid[i].x, pz = grid[i * width * 16].z;
             project(x[i], px, 0);
             project(z[i], pz, 2);
-            exitX[i] = 15 | (int64_t(px)-grid[left].x == 16 ? 16 : 0)
-                          | (int64_t(px)-grid[right].x == -16 ? 32 : 0);
-            exitZ[i] = 51 | (int64_t(pz)-grid[left*width*16].z == 16 ? 4 : 0)
-                          | (int64_t(pz)-grid[right*width*16].z == -16 ? 8 : 0);
+            uint8_t ex = 15 | (int64_t(px)-grid[left].x == 16 ? 16 : 0)
+                            | (int64_t(px)-grid[right].x == -16 ? 32 : 0);
+            if (boundedX) {
+                if (px <= minBlockX) ex &= uint8_t(~16u);
+                if (px >= maxBlockX) ex &= uint8_t(~32u);
+            }
+            exitX[i] = ex;
+            uint8_t ez = 51 | (int64_t(pz)-grid[left*width*16].z == 16 ? 4 : 0)
+                            | (int64_t(pz)-grid[right*width*16].z == -16 ? 8 : 0);
+            if (boundedZ) {
+                if (pz <= minBlockZ) ez &= uint8_t(~4u);
+                if (pz >= maxBlockZ) ez &= uint8_t(~8u);
+            }
+            exitZ[i] = ez;
             radiusX[i] = square(int64_t(px)-ox);
             radiusZ[i] = square(int64_t(pz)-oz);
         }
@@ -357,11 +370,25 @@ struct M5Clip {
         return true;
     }
 };
+struct M5Seen {
+    uint16_t stamp[16 * limit * limit];
+    uint16_t gen;
+
+    uint16_t next() {
+        if (++gen == 0) {
+            std::memset(stamp, 0, sizeof(stamp));
+            gen = 1;
+        }
+        return gen;
+    }
+};
+thread_local std::unique_ptr<M5Seen> m5Seen;
 }
 
 JNIEXPORT jlong JNICALL Java_terrain_client_NativeBridge_traverseM5(
         JNIEnv *env, jclass, jobject nodes, jobject output, jobject camera, jint width, jint x, jint z,
-        jint root, jboolean smart, jint distanceSq, jint maxY) {
+        jint root, jboolean smart, jint distanceSq, jint maxY,
+        jint minBlockX, jint maxBlockX, jint minBlockZ, jint maxBlockZ) {
     if (width < 3 || width > limit || !(width & 1)) return 0;
     int size = width * width * 16;
     if (root < 0 || root >= size) return 0;
@@ -372,44 +399,68 @@ JNIEXPORT jlong JNICALL Java_terrain_client_NativeBridge_traverseM5(
             ((uintptr_t(grid) | uintptr_t(steps) | uintptr_t(planes)) & 7)) return 0;
     for (int i = 0; i < 27; ++i) if (!std::isfinite(planes[i])) return 0;
     auto *hidden = reinterpret_cast<int32_t *>(steps + size);
+    bool boundedX = smart && minBlockX <= maxBlockX;
+    bool boundedZ = smart && minBlockZ <= maxBlockZ;
+    if (boundedX) {
+        int rx = grid[root].x;
+        if (rx < minBlockX) minBlockX = rx;
+        if (rx > maxBlockX) maxBlockX = rx;
+    }
+    if (boundedZ) {
+        int rz = grid[root].z;
+        if (rz < minBlockZ) minBlockZ = rz;
+        if (rz > maxBlockZ) maxBlockZ = rz;
+    }
+    M5Clip clip;
+    clip.prepare(grid, width, planes, x, z, maxY,
+                 boundedX, minBlockX, maxBlockX, boundedZ, minBlockZ, maxBlockZ);
+    auto run = [&](auto isSeen, auto markSeen) -> jlong {
+        markSeen(root);
+        steps[0] = {root, 0};
+        int tail = 1, rejected = 0;
+        for (int head = 0; head < tail; ++head) {
+            auto [slot, route] = steps[head];
+            const Node &node = grid[slot];
+            int path = route & 63, entry = route >> 6;
+            unsigned ix = (node.meta >> 36) & 127, iz = (node.meta >> 43) & 127;
+            if (ix >= unsigned(width) || iz >= unsigned(width)) return 0;
+            unsigned allowed = clip.exitX[ix] & clip.exitZ[iz] & clip.exitY[(node.meta >> 50) & 15];
+            if (smart && entry) {
+                unsigned opposite = ((unsigned(path) & 21) << 1) | ((unsigned(path) & 42) >> 1);
+                allowed &= unsigned(node.meta >> ((entry-1)*6)) & ~opposite & 63;
+            }
+            #pragma GCC unroll 6
+            for (unsigned f = 0; f < 6; ++f) {
+                if (!(allowed & (1u << f))) continue;
+                int next = node.adjacent[f];
+                if (unsigned(next) >= unsigned(size) || isSeen(next)) continue;
+                const Node &child = grid[next];
+                unsigned ny = (child.meta >> 50) & 15;
+                unsigned nx = (child.meta >> 36) & 127, nz = (child.meta >> 43) & 127;
+                if (nx >= unsigned(width) || nz >= unsigned(width)) return 0;
+                // A node outside the fog cylinder is unreachable by any path.
+                markSeen(next);
+                if (distanceSq >= 0 && uint64_t(clip.radiusX[nx]) + clip.radiusZ[nz] > unsigned(distanceSq)) continue;
+                if (!clip.visible(child, nx, ny, nz)) {
+                    hidden[rejected++] = next;
+                    continue;
+                }
+                steps[tail++] = {next, (int(f + 1) << 6) | path | (1 << f)};
+            }
+        }
+        return (jlong(rejected) << 32) | tail;
+    };
+    if (!m5Seen) m5Seen.reset(new (std::nothrow) M5Seen{});
+    if (M5Seen *table = m5Seen.get()) {
+        uint16_t *stamp = table->stamp;
+        uint16_t gen = table->next();
+        return run([stamp, gen](int s) { return stamp[s] == gen; },
+                   [stamp, gen](int s) { stamp[s] = gen; });
+    }
     auto *seen = reinterpret_cast<uint8_t *>(hidden + size);
     std::memset(seen, 0, size);
-    seen[root] = 1;
-    steps[0] = {root, 0};
-    M5Clip clip;
-    clip.prepare(grid, width, planes, x, z, maxY);
-    int tail = 1, rejected = 0;
-    for (int head = 0; head < tail; ++head) {
-        auto [slot, route] = steps[head];
-        const Node &node = grid[slot];
-        int path = route & 63, entry = route >> 6;
-        unsigned ix = (node.meta >> 36) & 127, iz = (node.meta >> 43) & 127;
-        if (ix >= unsigned(width) || iz >= unsigned(width)) return 0;
-        unsigned allowed = clip.exitX[ix] & clip.exitZ[iz] & clip.exitY[(node.meta >> 50) & 15];
-        if (smart && entry) {
-            unsigned opposite = ((unsigned(path) & 21) << 1) | ((unsigned(path) & 42) >> 1);
-            allowed &= unsigned(node.meta >> ((entry-1)*6)) & ~opposite & 63;
-        }
-        #pragma GCC unroll 6
-        for (unsigned f = 0; f < 6; ++f) {
-            if (!(allowed & (1u << f))) continue;
-            int next = node.adjacent[f];
-            if (unsigned(next) >= unsigned(size) || seen[next]) continue;
-            const Node &child = grid[next];
-            unsigned ny = (child.meta >> 50) & 15;
-            unsigned nx = (child.meta >> 36) & 127, nz = (child.meta >> 43) & 127;
-            if (nx >= unsigned(width) || nz >= unsigned(width)) return 0;
-            // A node outside the fog cylinder is unreachable by any path.
-            seen[next] = 1;
-            if (distanceSq >= 0 && uint64_t(clip.radiusX[nx]) + clip.radiusZ[nz] > unsigned(distanceSq)) continue;
-            if (!clip.visible(child, nx, ny, nz)) {
-                hidden[rejected++] = next;
-                continue;
-            }
-            steps[tail++] = {next, (int(f + 1) << 6) | path | (1 << f)};
-        }
-    }
-    return (jlong(rejected) << 32) | tail;
+    return run([seen](int s) { return seen[s] != 0; },
+               [seen](int s) { seen[s] = 1; });
 }
 
 namespace {

@@ -1,7 +1,9 @@
 package terrain.client;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import net.minecraft.client.multiplayer.ChunkProviderClient;
 import net.minecraft.client.renderer.chunk.CompiledChunk;
 import net.minecraft.client.renderer.chunk.RenderChunk;
 import net.minecraft.util.BlockPos;
@@ -497,11 +499,313 @@ final class M5BulkTest {
         require(caughtStale, "verifyBulk must throw AssertionError if unloadedAt missed a loaded chunk");
     }
 
+    private static int slotOf(int w, int cx, int cy, int cz) {
+        if (cy < 0 || cy >= 16) return -1;
+        return (Math.floorMod(cz, w) * 16 + cy) * w + Math.floorMod(cx, w);
+    }
+
+    private static int[] buildAdjacent(int w) {
+        int[] dx = {0, 0, 0, 0, -1, 1}, dy = {-1, 1, 0, 0, 0, 0}, dz = {0, 0, -1, 1, 0, 0};
+        int[] adj = new int[w * w * 16 * 6];
+        for (int z = 0; z < w; ++z) {
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    int base = slotOf(w, x, y, z) * 6;
+                    for (int f = 0; f < 6; ++f) adj[base + f] = slotOf(w, x + dx[f], y + dy[f], z + dz[f]);
+                }
+            }
+        }
+        return adj;
+    }
+
+    private static void writeWideCamera(ByteBuffer cam, double ex, double ey, double ez, double yaw) {
+        cam.clear();
+        cam.putDouble(ex).putDouble(ey).putDouble(ez);
+        double fx = -Math.sin(yaw), fz = Math.cos(yaw);
+        double rx = Math.cos(yaw), rz = Math.sin(yaw);
+        double s = 0.70710678;
+        double[][] planes = {
+            { fx * s - rx * s, 0.0, fz * s - rz * s, 0.0 },
+            { fx * s + rx * s, 0.0, fz * s + rz * s, 0.0 },
+            { fx * s, s, fz * s, 0.0 },
+            { fx * s, -s, fz * s, 0.0 },
+            { -fx, 0.0, -fz, 256.0 },
+            { fx, 0.0, fz, 1.0 }
+        };
+        for (int p = 0; p < 6; ++p)
+            cam.putDouble(planes[p][0]).putDouble(planes[p][1]).putDouble(planes[p][2]).putDouble(planes[p][3]);
+    }
+
+    private static void testLoadedBoundsAndUnloadTransition() {
+        int width = 17; // 8-chunk render distance
+        int dist = width / 2;
+        int totalSlots = width * width * 16;
+        FakeSection[] grid = new FakeSection[totalSlots];
+        int[] stamps = new int[totalSlots];
+        EmptyChunk empty = new EmptyChunk(null, 0, 0);
+        int centerCx = 10, centerCz = -20;
+
+        for (int x = centerCx - dist; x <= centerCx + dist; ++x) {
+            for (int z = centerCz - dist; z <= centerCz + dist; ++z) {
+                for (int y = 0; y < 16; ++y) {
+                    int slot = slotOf(width, x, y, z);
+                    FakeSection s = new FakeSection(new BlockPos(x * 16, y * 16, z * 16), empty);
+                    s.nt$attach(stamps, slot);
+                    grid[slot] = s;
+                }
+            }
+        }
+        NativeWalk plan = new NativeWalk(width, grid, buildAdjacent(width), stamps);
+        for (int x = centerCx - dist; x <= centerCx + dist; ++x) {
+            for (int z = centerCz - dist; z <= centerCz + dist; ++z) {
+                for (int y = 0; y < 16; ++y) {
+                    plan.setNodeForTest(slotOf(width, x, y, z), x * 16, y * 16, z * 16, -1L, (byte) 0);
+                }
+            }
+        }
+        M5Queue queue = new M5Queue(grid, width, plan);
+        ChunkProviderClient provider = new ChunkProviderClient(null);
+        List<Chunk> listing = M5Queue.chunkListing(provider);
+        require(listing != null, "ChunkProviderClient.chunkListing handle must resolve");
+
+        int[] bounds = new int[4];
+        // 1. Empty chunkListing -> unbounded fallback
+        require(!queue.resolveLoadedBounds(provider, true, centerCx << 4, centerCz << 4, bounds),
+                "empty chunkListing must fall back to unbounded");
+
+        // Populate 5x5 loaded island [centerCx-2 .. centerCx+2] x [centerCz-2 .. centerCz+2]
+        Chunk edgeNonEmptyChunk = null;
+        Chunk edgeEmptyChunk = null;
+        for (int cx = centerCx - 2; cx <= centerCx + 2; ++cx) {
+            for (int cz = centerCz - 2; cz <= centerCz + 2; ++cz) {
+                Chunk ch = new Chunk(null, cx, cz);
+                ch.func_177417_c(true);
+                ch.func_177409_g(cx == centerCx && cz == centerCz);
+                listing.add(ch);
+                if (cx == centerCx + 2 && cz == centerCz) edgeNonEmptyChunk = ch;
+                if (cx == centerCx - 2 && cz == centerCz) edgeEmptyChunk = ch;
+                for (int y = 0; y < 16; ++y) grid[slotOf(width, cx, y, cz)].chunk = ch;
+            }
+        }
+        SectionSearch.chunkChanged();
+
+        // 2. smart=false -> unbounded fallback
+        require(!queue.resolveLoadedBounds(provider, false, centerCx << 4, centerCz << 4, bounds),
+                "smart=false must fall back to unbounded");
+
+        // 3. smart=true -> tight island bounds
+        require(queue.resolveLoadedBounds(provider, true, centerCx << 4, centerCz << 4, bounds),
+                "5x5 island on 17-wide grid must be bounded");
+        require(bounds[0] == ((centerCx - 2) << 4) && bounds[1] == ((centerCx + 2) << 4)
+                        && bounds[2] == ((centerCz - 2) << 4) && bounds[3] == ((centerCz + 2) << 4),
+                "unexpected initial island bounds: " + bounds[0] + ".." + bounds[1] + ", " + bounds[2] + ".." + bounds[3]);
+
+        // 4. Root outside island -> unioned cleanly into bounds
+        int farRootX = (centerCx + 5) << 4, farRootZ = (centerCz - 4) << 4;
+        require(queue.resolveLoadedBounds(provider, true, farRootX, farRootZ, bounds),
+                "outside root must remain bounded");
+        require(bounds[0] == ((centerCx - 2) << 4) && bounds[1] == farRootX
+                        && bounds[2] == farRootZ && bounds[3] == ((centerCz + 2) << 4),
+                "outside root must be unioned into bounds");
+
+        // 5. Chunk unload transition with non-empty compiled section (colNonEmpty > 0) AND empty edge chunk:
+        int edgeSlot = slotOf(width, centerCx + 2, 3, centerCz);
+        plan.setLayerForTest(edgeSlot, (byte) 1); // SOLID geometry at former +X edge
+        // Remove the entire +X edge column chunks at cx == centerCx + 2 and -X edge column at cx == centerCx - 2
+        List<Chunk> removed = new ArrayList<>();
+        for (int i = listing.size() - 1; i >= 0; --i) {
+            Chunk c = listing.get(i);
+            if (c.field_76635_g == centerCx + 2 || c.field_76635_g == centerCx - 2) {
+                removed.add(listing.remove(i));
+            }
+        }
+        require(edgeNonEmptyChunk != null && edgeEmptyChunk != null && !removed.isEmpty(), "removed edge chunks");
+        SectionSearch.chunkChanged();
+
+        // Grace frame 1 & 2: BOTH -X (empty) and +X (non-empty) former edges remain inside bounds!
+        for (int f = 0; f < 2; ++f) {
+            require(queue.resolveLoadedBounds(provider, true, centerCx << 4, centerCz << 4, bounds),
+                    "grace frame " + f);
+            require(bounds[0] == ((centerCx - 2) << 4) && bounds[1] == ((centerCx + 2) << 4),
+                    "grace frame " + f + " must keep both former edges: " + bounds[0] + ".." + bounds[1]);
+        }
+        // Frame 3 (grace expired): empty -X edge drops outside bounds, while non-empty +X edge STAYS inside!
+        require(queue.resolveLoadedBounds(provider, true, centerCx << 4, centerCz << 4, bounds), "post-grace");
+        require(bounds[0] == ((centerCx - 1) << 4),
+                "empty unloaded -X edge must shrink after grace, got " + bounds[0]);
+        require(bounds[1] == ((centerCx + 2) << 4),
+                "non-empty unloaded +X edge must stay inside bounds until cleared, got " + bounds[1]);
+
+        // Now RenderChunk finishes clearing edgeSlot -> layers[edgeSlot] = 0 -> colNonEmpty drops to 0!
+        plan.setLayerForTest(edgeSlot, (byte) 0);
+        require(queue.resolveLoadedBounds(provider, true, centerCx << 4, centerCz << 4, bounds), "after clear");
+        require(bounds[0] == ((centerCx - 1) << 4) && bounds[1] == ((centerCx + 1) << 4),
+                "cleared +X edge must shrink immediately, got " + bounds[0] + ".." + bounds[1]);
+
+        // 6. Audit verifyBulk bounded equivalence check on real native traverseM5!
+        int rootSlot = slotOf(width, centerCx, 4, centerCz);
+        int solidSlot = slotOf(width, centerCx, 4, centerCz + 1);
+        int tileSlot = slotOf(width, centerCx + 1, 4, centerCz + 1);
+        plan.setLayerForTest(solidSlot, (byte) 1);
+        plan.setLayerForTest(tileSlot, (byte) 16);
+        int ox = centerCx * 16 + 8, oz = centerCz * 16 + 8;
+        writeWideCamera(plan.cameraForTest(), ox, 68.0, oz, 0.0);
+        require(plan.searchM5Captured(ox, oz, rootSlot, true, -1, 255, 1, 0, 1, 0), "unbounded audit walk");
+        int unbCount = plan.size();
+        FakeInfo rootInfo = new FakeInfo(grid[rootSlot]);
+        int ver = Visibility.version();
+        queue.prepareForTest(rootInfo, 200, unbCount, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        List<Object> infos = new ArrayList<>(), entities = new ArrayList<>(), tiles = new ArrayList<>();
+        require(M5Queue.drain(queue, infos, entities, tiles), "unbounded drain for audit baseline");
+        require(!infos.isEmpty() && !entities.isEmpty() && !tiles.isEmpty(), "expected populated audit lists");
+
+        // Re-run unbounded traversal into order and verify bounded equivalence passes in verifyBulk!
+        require(queue.resolveLoadedBounds(provider, true, centerCx << 4, centerCz << 4, bounds), "audit bounds");
+        plan.invalidateM5Cache();
+        require(plan.searchM5Captured(ox, oz, rootSlot, true, -1, 255, 1, 0, 1, 0), "unbounded audit rerun");
+        queue.prepareForTest(rootInfo, 201, plan.size(), ver, SectionSearch.updateVersion(), 0, 0, 0);
+        queue.prepareBoundedAuditForTest(ox, oz, rootSlot, true, -1, 255,
+                bounds[0], bounds[1], bounds[2], bounds[3]);
+        queue.verifyBulk(infos, entities, tiles);
+
+        // Verify verifyBulk throws AssertionError if audit bounds omit a loaded/non-empty section!
+        plan.invalidateM5Cache();
+        require(plan.searchM5Captured(ox, oz, rootSlot, true, -1, 255, 1, 0, 1, 0), "unbounded audit mismatch rerun");
+        queue.prepareForTest(rootInfo, 202, plan.size(), ver, SectionSearch.updateVersion(), 0, 0, 0);
+        // Tight bounds excluding solidSlot/tileSlot at centerCz + 1:
+        queue.prepareBoundedAuditForTest(ox, oz, rootSlot, true, -1, 255,
+                centerCx << 4, centerCx << 4, centerCz << 4, centerCz << 4);
+        boolean caughtBoundedOmit = false;
+        try {
+            queue.verifyBulk(infos, entities, tiles);
+        } catch (AssertionError expected) {
+            caughtBoundedOmit = true;
+        }
+        require(caughtBoundedOmit, "verifyBulk must throw AssertionError when bounded walk omits non-empty/loaded section");
+
+        // 7. Full-grid loaded span bypass -> returns false (unbounded)
+        listing.add(new Chunk(null, centerCx - dist, centerCz - dist));
+        listing.add(new Chunk(null, centerCx + dist, centerCz + dist));
+        SectionSearch.chunkChanged();
+        require(!queue.resolveLoadedBounds(provider, true, centerCx << 4, centerCz << 4, bounds),
+                "full-grid loaded span must bypass bounding");
+    }
+
+    private static void testM5CameraReuseCache() {
+        int width = 7;
+        int dist = width / 2;
+        int totalSlots = width * width * 16;
+        FakeSection[] grid = new FakeSection[totalSlots];
+        int[] stamps = new int[totalSlots];
+        Chunk occupied = new Chunk(null, 0, 0);
+        occupied.func_177417_c(true);
+        occupied.func_177409_g(true);
+        EmptyChunk empty = new EmptyChunk(null, 0, 0);
+        for (int x = -dist; x <= dist; ++x) {
+            for (int z = -dist; z <= dist; ++z) {
+                Chunk ch = (x == 0 && z == 0) ? occupied : empty;
+                for (int y = 0; y < 16; ++y) {
+                    int slot = slotOf(width, x, y, z);
+                    FakeSection s = new FakeSection(new BlockPos(x * 16, y * 16, z * 16), ch);
+                    s.nt$attach(stamps, slot);
+                    grid[slot] = s;
+                }
+            }
+        }
+        NativeWalk plan = new NativeWalk(width, grid, buildAdjacent(width), stamps);
+        for (int x = -dist; x <= dist; ++x) {
+            for (int z = -dist; z <= dist; ++z) {
+                for (int y = 0; y < 16; ++y) {
+                    byte mask = (x == 0 && z == 1 && y == 4) ? (byte) 1
+                            : (x == 1 && z == 1 && y == 4) ? (byte) 16 : (byte) 0;
+                    plan.setNodeForTest(slotOf(width, x, y, z), x * 16, y * 16, z * 16, -1L, mask);
+                }
+            }
+        }
+        M5Queue queue = new M5Queue(grid, width, plan);
+        int rootSlot = slotOf(width, 0, 4, 0);
+        int minB = -16, maxB = 16;
+        writeWideCamera(plan.cameraForTest(), 8.0, 68.0, 8.0, 0.0);
+
+        // First call: cache miss
+        require(plan.searchM5Captured(8, 8, rootSlot, true, -1, 255, minB, maxB, minB, maxB), "first walk");
+        require(plan.m5CacheHits == 0, "first call must be a cache miss");
+        int count1 = plan.size();
+        int[] expectedSlots = new int[count1];
+        int[] expectedRoutes = new int[count1];
+        for (int i = 0; i < count1; ++i) {
+            expectedSlots[i] = plan.slot(i);
+            expectedRoutes[i] = plan.route(i);
+        }
+
+        // Drain (runs finishAdopt, overwriting orderInts[0..2*ri]!) + markRejected
+        FakeInfo root = new FakeInfo(grid[rootSlot]);
+        int ver = Visibility.version();
+        List<Object> infos1 = new ArrayList<>(), ents1 = new ArrayList<>(), tiles1 = new ArrayList<>();
+        plan.markRejected(300);
+        queue.prepareForTest(root, 300, count1, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        require(M5Queue.drain(queue, infos1, ents1, tiles1), "frame 1 drain");
+
+        // Second call with identical inputs AFTER finishAdopt: must HIT cache!
+        require(plan.searchM5Captured(8, 8, rootSlot, true, -1, 255, minB, maxB, minB, maxB), "cached walk");
+        require(plan.m5CacheHits == 1, "identical inputs must hit M5 camera cache");
+        require(plan.size() == count1, "cached size mismatch");
+        for (int i = 0; i < count1; ++i) {
+            require(plan.slot(i) == expectedSlots[i] && plan.route(i) == expectedRoutes[i],
+                    "cached slot/route mismatch at " + i);
+        }
+        List<Object> infos2 = new ArrayList<>(), ents2 = new ArrayList<>(), tiles2 = new ArrayList<>();
+        plan.markRejected(301);
+        queue.prepareForTest(root, 301, plan.size(), ver, SectionSearch.updateVersion(), 0, 0, 0);
+        require(M5Queue.drain(queue, infos2, ents2, tiles2), "frame 2 cached drain");
+        require(infos1.equals(infos2) && ents1.equals(ents2) && tiles1.equals(tiles2),
+                "cached drain must produce identical render lists");
+        for (int i = 1; i < count1; ++i) {
+            require(stamps[expectedSlots[i]] == 301, "cached drain must stamp new frame");
+        }
+
+        // Invalidation checks: changing ANY input or graphVersion must miss cache!
+        int hits = plan.m5CacheHits;
+        // 1. originX
+        require(plan.searchM5Captured(9, 8, rootSlot, true, -1, 255, minB, maxB, minB, maxB), "originX change");
+        require(plan.m5CacheHits == hits, "originX change must miss");
+        // restore warm entry
+        require(plan.searchM5Captured(8, 8, rootSlot, true, -1, 255, minB, maxB, minB, maxB), "re-warm");
+        require(plan.searchM5Captured(8, 8, rootSlot, true, -1, 255, minB, maxB, minB, maxB), "hit check");
+        hits = plan.m5CacheHits;
+        // 2. smart
+        require(plan.searchM5Captured(8, 8, rootSlot, false, -1, 255, minB, maxB, minB, maxB), "smart change");
+        require(plan.m5CacheHits == hits, "smart change must miss");
+        // 3. distanceSq
+        require(plan.searchM5Captured(8, 8, rootSlot, false, 4096, 255, minB, maxB, minB, maxB), "fog change");
+        require(plan.m5CacheHits == hits, "distanceSq change must miss");
+        // 4. maxY
+        require(plan.searchM5Captured(8, 8, rootSlot, false, 4096, 128, minB, maxB, minB, maxB), "maxY change");
+        require(plan.m5CacheHits == hits, "maxY change must miss");
+        // 5. bounds
+        require(plan.searchM5Captured(8, 8, rootSlot, false, 4096, 128, minB, maxB + 16, minB, maxB), "bounds change");
+        require(plan.m5CacheHits == hits, "bounds change must miss");
+        // 6. root
+        int altRoot = slotOf(width, 0, 5, 0);
+        require(plan.searchM5Captured(8, 8, altRoot, false, 4096, 128, minB, maxB + 16, minB, maxB), "root change");
+        require(plan.m5CacheHits == hits, "root change must miss");
+        // 7. graphVersion
+        plan.bumpGraphVersionForTest();
+        require(plan.searchM5Captured(8, 8, altRoot, false, 4096, 128, minB, maxB + 16, minB, maxB), "graphVersion");
+        require(plan.m5CacheHits == hits, "graphVersion bump must miss");
+        // 8. camera double bit change (even tiny ULP)
+        plan.cameraForTest().putDouble(0, Double.longBitsToDouble(plan.cameraForTest().getLong(0) + 1L));
+        require(plan.searchM5Captured(8, 8, altRoot, false, 4096, 128, minB, maxB + 16, minB, maxB), "camera ULP");
+        require(plan.m5CacheHits == hits, "camera ULP change must miss");
+    }
+
     static void run() {
         testChunkHasEntities();
         testBulkDrainAndCaching();
         testUnloadedColumnCache();
-        System.out.println("PASS M5Queue bulk drain, column Chunk cache, unloaded-col cache, cleanAt tracking, pre-indexed adopt and audit");
+        testLoadedBoundsAndUnloadTransition();
+        testM5CameraReuseCache();
+        System.out.println("PASS M5Queue bulk drain, column Chunk cache, unloaded-col cache, loaded-chunk bounds, M5 camera cache, cleanAt tracking, pre-indexed adopt and audit");
     }
 
     private M5BulkTest() {}
