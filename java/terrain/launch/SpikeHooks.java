@@ -27,6 +27,9 @@ final class SpikeHooks implements Opcodes {
     private static final String GUI_INGAME_FORGE = "net/minecraftforge/client/GuiIngameForge";
     private static final String PROFILER = "net/minecraft/profiler/Profiler";
     private static final String FRAME_TIMER = "net/minecraft/util/FrameTimer";
+    private static final String UTIL = "net/minecraft/util/Util";
+    private static final String RUN_TASK_DESC =
+            "(Ljava/util/concurrent/FutureTask;Lorg/apache/logging/log4j/Logger;)Ljava/lang/Object;";
 
     private static final String SETUP_DESC =
             "(Lnet/minecraft/entity/Entity;DLnet/minecraft/client/renderer/culling/ICamera;IZ)V";
@@ -67,6 +70,7 @@ final class SpikeHooks implements Opcodes {
 
             MethodInsnNode packetsBegin = null;
             MethodInsnNode packetsEnd = null;
+            MethodInsnNode scheduledTaskCall = null;
             List<AbstractInsnNode> packetsThrows = new ArrayList<>();
             MethodInsnNode runTickCall = null;
             MethodInsnNode updateDisplayCall = null;
@@ -88,6 +92,13 @@ final class SpikeHooks implements Opcodes {
                 }
                 if (!(n instanceof MethodInsnNode)) continue;
                 MethodInsnNode call = (MethodInsnNode) n;
+                if (call.getOpcode() == INVOKESTATIC && packetsBegin != null && packetsEnd == null
+                        && scheduledTaskCall == null
+                        && UTIL.equals(call.owner) && "func_181617_a".equals(call.name)
+                        && RUN_TASK_DESC.equals(call.desc)) {
+                    scheduledTaskCall = call;
+                    continue;
+                }
                 if (call.getOpcode() != INVOKEVIRTUAL) continue;
 
                 if (sawScheduledLabel && packetsBegin == null
@@ -121,6 +132,10 @@ final class SpikeHooks implements Opcodes {
             method.instructions.insert(new MethodInsnNode(INVOKESTATIC, TARGET, "frameStart", "()V", false));
             method.instructions.insert(packetsBegin,
                     new MethodInsnNode(INVOKESTATIC, TARGET, "beginPackets", "()V", false));
+            if (scheduledTaskCall != null) {
+                method.instructions.set(scheduledTaskCall,
+                        new MethodInsnNode(INVOKESTATIC, TARGET, "runScheduledTask", RUN_TASK_DESC, false));
+            }
             method.instructions.insertBefore(packetsEnd,
                     new MethodInsnNode(INVOKESTATIC, TARGET, "endPackets", "()V", false));
             for (AbstractInsnNode thr : packetsThrows) {

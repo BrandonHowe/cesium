@@ -5,16 +5,24 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Callable;
+import java.util.concurrent.FutureTask;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.ChatComponentText;
+import net.minecraft.util.Util;
+import org.apache.logging.log4j.Logger;
 
 /**
  * Toggleable, zero-overhead-when-off 1-second worst-frame spike profiler.
@@ -36,6 +44,7 @@ public final class SpikeProf {
     private static final int TOP_K = 5;
     private static final long ONE_SEC_NS = 1_000_000_000L;
     private static final long GC_POLL_THRESHOLD_NS = 3_000_000L;
+    private static final long SLOW_PKT_THRESHOLD_NS = 2_000_000L;
     private static final int FLUSH_EVERY_SECONDS = 5;
 
     // Histogram:
@@ -66,6 +75,13 @@ public final class SpikeProf {
     private static long[] bufOtherNs;
     private static int[] bufGcCount;
     private static int[] bufGcMs;
+    private static long[] bufEntCullNs;
+    private static long[] bufFlushNs;
+    private static int[] bufFlushCount;
+    private static long[] bufTexNs;
+    private static int[] bufPktCount;
+    private static long[] bufMaxPktNs;
+    private static Class<?>[] bufSlowestPkt;
     private static int[] hist;
 
     // Top-K worst frames across the entire session (sorted descending by frameNs).
@@ -82,8 +98,22 @@ public final class SpikeProf {
     private static long[] topOtherNs;
     private static int[] topGcCount;
     private static int[] topGcMs;
+    private static long[] topEntCullNs;
+    private static long[] topFlushNs;
+    private static int[] topFlushCount;
+    private static long[] topTexNs;
+    private static int[] topPktCount;
+    private static long[] topMaxPktNs;
+    private static Class<?>[] topSlowestPkt;
     private static int[] topSecond;
     private static int topCount;
+
+    // Lazily resolved task-unwrapping MethodHandles (zero allocation, never resolved unless enabled).
+    private static MethodHandle futureCallableGetter;
+    private static Class<?> runnableAdapterClass;
+    private static MethodHandle adapterTaskGetter;
+    private static Class<?> packetRunnableClass;
+    private static MethodHandle packetFieldGetter;
 
     // Cached GC beans array (lazily populated on first enable, zero-alloc iteration).
     private static GarbageCollectorMXBean[] gcBeans;
@@ -97,7 +127,9 @@ public final class SpikeProf {
     private static int terrainDepth, entitiesDepth, hudDepth, presentDepth;
     private static long curPacketsNs, curTickNs, curSetupNs, curUploadNs;
     private static long curTerrainNs, curEntitiesNs, curHudNs, curPresentNs;
-    private static int curTickCount;
+    private static long curEntCullNs, curFlushNs, curTexNs, curMaxPktNs;
+    private static int curTickCount, curFlushCount, curPktCount;
+    private static Class<?> curSlowestPkt;
 
     // Session & 1-second window state (Client thread only).
     private static int bufWrite;
@@ -116,7 +148,10 @@ public final class SpikeProf {
     private static long winWorstNs;
     private static long winPacketsNs, winTickNs, winSetupNs, winUploadNs;
     private static long winTerrainNs, winEntitiesNs, winHudNs, winPresentNs, winOtherNs;
+    private static long winEntCullNs, winFlushNs, winTexNs, winMaxPktNs;
     private static int winWorstTicks, winWorstGcCount, winWorstGcMs;
+    private static int winFlushCount, winPktCount;
+    private static Class<?> winSlowestPkt;
     private static int winGcCount, winGcMs;
 
     // Buffered log text (Client thread only, handed off asynchronously every 5 s / stop).
@@ -167,8 +202,53 @@ public final class SpikeProf {
     public static long frameEnd(long frameNs) {
         if (!enabled) return frameNs;
         recordFrame(frameNs, curPacketsNs, curTickNs, curTickCount, curSetupNs, curUploadNs,
-                curTerrainNs, curEntitiesNs, curHudNs, curPresentNs);
+                curTerrainNs, curEntitiesNs, curHudNs, curPresentNs,
+                curEntCullNs, curFlushNs, curFlushCount, curTexNs,
+                curPktCount, curMaxPktNs, curSlowestPkt);
         return frameNs;
+    }
+
+    /**
+     * Replacement for {@code Util.func_181617_a(FutureTask, Logger)} inside
+     * {@code Minecraft.func_71411_J}'s scheduledExecutables loop.
+     */
+    public static Object runScheduledTask(FutureTask<?> task, Logger logger) {
+        if (!enabled) {
+            return Util.func_181617_a(task, logger);
+        }
+        Object callable = readFutureCallable(task);
+        long t0 = System.nanoTime();
+        try {
+            return Util.func_181617_a(task, logger);
+        } finally {
+            recordScheduledTask(System.nanoTime() - t0, callable, task);
+        }
+    }
+
+    static void recordScheduledTask(long dt, Object callable, Object fallbackTask) {
+        if (!enabled) return;
+        if (dt < 0L) dt = 0L;
+        curPktCount++;
+        if (dt > curMaxPktNs) {
+            curMaxPktNs = dt;
+            curSlowestPkt = dt > SLOW_PKT_THRESHOLD_NS ? unwrapTaskClass(callable, fallbackTask) : null;
+        }
+    }
+
+    public static void recordEntityCull(long ns) {
+        if (!enabled) return;
+        if (ns > 0L) curEntCullNs += ns;
+    }
+
+    public static void recordFlush(long ns) {
+        if (!enabled) return;
+        curFlushCount++;
+        if (ns > 0L) curFlushNs += ns;
+    }
+
+    public static void recordTex(long ns) {
+        if (!enabled) return;
+        if (ns > 0L) curTexNs += ns;
     }
 
     public static void beginPackets() {
@@ -349,6 +429,13 @@ public final class SpikeProf {
         bufOtherNs = new long[BUF_CAP];
         bufGcCount = new int[BUF_CAP];
         bufGcMs = new int[BUF_CAP];
+        bufEntCullNs = new long[BUF_CAP];
+        bufFlushNs = new long[BUF_CAP];
+        bufFlushCount = new int[BUF_CAP];
+        bufTexNs = new long[BUF_CAP];
+        bufPktCount = new int[BUF_CAP];
+        bufMaxPktNs = new long[BUF_CAP];
+        bufSlowestPkt = new Class<?>[BUF_CAP];
         hist = new int[HIST_SIZE];
 
         topFrameNs = new long[TOP_K];
@@ -364,7 +451,16 @@ public final class SpikeProf {
         topOtherNs = new long[TOP_K];
         topGcCount = new int[TOP_K];
         topGcMs = new int[TOP_K];
+        topEntCullNs = new long[TOP_K];
+        topFlushNs = new long[TOP_K];
+        topFlushCount = new int[TOP_K];
+        topTexNs = new long[TOP_K];
+        topPktCount = new int[TOP_K];
+        topMaxPktNs = new long[TOP_K];
+        topSlowestPkt = new Class<?>[TOP_K];
         topSecond = new int[TOP_K];
+
+        initTaskUnwrappers();
 
         List<GarbageCollectorMXBean> beans = ManagementFactory.getGarbageCollectorMXBeans();
         gcBeans = beans.toArray(new GarbageCollectorMXBean[beans.size()]);
@@ -418,12 +514,80 @@ public final class SpikeProf {
         enabled = true;
     }
 
+    private static void initTaskUnwrappers() {
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        try {
+            Field f = FutureTask.class.getDeclaredField("callable");
+            f.setAccessible(true);
+            futureCallableGetter = lookup.unreflectGetter(f)
+                    .asType(MethodType.methodType(Object.class, FutureTask.class));
+        } catch (ReflectiveOperationException | SecurityException ignored) {
+            futureCallableGetter = null;
+        }
+        try {
+            Class<?> adapterCls = Class.forName("java.util.concurrent.Executors$RunnableAdapter");
+            Field tf = adapterCls.getDeclaredField("task");
+            tf.setAccessible(true);
+            runnableAdapterClass = adapterCls;
+            adapterTaskGetter = lookup.unreflectGetter(tf)
+                    .asType(MethodType.methodType(Object.class, Object.class));
+        } catch (ReflectiveOperationException | SecurityException ignored) {
+            runnableAdapterClass = null;
+            adapterTaskGetter = null;
+        }
+        try {
+            Class<?> pktRunCls = Class.forName("net.minecraft.network.PacketThreadUtil$1", false,
+                    SpikeProf.class.getClassLoader());
+            Field pf = pktRunCls.getDeclaredField("field_180030_a");
+            pf.setAccessible(true);
+            packetRunnableClass = pktRunCls;
+            packetFieldGetter = lookup.unreflectGetter(pf)
+                    .asType(MethodType.methodType(Object.class, Object.class));
+        } catch (ReflectiveOperationException | SecurityException ignored) {
+            packetRunnableClass = null;
+            packetFieldGetter = null;
+        }
+    }
+
+    private static Object readFutureCallable(FutureTask<?> task) {
+        if (task == null || futureCallableGetter == null) return null;
+        try {
+            return futureCallableGetter.invokeExact(task);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static Class<?> unwrapTaskClass(Object callable, Object fallbackTask) {
+        Object cur = callable != null ? callable : fallbackTask;
+        if (cur == null) return null;
+        if (runnableAdapterClass != null && runnableAdapterClass.isInstance(cur) && adapterTaskGetter != null) {
+            try {
+                Object inner = adapterTaskGetter.invokeExact(cur);
+                if (inner != null) cur = inner;
+            } catch (Throwable ignored) {
+                // Keep outer object.
+            }
+        }
+        if (packetRunnableClass != null && packetRunnableClass.isInstance(cur) && packetFieldGetter != null) {
+            try {
+                Object pkt = packetFieldGetter.invokeExact(cur);
+                if (pkt != null) return pkt.getClass();
+            } catch (Throwable ignored) {
+                // Fall back to runnable class.
+            }
+        }
+        return cur.getClass();
+    }
+
     private static void resetCurrentFrame() {
         packetsDepth = tickDepth = setupDepth = uploadDepth = 0;
         terrainDepth = entitiesDepth = hudDepth = presentDepth = 0;
         curPacketsNs = curTickNs = curSetupNs = curUploadNs = 0L;
         curTerrainNs = curEntitiesNs = curHudNs = curPresentNs = 0L;
-        curTickCount = 0;
+        curEntCullNs = curFlushNs = curTexNs = curMaxPktNs = 0L;
+        curTickCount = curFlushCount = curPktCount = 0;
+        curSlowestPkt = null;
     }
 
     private static void resetWindow() {
@@ -432,9 +596,13 @@ public final class SpikeProf {
         winWorstNs = 0L;
         winPacketsNs = winTickNs = winSetupNs = winUploadNs = 0L;
         winTerrainNs = winEntitiesNs = winHudNs = winPresentNs = winOtherNs = 0L;
+        winEntCullNs = winFlushNs = winTexNs = winMaxPktNs = 0L;
         winWorstTicks = 0;
         winWorstGcCount = 0;
         winWorstGcMs = 0;
+        winFlushCount = 0;
+        winPktCount = 0;
+        winSlowestPkt = null;
         winGcCount = 0;
         winGcMs = 0;
     }
@@ -470,6 +638,14 @@ public final class SpikeProf {
 
     static void recordFrame(long frameNs, long packetsNs, long tickNs, int tickCount,
             long setupNs, long uploadNs, long terrainNs, long entitiesNs, long hudNs, long presentNs) {
+        recordFrame(frameNs, packetsNs, tickNs, tickCount, setupNs, uploadNs, terrainNs, entitiesNs,
+                hudNs, presentNs, 0L, 0L, 0, 0L, 0, 0L, null);
+    }
+
+    static void recordFrame(long frameNs, long packetsNs, long tickNs, int tickCount,
+            long setupNs, long uploadNs, long terrainNs, long entitiesNs, long hudNs, long presentNs,
+            long entCullNs, long flushNs, int flushCount, long texNs,
+            int pktCount, long maxPktNs, Class<?> slowestPkt) {
         if (frameNs <= 0L) frameNs = 1L;
         long knownNs = packetsNs + tickNs + setupNs + uploadNs + terrainNs + entitiesNs + hudNs + presentNs;
         long otherNs = frameNs > knownNs ? frameNs - knownNs : 0L;
@@ -502,6 +678,13 @@ public final class SpikeProf {
         bufOtherNs[slot] = otherNs;
         bufGcCount[slot] = fGcCount;
         bufGcMs[slot] = fGcMs;
+        bufEntCullNs[slot] = entCullNs;
+        bufFlushNs[slot] = flushNs;
+        bufFlushCount[slot] = flushCount;
+        bufTexNs[slot] = texNs;
+        bufPktCount[slot] = pktCount;
+        bufMaxPktNs[slot] = maxPktNs;
+        bufSlowestPkt[slot] = slowestPkt;
         bufWrite++;
         if (bufCount < BUF_CAP) bufCount++;
 
@@ -527,11 +710,20 @@ public final class SpikeProf {
             winOtherNs = otherNs;
             winWorstGcCount = fGcCount;
             winWorstGcMs = fGcMs;
+            winEntCullNs = entCullNs;
+            winFlushNs = flushNs;
+            winFlushCount = flushCount;
+            winTexNs = texNs;
+            winPktCount = pktCount;
+            winMaxPktNs = maxPktNs;
+            winSlowestPkt = slowestPkt;
         }
 
         if (topCount < TOP_K || frameNs > topFrameNs[TOP_K - 1]) {
             insertTop(frameNs, packetsNs, tickNs, tickCount, setupNs, uploadNs,
-                    terrainNs, entitiesNs, hudNs, presentNs, otherNs, fGcCount, fGcMs, windowIndex + 1);
+                    terrainNs, entitiesNs, hudNs, presentNs, otherNs, fGcCount, fGcMs,
+                    entCullNs, flushNs, flushCount, texNs, pktCount, maxPktNs, slowestPkt,
+                    windowIndex + 1);
         }
 
         if (windowElapsedNs >= ONE_SEC_NS) {
@@ -546,7 +738,8 @@ public final class SpikeProf {
 
     private static void insertTop(long frameNs, long packetsNs, long tickNs, int tickCount,
             long setupNs, long uploadNs, long terrainNs, long entitiesNs, long hudNs, long presentNs,
-            long otherNs, int gcCount, int gcMs, int sec) {
+            long otherNs, int gcCount, int gcMs, long entCullNs, long flushNs, int flushCount,
+            long texNs, int pktCount, long maxPktNs, Class<?> slowestPkt, int sec) {
         int pos = topCount < TOP_K ? topCount++ : TOP_K - 1;
         while (pos > 0 && frameNs > topFrameNs[pos - 1]) {
             topFrameNs[pos] = topFrameNs[pos - 1];
@@ -562,6 +755,13 @@ public final class SpikeProf {
             topOtherNs[pos] = topOtherNs[pos - 1];
             topGcCount[pos] = topGcCount[pos - 1];
             topGcMs[pos] = topGcMs[pos - 1];
+            topEntCullNs[pos] = topEntCullNs[pos - 1];
+            topFlushNs[pos] = topFlushNs[pos - 1];
+            topFlushCount[pos] = topFlushCount[pos - 1];
+            topTexNs[pos] = topTexNs[pos - 1];
+            topPktCount[pos] = topPktCount[pos - 1];
+            topMaxPktNs[pos] = topMaxPktNs[pos - 1];
+            topSlowestPkt[pos] = topSlowestPkt[pos - 1];
             topSecond[pos] = topSecond[pos - 1];
             pos--;
         }
@@ -578,6 +778,13 @@ public final class SpikeProf {
         topOtherNs[pos] = otherNs;
         topGcCount[pos] = gcCount;
         topGcMs[pos] = gcMs;
+        topEntCullNs[pos] = entCullNs;
+        topFlushNs[pos] = flushNs;
+        topFlushCount[pos] = flushCount;
+        topTexNs[pos] = texNs;
+        topPktCount[pos] = pktCount;
+        topMaxPktNs[pos] = maxPktNs;
+        topSlowestPkt[pos] = slowestPkt;
         topSecond[pos] = sec;
     }
 
@@ -612,7 +819,8 @@ public final class SpikeProf {
         sb.append("ms (");
         appendBreakdown(sb, winPacketsNs, winTickNs, winWorstTicks, winSetupNs, winUploadNs,
                 winTerrainNs, winEntitiesNs, winHudNs, winPresentNs, winOtherNs,
-                winWorstGcCount, winWorstGcMs);
+                winWorstGcCount, winWorstGcMs, winEntCullNs, winFlushNs, winFlushCount,
+                winTexNs, winPktCount, winMaxPktNs, winSlowestPkt);
         if (winGcCount != winWorstGcCount || winGcMs != winWorstGcMs) {
             sb.append(" winGc=").append(winGcCount).append('/').append(winGcMs).append("ms");
         }
@@ -699,7 +907,8 @@ public final class SpikeProf {
             sb.append("ms: ");
             appendBreakdown(sb, topPacketsNs[i], topTickNs[i], topTickCount[i], topSetupNs[i],
                     topUploadNs[i], topTerrainNs[i], topEntitiesNs[i], topHudNs[i], topPresentNs[i],
-                    topOtherNs[i], topGcCount[i], topGcMs[i]);
+                    topOtherNs[i], topGcCount[i], topGcMs[i], topEntCullNs[i], topFlushNs[i],
+                    topFlushCount[i], topTexNs[i], topPktCount[i], topMaxPktNs[i], topSlowestPkt[i]);
             lines[1 + i] = sb.toString();
         }
         lines[1 + topCount] = "[NT Spikes] Full log: " + path;
@@ -708,7 +917,8 @@ public final class SpikeProf {
 
     private static void appendBreakdown(StringBuilder sb, long pkt, long tick, int ticks,
             long setup, long upl, long ter, long ent, long hud, long pres, long oth,
-            int gcCount, int gcMs) {
+            int gcCount, int gcMs, long entCull, long flushNs, int flushCount,
+            long texNs, int pktCount, long maxPktNs, Class<?> slowestPkt) {
         sb.append("pkt=");
         appendMs2(sb, pkt);
         sb.append(" tick=");
@@ -728,6 +938,26 @@ public final class SpikeProf {
         sb.append(" oth=");
         appendMs2(sb, oth);
         sb.append(" gc=").append(gcCount).append('/').append(gcMs).append("ms");
+        sb.append(" cull=");
+        appendMs2(sb, entCull);
+        sb.append(" fl=");
+        appendMs2(sb, flushNs);
+        sb.append('(').append(flushCount).append(") tex=");
+        appendMs2(sb, texNs);
+        sb.append(" pkts=").append(pktCount).append("/max=");
+        appendMs2(sb, maxPktNs);
+        sb.append("ms");
+        if (slowestPkt != null) {
+            sb.append('[');
+            appendShortClassName(sb, slowestPkt);
+            sb.append(']');
+        }
+    }
+
+    private static void appendShortClassName(StringBuilder sb, Class<?> cls) {
+        String name = cls.getName();
+        int dot = name.lastIndexOf('.');
+        sb.append(name, dot + 1, name.length());
     }
 
     static void appendMs2(StringBuilder sb, long ns) {

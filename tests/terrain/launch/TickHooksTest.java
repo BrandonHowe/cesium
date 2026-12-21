@@ -88,7 +88,7 @@ public final class TickHooksTest implements Opcodes {
     }
 
     private static void testRealForgeClasses() throws Exception {
-        // 1. World.func_72903_x: keeps VisibilityHooks.centers AND adds TickOpt reuseActiveChunks + recordActiveChunks
+        // 1. World.func_72903_x + func_72945_a: keeps VisibilityHooks.centers AND adds TickOpt active-chunk + collision hooks
         byte[] worldRaw = readClass("net/minecraft/world/World");
         byte[] worldPatched = transformAndCheckIdempotent("net/minecraft/world/World", worldRaw);
         ClassNode worldNode = verifyAndRead(worldPatched);
@@ -99,8 +99,14 @@ public final class TickHooksTest implements Opcodes {
         if (Boolean.getBoolean("nativeterrain.vulkan")
                 && countCall(activeChunks, "terrain/vulkan/Vulkan", "clientRadius") != 1)
             throw new AssertionError("VisibilityHooks.centers broken in World.func_72903_x");
+        MethodNode collisions = findMethod(worldNode, "func_72945_a",
+                "(Lnet/minecraft/entity/Entity;Lnet/minecraft/util/AxisAlignedBB;)Ljava/util/List;");
+        if (countCall(collisions, OPT, "appendEntityCollisionBoxes") != 1)
+            throw new AssertionError("Missing TickOpt.appendEntityCollisionBoxes in World.func_72945_a");
+        if (countCall(collisions, "net/minecraft/world/World", "func_72839_b") != 0)
+            throw new AssertionError("Unrouted World.func_72839_b remained in World.func_72945_a");
 
-        // 2. WorldClient.func_147456_g: retainAll routed to TickOpt.retainActiveChunks
+        // 2. WorldClient.func_147456_g: retainAll + activeChunkSet.iterator routed to TickOpt
         byte[] worldClientRaw = readClass("net/minecraft/client/multiplayer/WorldClient");
         byte[] worldClientPatched = transformAndCheckIdempotent("net/minecraft/client/multiplayer/WorldClient",
                 worldClientRaw);
@@ -108,8 +114,24 @@ public final class TickHooksTest implements Opcodes {
         MethodNode updateBlocks = findMethod(worldClientNode, "func_147456_g", "()V");
         if (countCall(updateBlocks, OPT, "retainActiveChunks") != 1)
             throw new AssertionError("Missing TickOpt.retainActiveChunks in WorldClient.func_147456_g");
+        if (countCall(updateBlocks, OPT, "activeChunkIterator") != 1)
+            throw new AssertionError("Missing TickOpt.activeChunkIterator in WorldClient.func_147456_g");
         if (countCall(updateBlocks, "java/util/Set", "retainAll") != 0)
             throw new AssertionError("Unrouted Set.retainAll remained in WorldClient.func_147456_g");
+        if (countCall(updateBlocks, "java/util/Set", "iterator") != 0)
+            throw new AssertionError("Unrouted Set.iterator remained in WorldClient.func_147456_g");
+
+        // 2b. EffectRenderer.func_178925_a: O(N) in-place particle compaction
+        byte[] fxRaw = readClass("net/minecraft/client/particle/EffectRenderer");
+        byte[] fxPatched = transformAndCheckIdempotent("net/minecraft/client/particle/EffectRenderer", fxRaw);
+        ClassNode fxNode = verifyAndRead(fxPatched);
+        MethodNode fxLayer = findMethod(fxNode, "func_178925_a", "(Ljava/util/List;)V");
+        if (countCall(fxLayer, OPT, "compactDeadParticles") != 1)
+            throw new AssertionError("Missing TickOpt.compactDeadParticles in EffectRenderer.func_178925_a");
+        if (countCall(fxLayer, "java/util/List", "removeAll") != 0)
+            throw new AssertionError("O(N*M) List.removeAll remained in EffectRenderer.func_178925_a");
+        if (countCall(fxLayer, "net/minecraft/client/particle/EffectRenderer", "func_178923_d") != 1)
+            throw new AssertionError("Missing tickParticle call in EffectRenderer.func_178925_a");
 
         // 3. FontRenderer.func_78255_a: zero-alloc § format lookup
         byte[] fontRaw = readClass("net/minecraft/client/gui/FontRenderer");
@@ -175,21 +197,58 @@ public final class TickHooksTest implements Opcodes {
         verifyAndRead(cw.toByteArray());
     }
 
+    private static void testOptiFineEffectRendererTimeoutShape() throws Exception {
+        byte[] fxRaw = readClass("net/minecraft/client/particle/EffectRenderer");
+        ClassNode node = new ClassNode(ASM5);
+        new ClassReader(fxRaw).accept(node, 0);
+        MethodNode layer = findMethod(node, "func_178925_a", "(Ljava/util/List;)V");
+        // Inject a synthetic System.currentTimeMillis() call so TickHooks detects OptiFine M5's 20ms timeout shape.
+        layer.instructions.insert(new InsnNode(POP2));
+        layer.instructions.insert(new MethodInsnNode(INVOKESTATIC, "java/lang/System", "currentTimeMillis", "()J", false));
+
+        if (!TickHooks.patchEffectRendererLayer(node))
+            throw new AssertionError("OptiFine EffectRenderer not patched");
+        if (TickHooks.patchEffectRendererLayer(node))
+            throw new AssertionError("OptiFine EffectRenderer not idempotent");
+        if (countCall(layer, OPT, "compactDeadParticles") != 1
+                || countCall(layer, OPT, "expireOldestParticles") != 1
+                || countCall(layer, "java/lang/System", "currentTimeMillis") != 2) {
+            throw new AssertionError("OptiFine EffectRenderer timeout shape missing expected calls");
+        }
+        ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_MAXS);
+        node.accept(cw);
+        verifyAndRead(cw.toByteArray());
+    }
+
     private static void testKillSwitches() throws Exception {
-        // 1. noActiveChunkCache
+        // 1. noActiveChunkCache (still allows World collision patch unless noFastCollision is also set)
         System.setProperty("nativeterrain.noActiveChunkCache", "true");
+        System.setProperty("nativeterrain.noFastCollision", "true");
         try {
             if (TickHooks.targets("net.minecraft.world.World")
                     || TickHooks.targets("net.minecraft.client.multiplayer.WorldClient"))
-                throw new AssertionError("noActiveChunkCache failed to disable targets");
+                throw new AssertionError("noActiveChunkCache+noFastCollision failed to disable targets");
             ClassNode world = new ClassNode(ASM5);
             new ClassReader(readClass("net/minecraft/world/World")).accept(world, 0);
-            if (TickHooks.patch(world)) throw new AssertionError("World patched despite noActiveChunkCache");
+            if (TickHooks.patch(world)) throw new AssertionError("World patched despite noActiveChunkCache+noFastCollision");
             ClassNode wc = new ClassNode(ASM5);
             new ClassReader(readClass("net/minecraft/client/multiplayer/WorldClient")).accept(wc, 0);
             if (TickHooks.patch(wc)) throw new AssertionError("WorldClient patched despite noActiveChunkCache");
         } finally {
             System.clearProperty("nativeterrain.noActiveChunkCache");
+            System.clearProperty("nativeterrain.noFastCollision");
+        }
+
+        // 1b. noFastParticleTick
+        System.setProperty("nativeterrain.noFastParticleTick", "true");
+        try {
+            if (TickHooks.targets("net.minecraft.client.particle.EffectRenderer"))
+                throw new AssertionError("noFastParticleTick failed to disable target");
+            ClassNode fx = new ClassNode(ASM5);
+            new ClassReader(readClass("net/minecraft/client/particle/EffectRenderer")).accept(fx, 0);
+            if (TickHooks.patch(fx)) throw new AssertionError("EffectRenderer patched despite noFastParticleTick");
+        } finally {
+            System.clearProperty("nativeterrain.noFastParticleTick");
         }
 
         // 2. noFontAllocFix
@@ -233,10 +292,11 @@ public final class TickHooksTest implements Opcodes {
         try {
             testRealForgeClasses();
             testOptiFineWorldRendererQuadSprites();
+            testOptiFineEffectRendererTimeoutShape();
             testKillSwitches();
         } catch (Exception e) {
             throw new AssertionError(e);
         }
-        System.out.println("PASS Wave 6A TickHooks (World, WorldClient, FontRenderer, WorldRenderer, EntityArmorStand)");
+        System.out.println("PASS Wave 6A/8B TickHooks (World, WorldClient, EffectRenderer, FontRenderer, WorldRenderer, EntityArmorStand)");
     }
 }

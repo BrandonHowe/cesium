@@ -6,8 +6,10 @@ import org.objectweb.asm.tree.ClassNode;
 import org.objectweb.asm.tree.FieldInsnNode;
 import org.objectweb.asm.tree.FieldNode;
 import org.objectweb.asm.tree.FrameNode;
+import org.objectweb.asm.tree.IincInsnNode;
 import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
+import org.objectweb.asm.tree.IntInsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
 import org.objectweb.asm.tree.LdcInsnNode;
@@ -18,16 +20,22 @@ import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 /**
- * Bytecode hooks for Wave 6A:
- * - World.func_72903_x + WorldClient.func_147456_g active-chunk cache (-Dnativeterrain.noActiveChunkCache=true)
+ * Bytecode hooks for Wave 6A + Wave 8B:
+ * - World.func_72903_x + WorldClient.func_147456_g active-chunk cache & resumable iterator (-Dnativeterrain.noActiveChunkCache=true)
+ * - World.func_72945_a zero-alloc entity collision scan (-Dnativeterrain.noFastCollision=true)
+ * - EffectRenderer.func_178925_a O(N) in-place particle compaction (-Dnativeterrain.noFastParticleTick=true)
  * - FontRenderer.func_78255_a zero-alloc § format code lookup (-Dnativeterrain.noFontAllocFix=true)
  * - WorldRenderer.func_181674_a zero-box stable primitive sort (-Dnativeterrain.noFastQuadSort=true)
- * - EntityArmorStand.func_70071_h_ stationary client hologram fast-path (-Dnativeterrain.noStandTickFast=true)
+ * - EntityArmorStand.func_70071_h_ stationary client stand fast-path (-Dnativeterrain.noStandTickFast=true)
  */
 final class TickHooks implements Opcodes {
     private static final String OPT = "terrain/client/TickOpt";
     private static final String WORLD = "net/minecraft/world/World";
     private static final String WORLD_CLIENT = "net/minecraft/client/multiplayer/WorldClient";
+    private static final String EFFECT_RENDERER = "net/minecraft/client/particle/EffectRenderer";
+    private static final String ENTITY_FX = "net/minecraft/client/particle/EntityFX";
+    private static final String ENTITY = "net/minecraft/entity/Entity";
+    private static final String AABB = "net/minecraft/util/AxisAlignedBB";
     private static final String FONT = "net/minecraft/client/gui/FontRenderer";
     private static final String WORLD_RENDERER = "net/minecraft/client/renderer/WorldRenderer";
     private static final String ARMOR_STAND = "net/minecraft/entity/item/EntityArmorStand";
@@ -39,9 +47,13 @@ final class TickHooks implements Opcodes {
     private TickHooks() {}
 
     static boolean targets(String mappedName) {
-        if ("net.minecraft.world.World".equals(mappedName)
-                || "net.minecraft.client.multiplayer.WorldClient".equals(mappedName))
+        if ("net.minecraft.world.World".equals(mappedName))
+            return !Boolean.getBoolean("nativeterrain.noActiveChunkCache")
+                    || !Boolean.getBoolean("nativeterrain.noFastCollision");
+        if ("net.minecraft.client.multiplayer.WorldClient".equals(mappedName))
             return !Boolean.getBoolean("nativeterrain.noActiveChunkCache");
+        if ("net.minecraft.client.particle.EffectRenderer".equals(mappedName))
+            return !Boolean.getBoolean("nativeterrain.noFastParticleTick");
         if ("net.minecraft.client.gui.FontRenderer".equals(mappedName))
             return !Boolean.getBoolean("nativeterrain.noFontAllocFix");
         if ("net.minecraft.client.renderer.WorldRenderer".equals(mappedName))
@@ -53,10 +65,19 @@ final class TickHooks implements Opcodes {
 
     static boolean patch(ClassNode type) {
         if (WORLD.equals(type.name)) {
-            return !Boolean.getBoolean("nativeterrain.noActiveChunkCache") && patchWorldActiveChunks(type);
+            boolean changed = false;
+            if (!Boolean.getBoolean("nativeterrain.noActiveChunkCache")) changed |= patchWorldActiveChunks(type);
+            if (!Boolean.getBoolean("nativeterrain.noFastCollision")) changed |= patchWorldCollisions(type);
+            return changed;
         }
         if (WORLD_CLIENT.equals(type.name)) {
-            return !Boolean.getBoolean("nativeterrain.noActiveChunkCache") && patchWorldClientRetain(type);
+            if (Boolean.getBoolean("nativeterrain.noActiveChunkCache")) return false;
+            boolean changed = patchWorldClientRetain(type);
+            changed |= patchWorldClientIterator(type);
+            return changed;
+        }
+        if (EFFECT_RENDERER.equals(type.name)) {
+            return !Boolean.getBoolean("nativeterrain.noFastParticleTick") && patchEffectRendererLayer(type);
         }
         if (FONT.equals(type.name)) {
             return !Boolean.getBoolean("nativeterrain.noFontAllocFix") && patchFontFormatLookup(type);
@@ -179,6 +200,292 @@ final class TickHooks implements Opcodes {
                         "(Ljava/util/Set;Ljava/util/Set;L" + WORLD_CLIENT + ";)Z", false));
                 return true;
             }
+        }
+        return false;
+    }
+
+    static boolean patchWorldClientIterator(ClassNode type) {
+        if (!WORLD_CLIENT.equals(type.name)) return false;
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_147456_g".equals(method.name) || !"()V".equals(method.desc)) continue;
+            if (callsOpt(method, "activeChunkIterator")) return false;
+            for (AbstractInsnNode n : method.instructions.toArray()) {
+                if (!isCall(n, INVOKEINTERFACE, "java/util/Set", "iterator", "()Ljava/util/Iterator;")) continue;
+                AbstractInsnNode m1 = step(n, -1);
+                AbstractInsnNode m2 = step(n, -2);
+                AbstractInsnNode m3 = step(n, -3);
+                AbstractInsnNode m4 = step(n, -4);
+                if (!(m1 instanceof FieldInsnNode) || m1.getOpcode() != GETFIELD
+                        || !isLocal(m2, ALOAD, 0)
+                        || m3 == null || m3.getOpcode() != ISTORE
+                        || m4 == null || m4.getOpcode() != ICONST_0) continue;
+                FieldInsnNode activeField = (FieldInsnNode) m1;
+                if (!"field_72993_I".equals(activeField.name) || !"Ljava/util/Set;".equals(activeField.desc)
+                        || (!WORLD_CLIENT.equals(activeField.owner) && !WORLD.equals(activeField.owner))) continue;
+
+                InsnList extra = new InsnList();
+                extra.add(new VarInsnNode(ALOAD, 0));
+                extra.add(new FieldInsnNode(GETFIELD, WORLD_CLIENT, "field_73038_N", "Ljava/util/Set;"));
+                extra.add(new VarInsnNode(ALOAD, 0));
+                method.instructions.insertBefore(n, extra);
+                method.instructions.set(n, new MethodInsnNode(INVOKESTATIC, OPT, "activeChunkIterator",
+                        "(Ljava/util/Set;Ljava/util/Set;L" + WORLD_CLIENT + ";)Ljava/util/Iterator;", false));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ---- 1C. World.func_72945_a (getCollidingBoundingBoxes) ----
+
+    static boolean patchWorldCollisions(ClassNode type) {
+        if (!WORLD.equals(type.name)) return false;
+        String desc = "(L" + ENTITY + ";L" + AABB + ";)Ljava/util/List;";
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_72945_a".equals(method.name) || !desc.equals(method.desc)) continue;
+            if (callsOpt(method, "appendEntityCollisionBoxes")) return false;
+            if (method.tryCatchBlocks != null && !method.tryCatchBlocks.isEmpty()) return false;
+
+            AbstractInsnNode tailStart = null;
+            for (AbstractInsnNode n : method.instructions.toArray()) {
+                if (!(n instanceof LdcInsnNode) || !Double.valueOf(0.25D).equals(((LdcInsnNode) n).cst)) continue;
+                AbstractInsnNode n1 = step(n, 1);
+                if (!(n1 instanceof VarInsnNode) || n1.getOpcode() != DSTORE) continue;
+                int dVar = ((VarInsnNode) n1).var;
+                if (!isLocal(step(n, 2), ALOAD, 0)
+                        || !isLocal(step(n, 3), ALOAD, 1)
+                        || !isLocal(step(n, 4), ALOAD, 2)
+                        || !isLocal(step(n, 5), DLOAD, dVar)
+                        || !isLocal(step(n, 6), DLOAD, dVar)
+                        || !isLocal(step(n, 7), DLOAD, dVar)
+                        || !isCall(step(n, 8), INVOKEVIRTUAL, AABB, "func_72314_b", "(DDD)L" + AABB + ";")
+                        || !isCall(step(n, 9), INVOKEVIRTUAL, WORLD, "func_72839_b",
+                                "(L" + ENTITY + ";L" + AABB + ";)Ljava/util/List;")
+                        || step(n, 10) == null || step(n, 10).getOpcode() != ASTORE) continue;
+                tailStart = n;
+                break;
+            }
+            if (tailStart == null) return false;
+
+            // Ensure tail ends cleanly with ALOAD 3; ARETURN and no early returns exist in the tail.
+            AbstractInsnNode lastOp = null;
+            AbstractInsnNode prevOp = null;
+            int returns = 0;
+            for (AbstractInsnNode n = tailStart; n != null; n = n.getNext()) {
+                int op = n.getOpcode();
+                if (op >= 0) {
+                    prevOp = lastOp;
+                    lastOp = n;
+                    if (op == ARETURN || op == RETURN || op == ATHROW) returns++;
+                }
+            }
+            if (returns != 1 || lastOp == null || lastOp.getOpcode() != ARETURN || !isLocal(prevOp, ALOAD, 3)) {
+                return false;
+            }
+
+            InsnList replacement = new InsnList();
+            replacement.add(new VarInsnNode(ALOAD, 0));
+            replacement.add(new VarInsnNode(ALOAD, 1));
+            replacement.add(new VarInsnNode(ALOAD, 2));
+            replacement.add(new VarInsnNode(ALOAD, 3));
+            replacement.add(new MethodInsnNode(INVOKESTATIC, OPT, "appendEntityCollisionBoxes",
+                    "(L" + WORLD + ";L" + ENTITY + ";L" + AABB + ";Ljava/util/List;)V", false));
+            replacement.add(new VarInsnNode(ALOAD, 3));
+            replacement.add(new InsnNode(ARETURN));
+
+            method.instructions.insertBefore(tailStart, replacement);
+            AbstractInsnNode cur = tailStart;
+            while (cur != null) {
+                AbstractInsnNode next = cur.getNext();
+                method.instructions.remove(cur);
+                cur = next;
+            }
+            if (method.localVariables != null) method.localVariables.clear();
+            return true;
+        }
+        return false;
+    }
+
+    // ---- 1D. EffectRenderer.func_178925_a (updateEffectAlphaLayer) ----
+
+    static boolean patchEffectRendererLayer(ClassNode type) {
+        if (!EFFECT_RENDERER.equals(type.name)) return false;
+        for (Object raw : type.methods) {
+            MethodNode method = (MethodNode) raw;
+            if (!"func_178925_a".equals(method.name) || !"(Ljava/util/List;)V".equals(method.desc)) continue;
+            if (callsOpt(method, "compactDeadParticles")) return false;
+
+            boolean callsTick = false;
+            boolean callsRemoveAll = false;
+            boolean readsIsDead = false;
+            boolean hasTimeout = false;
+            for (AbstractInsnNode n : method.instructions.toArray()) {
+                if (isCall(n, INVOKESPECIAL, EFFECT_RENDERER, "func_178923_d", "(L" + ENTITY_FX + ";)V"))
+                    callsTick = true;
+                if (isCall(n, INVOKEINTERFACE, "java/util/List", "removeAll", "(Ljava/util/Collection;)Z"))
+                    callsRemoveAll = true;
+                if (isField(n, GETFIELD, ENTITY_FX, "field_70128_L", "Z"))
+                    readsIsDead = true;
+                if (isCall(n, INVOKESTATIC, "java/lang/System", "currentTimeMillis", "()J"))
+                    hasTimeout = true;
+            }
+            if (!callsTick || !callsRemoveAll || !readsIsDead) return false;
+
+            InsnList code = new InsnList();
+            if (!hasTimeout) {
+                // Vanilla shape: zero-alloc loop + single O(N) in-place compaction when any particle died.
+                LabelNode nonEmpty = new LabelNode();
+                LabelNode loop = new LabelNode();
+                LabelNode next = new LabelNode();
+                LabelNode afterLoop = new LabelNode();
+                LabelNode done = new LabelNode();
+
+                code.add(new VarInsnNode(ALOAD, 1));
+                code.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/List", "isEmpty", "()Z", true));
+                code.add(new JumpInsnNode(IFEQ, nonEmpty));
+                code.add(new InsnNode(RETURN));
+
+                code.add(nonEmpty);
+                code.add(new FrameNode(F_SAME, 0, null, 0, null));
+                code.add(new InsnNode(ICONST_0));
+                code.add(new VarInsnNode(ISTORE, 2)); // anyDead = false
+                code.add(new InsnNode(ICONST_0));
+                code.add(new VarInsnNode(ISTORE, 3)); // i = 0
+
+                code.add(loop);
+                code.add(new FrameNode(F_APPEND, 2, new Object[] {INTEGER, INTEGER}, 0, null));
+                code.add(new VarInsnNode(ILOAD, 3));
+                code.add(new VarInsnNode(ALOAD, 1));
+                code.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/List", "size", "()I", true));
+                code.add(new JumpInsnNode(IF_ICMPGE, afterLoop));
+                code.add(new VarInsnNode(ALOAD, 1));
+                code.add(new VarInsnNode(ILOAD, 3));
+                code.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/List", "get", "(I)Ljava/lang/Object;", true));
+                code.add(new TypeInsnNode(CHECKCAST, ENTITY_FX));
+                code.add(new VarInsnNode(ASTORE, 4));
+                code.add(new VarInsnNode(ALOAD, 0));
+                code.add(new VarInsnNode(ALOAD, 4));
+                code.add(new MethodInsnNode(INVOKESPECIAL, EFFECT_RENDERER, "func_178923_d",
+                        "(L" + ENTITY_FX + ";)V", false));
+                code.add(new VarInsnNode(ALOAD, 4));
+                code.add(new FieldInsnNode(GETFIELD, ENTITY_FX, "field_70128_L", "Z"));
+                code.add(new JumpInsnNode(IFEQ, next));
+                code.add(new InsnNode(ICONST_1));
+                code.add(new VarInsnNode(ISTORE, 2));
+
+                code.add(next);
+                code.add(new FrameNode(F_SAME, 0, null, 0, null));
+                code.add(new IincInsnNode(3, 1));
+                code.add(new JumpInsnNode(GOTO, loop));
+
+                code.add(afterLoop);
+                code.add(new FrameNode(F_CHOP, 1, null, 0, null));
+                code.add(new VarInsnNode(ILOAD, 2));
+                code.add(new JumpInsnNode(IFEQ, done));
+                code.add(new VarInsnNode(ALOAD, 1));
+                code.add(new MethodInsnNode(INVOKESTATIC, OPT, "compactDeadParticles", "(Ljava/util/List;)V", false));
+
+                code.add(done);
+                code.add(new FrameNode(F_SAME, 0, null, 0, null));
+                code.add(new InsnNode(RETURN));
+            } else {
+                // OptiFine M5 shape: preserves 20ms safety budget (checked every 64 particles instead of every particle)
+                // and replaces dead-list + removeAll with single O(N) compaction.
+                LabelNode nonEmpty = new LabelNode();
+                LabelNode loop = new LabelNode();
+                LabelNode checkTime = new LabelNode();
+                LabelNode next = new LabelNode();
+                LabelNode afterLoop = new LabelNode();
+                LabelNode compact = new LabelNode();
+                LabelNode done = new LabelNode();
+
+                code.add(new VarInsnNode(ALOAD, 1));
+                code.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/List", "size", "()I", true));
+                code.add(new VarInsnNode(ISTORE, 2)); // remaining
+                code.add(new VarInsnNode(ILOAD, 2));
+                code.add(new JumpInsnNode(IFNE, nonEmpty));
+                code.add(new InsnNode(RETURN));
+
+                code.add(nonEmpty);
+                code.add(new FrameNode(F_APPEND, 1, new Object[] {INTEGER}, 0, null));
+                code.add(new InsnNode(ICONST_0));
+                code.add(new VarInsnNode(ISTORE, 3)); // anyDead
+                code.add(new MethodInsnNode(INVOKESTATIC, "java/lang/System", "currentTimeMillis", "()J", false));
+                code.add(new LdcInsnNode(Long.valueOf(20L)));
+                code.add(new InsnNode(LADD));
+                code.add(new VarInsnNode(LSTORE, 4)); // deadline (slots 4-5)
+                code.add(new InsnNode(ICONST_0));
+                code.add(new VarInsnNode(ISTORE, 6)); // i
+
+                code.add(loop);
+                code.add(new FrameNode(F_APPEND, 3, new Object[] {INTEGER, LONG, INTEGER}, 0, null));
+                code.add(new VarInsnNode(ILOAD, 6));
+                code.add(new VarInsnNode(ALOAD, 1));
+                code.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/List", "size", "()I", true));
+                code.add(new JumpInsnNode(IF_ICMPGE, afterLoop));
+                code.add(new VarInsnNode(ALOAD, 1));
+                code.add(new VarInsnNode(ILOAD, 6));
+                code.add(new MethodInsnNode(INVOKEINTERFACE, "java/util/List", "get", "(I)Ljava/lang/Object;", true));
+                code.add(new TypeInsnNode(CHECKCAST, ENTITY_FX));
+                code.add(new VarInsnNode(ASTORE, 7));
+                code.add(new VarInsnNode(ALOAD, 0));
+                code.add(new VarInsnNode(ALOAD, 7));
+                code.add(new MethodInsnNode(INVOKESPECIAL, EFFECT_RENDERER, "func_178923_d",
+                        "(L" + ENTITY_FX + ";)V", false));
+                code.add(new VarInsnNode(ALOAD, 7));
+                code.add(new FieldInsnNode(GETFIELD, ENTITY_FX, "field_70128_L", "Z"));
+                code.add(new JumpInsnNode(IFEQ, checkTime));
+                code.add(new InsnNode(ICONST_1));
+                code.add(new VarInsnNode(ISTORE, 3));
+
+                code.add(checkTime);
+                code.add(new FrameNode(F_SAME, 0, null, 0, null));
+                code.add(new IincInsnNode(2, -1));
+                code.add(new VarInsnNode(ILOAD, 6));
+                code.add(new IntInsnNode(BIPUSH, 63));
+                code.add(new InsnNode(IAND));
+                code.add(new IntInsnNode(BIPUSH, 63));
+                code.add(new JumpInsnNode(IF_ICMPNE, next));
+                code.add(new MethodInsnNode(INVOKESTATIC, "java/lang/System", "currentTimeMillis", "()J", false));
+                code.add(new VarInsnNode(LLOAD, 4));
+                code.add(new InsnNode(LCMP));
+                code.add(new JumpInsnNode(IFGT, afterLoop));
+
+                code.add(next);
+                code.add(new FrameNode(F_SAME, 0, null, 0, null));
+                code.add(new IincInsnNode(6, 1));
+                code.add(new JumpInsnNode(GOTO, loop));
+
+                code.add(afterLoop);
+                code.add(new FrameNode(F_CHOP, 2, null, 0, null));
+                code.add(new VarInsnNode(ILOAD, 2));
+                code.add(new JumpInsnNode(IFLE, compact));
+                code.add(new VarInsnNode(ALOAD, 1));
+                code.add(new VarInsnNode(ILOAD, 2));
+                code.add(new MethodInsnNode(INVOKESTATIC, OPT, "expireOldestParticles",
+                        "(Ljava/util/List;I)V", false));
+                code.add(new InsnNode(ICONST_1));
+                code.add(new VarInsnNode(ISTORE, 3));
+
+                code.add(compact);
+                code.add(new FrameNode(F_SAME, 0, null, 0, null));
+                code.add(new VarInsnNode(ILOAD, 3));
+                code.add(new JumpInsnNode(IFEQ, done));
+                code.add(new VarInsnNode(ALOAD, 1));
+                code.add(new MethodInsnNode(INVOKESTATIC, OPT, "compactDeadParticles", "(Ljava/util/List;)V", false));
+
+                code.add(done);
+                code.add(new FrameNode(F_SAME, 0, null, 0, null));
+                code.add(new InsnNode(RETURN));
+            }
+
+            method.instructions.clear();
+            method.instructions.add(code);
+            if (method.tryCatchBlocks != null) method.tryCatchBlocks.clear();
+            if (method.localVariables != null) method.localVariables.clear();
+            return true;
         }
         return false;
     }

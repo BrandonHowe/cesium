@@ -11,6 +11,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
@@ -19,14 +20,20 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import net.minecraft.client.multiplayer.WorldClient;
+import net.minecraft.client.particle.EntityFX;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.renderer.vertex.DefaultVertexFormats;
 import net.minecraft.client.renderer.vertex.VertexFormat;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.item.EntityBoat;
 import net.minecraft.entity.item.EntityItem;
+import net.minecraft.util.AxisAlignedBB;
+import net.minecraft.util.ClassInheritanceMultiMap;
 import net.minecraft.util.MathHelper;
 import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraft.world.World;
+import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.IChunkProvider;
 
 /** Unit tests for Wave 6A TickOpt runtime helpers. */
 public final class TickOptTest {
@@ -139,12 +146,21 @@ public final class TickOptTest {
         require(!TickOpt.retain(previous, active, worldA, true), "subset retain returns false");
         require(TickOpt.checkAndReuse(worldA, players, active, 5, true), "new render distance should hit");
 
-        // Tick 5: player count change -> miss
+        // Tick 5: adding a second player in the SAME chunk still hits deduplicated unique-chunk cache
+        players.add(dummyPlayer(33.0, -47.0));
+        require(TickOpt.checkAndReuse(worldA, players, active, 5, true), "duplicate chunk player must still hit");
+
+        // Tick 5b: player in a NEW chunk -> miss
         players.add(dummyPlayer(-100.0, 200.0));
-        require(!TickOpt.checkAndReuse(worldA, players, active, 5, true), "added player must miss");
+        require(!TickOpt.checkAndReuse(worldA, players, active, 5, true), "added player in new chunk must miss");
         rebuild(players, active, 5);
         TickOpt.record(worldA, players, active, 5);
         require(TickOpt.checkAndReuse(worldA, players, active, 5, true), "multi-player hit");
+
+        // Swapping player order in playerEntities still hits deduplicated unique-chunk cache
+        Entity firstPlayer = players.remove(0);
+        players.add(firstPlayer);
+        require(TickOpt.checkAndReuse(worldA, players, active, 5, true), "reordered players must still hit");
 
         // Tick 6: world swap -> miss
         require(!TickOpt.checkAndReuse(worldB, players, active, 5, true), "different world must miss");
@@ -166,6 +182,155 @@ public final class TickOptTest {
         }
         require(caught, "audit mode must catch tampered activeChunkSet");
         TickOpt.resetActiveChunkCache();
+    }
+
+    private static void testResumableActiveChunkIterator() {
+        TickOpt.resetActiveChunkCache();
+        List<Entity> players = new ArrayList<>();
+        Entity p0 = dummyPlayer(0.0, 0.0);
+        players.add(p0);
+        WorldClient world = dummyWorldClient(players);
+        HashSet<ChunkCoordIntPair> active = new HashSet<>();
+        HashSet<ChunkCoordIntPair> previous = new HashSet<>();
+        HashSet<ChunkCoordIntPair> refPrev = new HashSet<>();
+
+        rebuild(players, active, 3); // 7x7 = 49 chunks
+        TickOpt.recordActiveChunks(world, active, 3);
+
+        // Simulate 12 ticks (more than 2 full cycles of 49 chunks at 10/tick) and verify exact parity with vanilla.
+        for (int tick = 0; tick < 12; tick++) {
+            boolean reused = TickOpt.reuseActiveChunks(world, active, 3);
+            require(reused, "expected activeChunkSet reuse on tick " + tick);
+            TickOpt.retainActiveChunks(previous, active, world);
+            if (previous.size() == active.size()) previous.clear();
+            List<ChunkCoordIntPair> optVisited = new ArrayList<>();
+            int count = 0;
+            Iterator<?> it = TickOpt.activeChunkIterator(active, previous, world);
+            while (it.hasNext()) {
+                ChunkCoordIntPair pair = (ChunkCoordIntPair) it.next();
+                if (!previous.contains(pair)) {
+                    optVisited.add(pair);
+                    previous.add(pair);
+                    if (++count >= 10) break;
+                }
+            }
+
+            // Vanilla reference
+            refPrev.retainAll(active);
+            if (refPrev.size() == active.size()) refPrev.clear();
+            List<ChunkCoordIntPair> refVisited = new ArrayList<>();
+            int refCount = 0;
+            for (ChunkCoordIntPair pair : active) {
+                if (!refPrev.contains(pair)) {
+                    refVisited.add(pair);
+                    refPrev.add(pair);
+                    if (++refCount >= 10) break;
+                }
+            }
+            require(optVisited.equals(refVisited), "resumable iterator diverged on tick " + tick);
+            require(previous.equals(refPrev), "previousActiveChunkSet diverged on tick " + tick);
+        }
+
+        // Verify abnormal partial tick (< 10 added) resets cursor cleanly on the next tick.
+        previous.clear();
+        Iterator<?> partialIt = TickOpt.activeChunkIterator(active, previous, world);
+        for (int k = 0; k < 3 && partialIt.hasNext(); k++) {
+            previous.add((ChunkCoordIntPair) partialIt.next());
+        }
+        Iterator<?> afterPartial = TickOpt.activeChunkIterator(active, previous, world);
+        require(afterPartial != partialIt, "partial tick (<10 added) must reset saved iterator");
+        TickOpt.resetActiveChunkCache();
+    }
+
+    private static EntityFX dummyParticle(boolean dead) {
+        EntityFX fx = allocate(EntityFX.class);
+        fx.field_70128_L = dead;
+        return fx;
+    }
+
+    private static void testCompactDeadParticles() {
+        List<EntityFX> empty = new ArrayList<>();
+        TickOpt.compactDeadParticles(empty);
+        require(empty.isEmpty(), "empty list");
+
+        EntityFX a = dummyParticle(false);
+        EntityFX b = dummyParticle(true);
+        EntityFX c = dummyParticle(false);
+        EntityFX d = dummyParticle(true);
+        EntityFX e = dummyParticle(false);
+        List<EntityFX> mixed = new ArrayList<>(Arrays.asList(a, b, c, d, e));
+        TickOpt.compactDeadParticles(mixed);
+        require(mixed.size() == 3 && mixed.get(0) == a && mixed.get(1) == c && mixed.get(2) == e,
+                "mixed particle compaction order mismatch");
+
+        // expireOldestParticles + compactDeadParticles
+        TickOpt.expireOldestParticles(mixed, 2);
+        require(a.field_70128_L && c.field_70128_L && !e.field_70128_L, "expireOldestParticles failed");
+        TickOpt.compactDeadParticles(mixed);
+        require(mixed.size() == 1 && mixed.get(0) == e, "compaction after expire failed");
+
+        // All dead
+        e.field_70128_L = true;
+        TickOpt.compactDeadParticles(mixed);
+        require(mixed.isEmpty(), "all-dead compaction failed");
+    }
+
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    private static void testFastEntityCollisionBoxes() {
+        WorldClient world = allocate(WorldClient.class);
+        setField(World.class, world, "field_72995_K", Boolean.TRUE);
+        final Chunk chunk = allocate(Chunk.class);
+        ClassInheritanceMultiMap<Entity>[] lists = new ClassInheritanceMultiMap[16];
+        for (int i = 0; i < 16; i++) {
+            lists[i] = new ClassInheritanceMultiMap<>(Entity.class);
+        }
+        setField(Chunk.class, chunk, "field_76645_j", lists);
+
+        // Add non-collidable EntityItem (should be skipped) and collidable EntityBoat (should be included).
+        EntityItem mover = allocate(EntityItem.class);
+        mover.func_174826_a(new AxisAlignedBB(1.0, 64.0, 1.0, 1.5, 64.5, 1.5));
+
+        EntityItem nearbyItem = allocate(EntityItem.class);
+        AxisAlignedBB itemBox = new AxisAlignedBB(1.1, 64.0, 1.1, 1.6, 64.5, 1.6);
+        nearbyItem.func_174826_a(itemBox);
+        lists[4].add(nearbyItem);
+
+        EntityBoat boat = allocate(EntityBoat.class);
+        AxisAlignedBB boatBox = new AxisAlignedBB(1.2, 64.0, 1.2, 2.7, 64.6, 2.7);
+        boat.func_174826_a(boatBox);
+        lists[4].add(boat);
+
+        EntityBoat farBoat = allocate(EntityBoat.class);
+        farBoat.func_174826_a(new AxisAlignedBB(10.0, 64.0, 10.0, 11.5, 64.6, 11.5));
+        lists[4].add(farBoat);
+
+        IChunkProvider provider = (IChunkProvider) java.lang.reflect.Proxy.newProxyInstance(
+                IChunkProvider.class.getClassLoader(),
+                new Class<?>[] {IChunkProvider.class},
+                new java.lang.reflect.InvocationHandler() {
+                    @Override public Object invoke(Object proxy, Method method, Object[] args) {
+                        String n = method.getName();
+                        if ("func_73149_a".equals(n)) {
+                            return ((Integer) args[0]).intValue() == 0 && ((Integer) args[1]).intValue() == 0;
+                        }
+                        if ("func_73154_d".equals(n)) return chunk;
+                        return null;
+                    }
+                });
+        setField(World.class, world, "field_73020_y", provider);
+
+        AxisAlignedBB query = new AxisAlignedBB(1.0, 64.0, 1.0, 1.5, 64.5, 1.5);
+        List<AxisAlignedBB> out = new ArrayList<>();
+        TickOpt.appendEntityCollisionBoxes(world, mover, query, out);
+        require(out.size() == 1 && out.get(0) == boatBox,
+                "expected only colliding boat box, got " + out.size());
+
+        // Self exclusion + custom getCollisionBox: boat querying boatBox excludes itself,
+        // and includes nearbyItem's box via EntityBoat.func_70114_g(nearbyItem) (matching vanilla).
+        List<AxisAlignedBB> selfOut = new ArrayList<>();
+        TickOpt.appendEntityCollisionBoxes(world, boat, boatBox, selfOut);
+        require(selfOut.size() == 1 && selfOut.get(0) == itemBox,
+                "expected only nearbyItem custom collision box (and not self boatBox), got " + selfOut.size());
     }
 
     private static void testFormatCodeIndex() {
@@ -382,10 +547,13 @@ public final class TickOptTest {
     private static void testArmorStandFastTickGuards() {
         require(!TickOpt.fastArmorStandBaseTick(null, false, 0, false, 0, 0f, 0f, 0f, 0f), "null stand");
 
-        // Positive case: stationary invisible no-gravity client hologram
+        // Positive cases: stationary no-gravity client stands (both invisible holograms and visible decorative stands)
         require(TickOpt.canFastTickArmorStand(true, false, false, 40, true, true, 70.0, true,
                 0, false, 0, 0.0, 0.0, 0.0, true, true, 0, 0, 0, 20.0f, true, false, true, true),
-                "stationary client hologram must qualify");
+                "stationary invisible client hologram must qualify");
+        require(TickOpt.canFastTickArmorStand(true, false, false, 40, false, true, 70.0, true,
+                0, false, 0, 0.0, 0.0, 0.0, true, true, 0, 0, 0, 20.0f, true, false, true, true),
+                "stationary visible no-gravity client stand must qualify");
 
         // Every single conservative guard rejects unsafe/dynamic states
         require(!TickOpt.canFastTickArmorStand(false, false, false, 40, true, true, 70.0, true,
@@ -396,8 +564,6 @@ public final class TickOptTest {
                 0, false, 0, 0.0, 0.0, 0.0, true, true, 0, 0, 0, 20.0f, true, false, true, true), "firstUpdate");
         require(!TickOpt.canFastTickArmorStand(true, false, false, 5, true, true, 70.0, true,
                 0, false, 0, 0.0, 0.0, 0.0, true, true, 0, 0, 0, 20.0f, true, false, true, true), "ticksExisted<=5");
-        require(!TickOpt.canFastTickArmorStand(true, false, false, 40, false, true, 70.0, true,
-                0, false, 0, 0.0, 0.0, 0.0, true, true, 0, 0, 0, 20.0f, true, false, true, true), "visible");
         require(!TickOpt.canFastTickArmorStand(true, false, false, 40, true, false, 70.0, true,
                 0, false, 0, 0.0, 0.0, 0.0, true, true, 0, 0, 0, 20.0f, true, false, true, true), "hasGravity");
         require(!TickOpt.canFastTickArmorStand(true, false, false, 40, true, true, -65.0, true,
@@ -433,12 +599,15 @@ public final class TickOptTest {
     public static void run() {
         try {
             testActiveChunkCache();
+            testResumableActiveChunkIterator();
+            testCompactDeadParticles();
+            testFastEntityCollisionBoxes();
             testFormatCodeIndex();
             testSortVertexData();
             testArmorStandFastTickGuards();
         } catch (Exception e) {
             throw new AssertionError(e);
         }
-        System.out.println("PASS Wave 6A TickOpt (active-chunk cache, 65536-char format lookup, stable primitive quad sort, armor stand fast-path)");
+        System.out.println("PASS Wave 6A/8B TickOpt (active-chunk cache + resumable iterator, particle compaction, fast entity collisions, format lookup, stable primitive quad sort, armor stand fast-path)");
     }
 }

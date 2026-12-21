@@ -1,47 +1,162 @@
 package terrain.client;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
+import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import net.minecraft.client.multiplayer.WorldClient;
+import net.minecraft.client.particle.EntityFX;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.renderer.vertex.VertexFormat;
+import net.minecraft.entity.DataWatcher;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.item.EntityArmorStand;
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.util.AxisAlignedBB;
+import net.minecraft.util.ClassInheritanceMultiMap;
 import net.minecraft.util.MathHelper;
 import net.minecraft.world.ChunkCoordIntPair;
 import net.minecraft.world.World;
+import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.IChunkProvider;
 import terrain.vulkan.Vulkan;
 
 /**
- * Runtime helpers for Wave 6A tick, font, and translucent quad-sort optimizations:
- * 1. Client-side active-chunk set reuse when render distance and player chunks are unchanged.
+ * Runtime helpers for Wave 6A + Wave 8B tick, font, particle, collision, and quad-sort optimizations:
+ * 1. Client-side active-chunk set reuse (deduplicated unique player chunks) + O(10) resumable
+ *    WorldClient.updateBlocks iterator.
  * 2. Zero-allocation formatting code lookup for FontRenderer.renderStringAtPos.
  * 3. Thread-local zero-boxing stable primitive sort for WorldRenderer.sortVertexData.
- * 4. Conservative fast-path for stationary client-side invisible hologram armor stands.
+ * 4. Conservative fast-path for stationary client-side no-gravity EntityArmorStands (using direct
+ *    activePotionsMap + DataWatcher mirror access).
+ * 5. O(N) in-place particle compaction for EffectRenderer.updateEffectAlphaLayer.
+ * 6. Zero-allocation entity-collision scan for World.getCollidingBoundingBoxes on WorldClient.
  */
 public final class TickOpt {
     private static final int AUDIT_LIMIT = 256;
     private static final int MAX_RETAINED_QUADS = 65536;
     private static final int MAX_RETAINED_QUAD_INTS = 256;
     private static final int INSERTION_SORT_THRESHOLD = 24;
+    private static final int CF_COLLISION_BB = 1;
+    private static final int CF_HAS_PARTS = 2;
+
+    private static final MethodHandle ACTIVE_POTIONS;
+    private static final MethodHandle ENTITY_FIRE;
+    private static final MethodHandle WATCHER_MIRROR;
+    private static final MethodHandle WATCHER_STAMP;
+    private static final MethodHandle MULTI_MAP_VALUES;
+    private static final MethodHandle WORLD_MAX_ENTITY_RADIUS;
+
+    static {
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        ACTIVE_POTIONS = findGetter(lookup, EntityLivingBase.class, "field_70713_bf", Map.class);
+        ENTITY_FIRE = findGetter(lookup, Entity.class, "field_70151_c", int.class);
+        MULTI_MAP_VALUES = findGetter(lookup, ClassInheritanceMultiMap.class, "field_181745_e", List.class);
+
+        MethodHandle wMirror = null;
+        MethodHandle wStamp = null;
+        try {
+            Field mf = DataWatcher.class.getDeclaredField("terrain$mirror");
+            Field sf = DataWatcher.class.getDeclaredField("terrain$stamp");
+            if (mf.getType() == DataWatcher.WatchableObject[].class && sf.getType() == int.class) {
+                mf.setAccessible(true);
+                sf.setAccessible(true);
+                wMirror = lookup.unreflectGetter(mf)
+                        .asType(MethodType.methodType(DataWatcher.WatchableObject[].class, DataWatcher.class));
+                wStamp = lookup.unreflectGetter(sf)
+                        .asType(MethodType.methodType(int.class, DataWatcher.class));
+            }
+        } catch (ReflectiveOperationException | SecurityException ignored) {
+            wMirror = null;
+            wStamp = null;
+        }
+        WATCHER_MIRROR = wMirror;
+        WATCHER_STAMP = wStamp;
+
+        MethodHandle maxRadius = null;
+        try {
+            Field rf = World.class.getDeclaredField("MAX_ENTITY_RADIUS");
+            if (rf.getType() == double.class) {
+                rf.setAccessible(true);
+                maxRadius = lookup.unreflectGetter(rf).asType(MethodType.methodType(double.class));
+            }
+        } catch (ReflectiveOperationException | SecurityException ignored) {
+            maxRadius = null;
+        }
+        WORLD_MAX_ENTITY_RADIUS = maxRadius;
+    }
+
+    private static MethodHandle findGetter(MethodHandles.Lookup lookup, Class<?> owner, String name, Class<?> type) {
+        try {
+            Field f = owner.getDeclaredField(name);
+            f.setAccessible(true);
+            return lookup.unreflectGetter(f).asType(MethodType.methodType(type, owner));
+        } catch (ReflectiveOperationException | SecurityException ignored) {
+            return null;
+        }
+    }
+
+    private static final ClassValue<Boolean> HAS_CUSTOM_COLLISION_BOX = new ClassValue<Boolean>() {
+        @Override protected Boolean computeValue(Class<?> type) {
+            try {
+                return type.getMethod("func_70114_g", Entity.class).getDeclaringClass() != Entity.class;
+            } catch (ReflectiveOperationException | SecurityException e) {
+                return Boolean.TRUE;
+            }
+        }
+    };
+
+    private static final ClassValue<Integer> OTHER_COLLISION_FLAGS = new ClassValue<Integer>() {
+        @Override protected Integer computeValue(Class<?> type) {
+            int flags = 0;
+            try {
+                if (type.getMethod("func_70046_E").getDeclaringClass() != Entity.class) {
+                    flags |= CF_COLLISION_BB;
+                }
+            } catch (ReflectiveOperationException | SecurityException e) {
+                flags |= CF_COLLISION_BB;
+            }
+            try {
+                if (type.getMethod("func_70021_al").getDeclaringClass() != Entity.class) {
+                    flags |= CF_HAS_PARTS;
+                }
+            } catch (ReflectiveOperationException | SecurityException e) {
+                flags |= CF_HAS_PARTS;
+            }
+            return flags;
+        }
+    };
 
     private static WeakReference<Object> cachedWorld = new WeakReference<>(null);
     private static WeakReference<Set<?>> cachedActiveSet = new WeakReference<>(null);
     private static int cachedRenderDistance = -1;
     private static int cachedActiveSize = -1;
-    private static int cachedPlayerCount = -1;
-    private static int[] cachedPlayerX = new int[16];
-    private static int[] cachedPlayerZ = new int[16];
+    private static int cachedUniqueCount = -1;
+    private static long[] cachedUniqueChunks = new long[16];
+    private static long[] scratchUniqueChunks = new long[16];
     private static boolean activeChunksReused;
     private static long activeChunkGen;
     private static WeakReference<Object> retainedWorld = new WeakReference<>(null);
     private static long retainedGen = -1L;
+    private static WeakReference<Object> iterWorld = new WeakReference<>(null);
+    private static WeakReference<Set<?>> iterActiveSet = new WeakReference<>(null);
+    private static WeakReference<Set<?>> iterPrevSet = new WeakReference<>(null);
+    private static long iterGen = -1L;
+    private static int iterPrevSizeBefore = -1;
+    private static Iterator<?> savedActiveIter;
     private static int auditActiveChecks;
     private static int auditRetainChecks;
+    private static int auditCollisionChecks;
 
     private static final class SortScratch {
         float[] distances = new float[256];
@@ -82,17 +197,63 @@ public final class TickOpt {
         return retain(previous, active, world, Vulkan.audit());
     }
 
+    public static Iterator<?> activeChunkIterator(Set<?> active, Set<?> previous, WorldClient world) {
+        return nextActiveChunkIterator(active, previous, world);
+    }
+
     static void resetActiveChunkCache() {
         cachedWorld = new WeakReference<>(null);
         cachedActiveSet = new WeakReference<>(null);
         cachedRenderDistance = -1;
         cachedActiveSize = -1;
-        cachedPlayerCount = -1;
+        cachedUniqueCount = -1;
         activeChunksReused = false;
         retainedWorld = new WeakReference<>(null);
         retainedGen = -1L;
+        resetActiveIter();
         auditActiveChecks = 0;
         auditRetainChecks = 0;
+        auditCollisionChecks = 0;
+    }
+
+    private static void resetActiveIter() {
+        iterWorld = new WeakReference<>(null);
+        iterActiveSet = new WeakReference<>(null);
+        iterPrevSet = new WeakReference<>(null);
+        iterGen = -1L;
+        iterPrevSizeBefore = -1;
+        savedActiveIter = null;
+    }
+
+    private static int collectUniquePlayerChunks(List<? extends Entity> players, long[] out) {
+        int count = players.size();
+        int unique = 0;
+        for (int i = 0; i < count; i++) {
+            Entity player = players.get(i);
+            if (player == null) return -1;
+            int cx = MathHelper.func_76128_c(player.field_70165_t / 16.0D);
+            int cz = MathHelper.func_76128_c(player.field_70161_v / 16.0D);
+            long key = (((long) cx) << 32) | (cz & 0xffffffffL);
+            // Insert into sorted unique array (typically 1-16 unique chunks in a lobby).
+            int lo = 0;
+            int hi = unique;
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                long v = out[mid];
+                if (v < key) lo = mid + 1;
+                else if (v > key) hi = mid;
+                else {
+                    lo = -1;
+                    break;
+                }
+            }
+            if (lo < 0) continue;
+            if (unique >= out.length) return -2;
+            if (lo < unique) System.arraycopy(out, lo, out, lo + 1, unique - lo);
+            out[lo] = key;
+            unique++;
+        }
+        return unique;
     }
 
     static boolean checkAndReuse(Object worldKey, List<? extends Entity> players,
@@ -101,20 +262,21 @@ public final class TickOpt {
         if (worldKey == null || worldKey != cachedWorld.get() || activeSet == null || activeSet != cachedActiveSet.get())
             return false;
         if (renderDistance != cachedRenderDistance || activeSet.size() != cachedActiveSize) return false;
-        int count = players.size();
-        if (count != cachedPlayerCount) return false;
-        for (int i = 0; i < count; i++) {
-            Entity player = players.get(i);
-            if (player == null) return false;
-            int cx = MathHelper.func_76128_c(player.field_70165_t / 16.0D);
-            int cz = MathHelper.func_76128_c(player.field_70161_v / 16.0D);
-            if (cx != cachedPlayerX[i] || cz != cachedPlayerZ[i]) return false;
+        int playerCount = players.size();
+        if (scratchUniqueChunks.length < playerCount) {
+            scratchUniqueChunks = new long[Math.max(playerCount, scratchUniqueChunks.length * 2)];
+        }
+        int unique = collectUniquePlayerChunks(players, scratchUniqueChunks);
+        if (unique < 0 || unique != cachedUniqueCount) return false;
+        for (int i = 0; i < unique; i++) {
+            if (scratchUniqueChunks[i] != cachedUniqueChunks[i]) return false;
         }
         if (audit && auditActiveChecks < AUDIT_LIMIT) {
             HashSet<ChunkCoordIntPair> expected = new HashSet<>(Math.max(16, activeSet.size() * 2));
-            for (int i = 0; i < count; i++) {
-                int cx = cachedPlayerX[i];
-                int cz = cachedPlayerZ[i];
+            for (int i = 0; i < unique; i++) {
+                long key = cachedUniqueChunks[i];
+                int cx = (int) (key >> 32);
+                int cz = (int) key;
                 for (int dx = -renderDistance; dx <= renderDistance; dx++) {
                     for (int dz = -renderDistance; dz <= renderDistance; dz++) {
                         expected.add(new ChunkCoordIntPair(dx + cx, dz + cz));
@@ -133,27 +295,24 @@ public final class TickOpt {
 
     static void record(Object worldKey, List<? extends Entity> players, Set<?> activeSet, int renderDistance) {
         activeChunksReused = false;
+        int playerCount = players.size();
+        if (cachedUniqueChunks.length < playerCount) {
+            int cap = Math.max(playerCount, cachedUniqueChunks.length * 2);
+            cachedUniqueChunks = new long[cap];
+            if (scratchUniqueChunks.length < cap) scratchUniqueChunks = new long[cap];
+        }
+        int unique = collectUniquePlayerChunks(players, cachedUniqueChunks);
+        if (unique < 0) {
+            resetActiveChunkCache();
+            return;
+        }
         if (worldKey != cachedWorld.get()) cachedWorld = new WeakReference<>(worldKey);
         if (activeSet != cachedActiveSet.get()) cachedActiveSet = new WeakReference<>(activeSet);
         cachedRenderDistance = renderDistance;
         cachedActiveSize = activeSet.size();
-        int count = players.size();
-        if (count > cachedPlayerX.length) {
-            int cap = Math.max(count, cachedPlayerX.length * 2);
-            cachedPlayerX = new int[cap];
-            cachedPlayerZ = new int[cap];
-        }
-        for (int i = 0; i < count; i++) {
-            Entity player = players.get(i);
-            if (player == null) {
-                resetActiveChunkCache();
-                return;
-            }
-            cachedPlayerX[i] = MathHelper.func_76128_c(player.field_70165_t / 16.0D);
-            cachedPlayerZ[i] = MathHelper.func_76128_c(player.field_70161_v / 16.0D);
-        }
-        cachedPlayerCount = count;
+        cachedUniqueCount = unique;
         activeChunkGen++;
+        resetActiveIter();
     }
 
     static boolean retain(Set<?> previous, Set<?> active, Object worldKey, boolean audit) {
@@ -171,6 +330,7 @@ public final class TickOpt {
             return false;
         }
         boolean changed = previous.retainAll(active);
+        if (changed) resetActiveIter();
         if (worldKey != null && worldKey == cachedWorld.get()
                 && active != null && active == cachedActiveSet.get()
                 && previous.getClass() == HashSet.class) {
@@ -180,6 +340,47 @@ public final class TickOpt {
             retainedGen = -1L;
         }
         return changed;
+    }
+
+    /**
+     * Resumable iterator for {@code WorldClient.func_147456_g} (updateBlocks).
+     *
+     * <p>Vanilla restarts {@code activeChunkSet.iterator()} from element 0 every tick and
+     * skips all previously processed chunks via {@code previousActiveChunkSet.contains},
+     * costing O(N^2 / 10) over a cycle. When {@code activeChunkSet} is unchanged and the
+     * prior tick stopped early after adding exactly 10 chunks, every chunk before the saved
+     * cursor is already in {@code previousActiveChunkSet}, so resuming the iterator yields
+     * the exact same next 10 chunks in O(10) time.
+     */
+    static Iterator<?> nextActiveChunkIterator(Set<?> active, Set<?> previous, Object worldKey) {
+        if (active == null) return null;
+        if (worldKey == null || worldKey != cachedWorld.get()
+                || active != cachedActiveSet.get()
+                || active.getClass() != HashSet.class
+                || previous == null || previous.getClass() != HashSet.class) {
+            resetActiveIter();
+            return active.iterator();
+        }
+        int prevSize = previous.size();
+        if (activeChunksReused && savedActiveIter != null
+                && worldKey == iterWorld.get()
+                && active == iterActiveSet.get()
+                && previous == iterPrevSet.get()
+                && iterGen == activeChunkGen
+                && iterPrevSizeBefore >= 0
+                && prevSize == iterPrevSizeBefore + 10
+                && savedActiveIter.hasNext()) {
+            iterPrevSizeBefore = prevSize;
+            return savedActiveIter;
+        }
+        Iterator<?> fresh = active.iterator();
+        if (worldKey != iterWorld.get()) iterWorld = new WeakReference<>(worldKey);
+        if (active != iterActiveSet.get()) iterActiveSet = new WeakReference<>(active);
+        if (previous != iterPrevSet.get()) iterPrevSet = new WeakReference<>(previous);
+        iterGen = activeChunkGen;
+        iterPrevSizeBefore = prevSize;
+        savedActiveIter = fresh;
+        return fresh;
     }
 
     // ---- 2. Zero-alloc FontRenderer § format code lookup ----
@@ -383,7 +584,30 @@ public final class TickOpt {
         }
     }
 
-    // ---- 4. Safe stationary client hologram EntityArmorStand fast-path ----
+    // ---- 4. Safe stationary client EntityArmorStand fast-path ----
+
+    private static boolean hasNoActivePotions(EntityArmorStand stand) {
+        if (ACTIVE_POTIONS != null) {
+            try {
+                Map<?, ?> map = (Map<?, ?>) ACTIVE_POTIONS.invokeExact((EntityLivingBase) stand);
+                return map == null || map.isEmpty();
+            } catch (Throwable ignored) {
+                // Fall through to standard getter.
+            }
+        }
+        return stand.func_70651_bq().isEmpty();
+    }
+
+    private static boolean hasFireTicks(EntityArmorStand stand) {
+        if (ENTITY_FIRE != null) {
+            try {
+                return ((int) ENTITY_FIRE.invokeExact((Entity) stand)) > 0;
+            } catch (Throwable ignored) {
+                // Fall through to standard burning check.
+            }
+        }
+        return stand.func_70027_ad();
+    }
 
     public static boolean fastArmorStandBaseTick(
             EntityArmorStand stand,
@@ -396,34 +620,88 @@ public final class TickOpt {
             float movedDistance,
             float prevMovedDistance) {
         if (stand == null || stand.field_70170_p == null || stand.getClass() != EntityArmorStand.class) return false;
-        if (!canFastTickArmorStand(
-                stand.field_70170_p.field_72995_K,
-                stand.field_70128_L,
-                firstUpdate,
-                stand.field_70173_aa,
-                stand.func_82150_aj(),
-                stand.func_175423_p(),
-                stand.field_70163_u,
-                stand.field_70154_o == null && stand.field_70153_n == null,
-                newPosRotationIncrements,
-                isJumping,
-                recentlyHit,
-                stand.field_70159_w, stand.field_70181_x, stand.field_70179_y,
-                stand.field_70165_t == stand.field_70169_q && stand.field_70163_u == stand.field_70167_r
-                        && stand.field_70161_v == stand.field_70166_s
-                        && stand.field_70165_t == stand.field_70142_S && stand.field_70163_u == stand.field_70137_T
-                        && stand.field_70161_v == stand.field_70136_U,
-                stand.field_70177_z == stand.field_70126_B && stand.field_70125_A == stand.field_70127_C,
-                stand.field_70737_aN, stand.field_70172_ad, stand.field_70725_aQ,
-                stand.func_110143_aJ(),
-                stand.field_70733_aJ == 0.0F && stand.field_70732_aI == 0.0F
-                        && onGroundSpeedFactor == 0.0F && prevOnGroundSpeedFactor == 0.0F
-                        && movedDistance == prevMovedDistance
-                        && stand.field_70702_br == 0.0F && stand.field_70701_bs == 0.0F,
-                stand.func_70090_H() || stand.func_70027_ad() || stand.func_70051_ag(),
-                stand.func_70651_bq().isEmpty() && stand.func_70096_w().func_75679_c(7) == 0,
-                stand.func_70643_av() == null && stand.func_110144_aD() == null))
+        // Fast primitive field rejection before touching DataWatcher or activePotionsMap.
+        if (!stand.field_70170_p.field_72995_K || stand.field_70128_L || firstUpdate || stand.field_70173_aa <= 5
+                || stand.field_70163_u < -64.0D
+                || stand.field_70154_o != null || stand.field_70153_n != null
+                || newPosRotationIncrements > 0 || isJumping || recentlyHit > 0
+                || stand.field_70159_w != 0.0D || stand.field_70181_x != 0.0D || stand.field_70179_y != 0.0D
+                || stand.field_70165_t != stand.field_70169_q || stand.field_70163_u != stand.field_70167_r
+                || stand.field_70161_v != stand.field_70166_s
+                || stand.field_70165_t != stand.field_70142_S || stand.field_70163_u != stand.field_70137_T
+                || stand.field_70161_v != stand.field_70136_U
+                || stand.field_70177_z != stand.field_70126_B || stand.field_70125_A != stand.field_70127_C
+                || stand.field_70737_aN != 0 || stand.field_70172_ad != 0 || stand.field_70725_aQ != 0
+                || stand.field_70733_aJ != 0.0F || stand.field_70732_aI != 0.0F
+                || onGroundSpeedFactor != 0.0F || prevOnGroundSpeedFactor != 0.0F
+                || movedDistance != prevMovedDistance
+                || stand.field_70702_br != 0.0F || stand.field_70701_bs != 0.0F
+                || stand.func_70090_H()
+                || stand.func_70643_av() != null || stand.func_110144_aD() != null) {
             return false;
+        }
+
+        boolean readFromMirror = false;
+        if (WATCHER_MIRROR != null && WATCHER_STAMP != null) {
+            DataWatcher dw = stand.func_70096_w();
+            if (dw != null) {
+                try {
+                    int stamp = (int) WATCHER_STAMP.invokeExact(dw);
+                    if (stamp != Integer.MIN_VALUE || WATCHER_MIRROR != null) {
+                        DataWatcher.WatchableObject[] mirror =
+                                (DataWatcher.WatchableObject[]) WATCHER_MIRROR.invokeExact(dw);
+                        if (mirror != null && mirror.length > 10) {
+                            DataWatcher.WatchableObject w0 = mirror[0];
+                            DataWatcher.WatchableObject w6 = mirror[6];
+                            DataWatcher.WatchableObject w7 = mirror[7];
+                            DataWatcher.WatchableObject w10 = mirror[10];
+                            if (w0 != null && w6 != null && w7 != null && w10 != null) {
+                                Object o0 = w0.func_75669_b();
+                                Object o6 = w6.func_75669_b();
+                                Object o7 = w7.func_75669_b();
+                                Object o10 = w10.func_75669_b();
+                                if (o0 instanceof Byte && o6 instanceof Float
+                                        && o7 instanceof Integer && o10 instanceof Byte) {
+                                    byte flags0 = ((Byte) o0).byteValue();
+                                    byte standFlags = ((Byte) o10).byteValue();
+                                    boolean noGravity = (standFlags & 2) != 0;
+                                    float health = ((Float) o6).floatValue();
+                                    int potionColor = ((Integer) o7).intValue();
+                                    // Bit 0 = burning, bit 3 = sprinting.
+                                    boolean activeStatusFlag = ((flags0 & 9) != 0) || hasFireTicks(stand);
+                                    readFromMirror = true;
+                                    if (!noGravity || health <= 0.0F || activeStatusFlag || potionColor != 0) {
+                                        return false;
+                                    }
+                                    if (!hasNoActivePotions(stand)) return false;
+                                    stand.field_70760_ar = stand.field_70126_B;
+                                    stand.field_70761_aq = stand.field_70177_z;
+                                    stand.field_70758_at = stand.field_70759_as;
+                                    stand.field_70141_P = stand.field_70140_Q;
+                                    stand.field_70727_aS = stand.field_70726_aT;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    readFromMirror = false;
+                }
+            }
+        }
+
+        if (!readFromMirror) {
+            boolean noGravity = stand.func_175423_p();
+            float health = stand.func_110143_aJ();
+            boolean activeStatusFlag = stand.func_70027_ad() || stand.func_70051_ag();
+            int potionColor = stand.func_70096_w().func_75679_c(7);
+            if (!canFastTickArmorStand(true, false, false, stand.field_70173_aa, stand.func_82150_aj(),
+                    noGravity, stand.field_70163_u, true, 0, false, 0,
+                    0.0D, 0.0D, 0.0D, true, true, 0, 0, 0, health, true,
+                    activeStatusFlag, potionColor == 0 && hasNoActivePotions(stand), true)) {
+                return false;
+            }
+        }
 
         stand.field_70760_ar = stand.field_70126_B;
         stand.field_70761_aq = stand.field_70177_z;
@@ -458,13 +736,218 @@ public final class TickOpt {
             boolean activeStatusFlag,
             boolean noPotions,
             boolean noTargets) {
+        // Visibility does not alter EntityLivingBase.onUpdate when potionColor == 0 and noPotions;
+        // keeping noGravity ensures survival/gravity stands always run full vanilla physics.
         return isRemote && !isDead && !firstUpdate && ticksExisted > 5
-                && invisible && noGravity && posY >= -64.0D && noRide
+                && noGravity && posY >= -64.0D && noRide
                 && newPosRotationIncrements <= 0 && !isJumping && recentlyHit <= 0
                 && motionX == 0.0D && motionY == 0.0D && motionZ == 0.0D
                 && posUnchanged && rotUnchanged
                 && hurtTime == 0 && hurtResistantTime == 0 && deathTime == 0
                 && health > 0.0F && idleMotionState && !activeStatusFlag
                 && noPotions && noTargets;
+    }
+
+    // ---- 5. O(N) in-place particle compaction (EffectRenderer.func_178925_a) ----
+
+    /**
+     * Single-pass O(N) in-place removal of dead particles, preserving exact live particle order.
+     * Replaces vanilla/OptiFine {@code list.removeAll(deadList)} which is O(N * M) on ArrayList.
+     */
+    public static void compactDeadParticles(List<EntityFX> list) {
+        int size = list.size();
+        int write = 0;
+        for (int read = 0; read < size; read++) {
+            EntityFX fx = list.get(read);
+            if (fx == null || !fx.field_70128_L) {
+                if (write != read) list.set(write, fx);
+                write++;
+            }
+        }
+        if (write < size) {
+            list.subList(write, size).clear();
+        }
+    }
+
+    /**
+     * Marks the oldest {@code count} particles dead (matching OptiFine's >20ms budget trim)
+     * so a single subsequent {@link #compactDeadParticles(List)} pass removes them in O(N).
+     */
+    public static void expireOldestParticles(List<EntityFX> list, int count) {
+        int limit = Math.min(count, list.size());
+        for (int i = 0; i < limit; i++) {
+            EntityFX fx = list.get(i);
+            if (fx != null) fx.func_70106_y();
+        }
+    }
+
+    // ---- 6. Zero-alloc entity collision scan (World.func_72945_a) ----
+
+    /**
+     * Exact replacement for the entity-collision tail of {@code World.getCollidingBoundingBoxes}.
+     * Avoids allocating an expanded {@code AxisAlignedBB} and temporary {@code ArrayList<Entity>},
+     * and skips per-entity AABB/spectator checks for non-collidable classes (e.g. players, armor stands)
+     * when {@code entityIn} does not override {@code Entity.getCollisionBox(Entity)}.
+     */
+    public static void appendEntityCollisionBoxes(World world, Entity entityIn, AxisAlignedBB bb,
+            List<AxisAlignedBB> out) {
+        if (world == null || entityIn == null || bb == null) return;
+        if (!world.field_72995_K || world.getClass() != WorldClient.class || MULTI_MAP_VALUES == null) {
+            appendEntityCollisionBoxesVanilla(world, entityIn, bb, out);
+            return;
+        }
+        int sizeBefore = out.size();
+        boolean selfCustom = HAS_CUSTOM_COLLISION_BOX.get(entityIn.getClass()).booleanValue();
+        double exMinX = bb.field_72340_a - 0.25D;
+        double exMinY = bb.field_72338_b - 0.25D;
+        double exMinZ = bb.field_72339_c - 0.25D;
+        double exMaxX = bb.field_72336_d + 0.25D;
+        double exMaxY = bb.field_72337_e + 0.25D;
+        double exMaxZ = bb.field_72334_f + 0.25D;
+
+        double maxR = 2.0D;
+        if (WORLD_MAX_ENTITY_RADIUS != null) {
+            try {
+                maxR = (double) WORLD_MAX_ENTITY_RADIUS.invokeExact();
+            } catch (Throwable ignored) {
+                maxR = 2.0D;
+            }
+        }
+
+        int minCX = MathHelper.func_76128_c((exMinX - maxR) / 16.0D);
+        int maxCX = MathHelper.func_76128_c((exMaxX + maxR) / 16.0D);
+        int minCZ = MathHelper.func_76128_c((exMinZ - maxR) / 16.0D);
+        int maxCZ = MathHelper.func_76128_c((exMaxZ + maxR) / 16.0D);
+        int rawMinCY = MathHelper.func_76128_c((exMinY - maxR) / 16.0D);
+        int rawMaxCY = MathHelper.func_76128_c((exMaxY + maxR) / 16.0D);
+
+        IChunkProvider provider = world.func_72863_F();
+        if (provider == null) return;
+
+        Class<?> lastSkipCls = null;
+        for (int cx = minCX; cx <= maxCX; cx++) {
+            for (int cz = minCZ; cz <= maxCZ; cz++) {
+                if (!provider.func_73149_a(cx, cz)) continue;
+                Chunk chunk = world.func_72964_e(cx, cz);
+                if (chunk == null) continue;
+                ClassInheritanceMultiMap<Entity>[] lists = chunk.func_177429_s();
+                if (lists == null || lists.length == 0) continue;
+                int minCY = MathHelper.func_76125_a(rawMinCY, 0, lists.length - 1);
+                int maxCY = MathHelper.func_76125_a(rawMaxCY, 0, lists.length - 1);
+                for (int cy = minCY; cy <= maxCY; cy++) {
+                    ClassInheritanceMultiMap<Entity> map = lists[cy];
+                    if (map == null) continue;
+                    List<?> vals;
+                    try {
+                        vals = (List<?>) MULTI_MAP_VALUES.invokeExact(map);
+                    } catch (Throwable ignored) {
+                        out.subList(sizeBefore, out.size()).clear();
+                        appendEntityCollisionBoxesVanilla(world, entityIn, bb, out);
+                        return;
+                    }
+                    if (vals == null || vals.isEmpty()) continue;
+                    int m = vals.size();
+                    for (int j = 0; j < m; j++) {
+                        Entity other = (Entity) vals.get(j);
+                        if (other == null || other == entityIn) continue;
+                        if (!selfCustom) {
+                            Class<?> cls = other.getClass();
+                            if (cls == lastSkipCls) continue;
+                            int flags = OTHER_COLLISION_FLAGS.get(cls).intValue();
+                            if (flags == 0) {
+                                lastSkipCls = cls;
+                                continue;
+                            }
+                            if (intersectsCoords(other.func_174813_aQ(), exMinX, exMinY, exMinZ, exMaxX, exMaxY, exMaxZ)) {
+                                if ((flags & CF_COLLISION_BB) != 0 && !isSpectator(other)) {
+                                    AxisAlignedBB coll = other.func_70046_E();
+                                    if (coll != null && coll.func_72326_a(bb)) out.add(coll);
+                                }
+                                if ((flags & CF_HAS_PARTS) != 0) {
+                                    addCollidingParts(entityIn, other, bb, exMinX, exMinY, exMinZ, exMaxX, exMaxY, exMaxZ,
+                                            false, out);
+                                }
+                            }
+                        } else {
+                            if (intersectsCoords(other.func_174813_aQ(), exMinX, exMinY, exMinZ, exMaxX, exMaxY, exMaxZ)) {
+                                if (!isSpectator(other)) {
+                                    AxisAlignedBB coll = other.func_70046_E();
+                                    if (coll != null && coll.func_72326_a(bb)) out.add(coll);
+                                    AxisAlignedBB custom = entityIn.func_70114_g(other);
+                                    if (custom != null && custom.func_72326_a(bb)) out.add(custom);
+                                }
+                                addCollidingParts(entityIn, other, bb, exMinX, exMinY, exMinZ, exMaxX, exMaxY, exMaxZ,
+                                        true, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (Vulkan.audit() && auditCollisionChecks < AUDIT_LIMIT) {
+            List<AxisAlignedBB> expected = new java.util.ArrayList<>(out.size() - sizeBefore + 2);
+            appendEntityCollisionBoxesVanilla(world, entityIn, bb, expected);
+            int actualCount = out.size() - sizeBefore;
+            boolean match = actualCount == expected.size();
+            for (int i = 0; match && i < actualCount; i++) {
+                AxisAlignedBB a = out.get(sizeBefore + i);
+                AxisAlignedBB b = expected.get(i);
+                if (a != b && (a == null || b == null
+                        || a.field_72340_a != b.field_72340_a || a.field_72338_b != b.field_72338_b
+                        || a.field_72339_c != b.field_72339_c || a.field_72336_d != b.field_72336_d
+                        || a.field_72337_e != b.field_72337_e || a.field_72334_f != b.field_72334_f)) {
+                    match = false;
+                }
+            }
+            if (!match) {
+                throw new AssertionError("Fast entity collision boxes diverged: actual=" + actualCount
+                        + ", expected=" + expected.size());
+            }
+            auditCollisionChecks++;
+        }
+    }
+
+    private static void addCollidingParts(Entity entityIn, Entity owner, AxisAlignedBB bb,
+            double exMinX, double exMinY, double exMinZ, double exMaxX, double exMaxY, double exMaxZ,
+            boolean selfCustom, List<AxisAlignedBB> out) {
+        Entity[] parts = owner.func_70021_al();
+        if (parts == null) return;
+        for (int i = 0; i < parts.length; i++) {
+            Entity part = parts[i];
+            if (part == null || part == entityIn) continue;
+            if (!intersectsCoords(part.func_174813_aQ(), exMinX, exMinY, exMinZ, exMaxX, exMaxY, exMaxZ)) continue;
+            if (isSpectator(part)) continue;
+            AxisAlignedBB coll = part.func_70046_E();
+            if (coll != null && coll.func_72326_a(bb)) out.add(coll);
+            if (selfCustom) {
+                AxisAlignedBB custom = entityIn.func_70114_g(part);
+                if (custom != null && custom.func_72326_a(bb)) out.add(custom);
+            }
+        }
+    }
+
+    private static boolean intersectsCoords(AxisAlignedBB box,
+            double minX, double minY, double minZ, double maxX, double maxY, double maxZ) {
+        return box != null
+                && box.field_72336_d > minX && box.field_72340_a < maxX
+                && box.field_72337_e > minY && box.field_72338_b < maxY
+                && box.field_72334_f > minZ && box.field_72339_c < maxZ;
+    }
+
+    private static boolean isSpectator(Entity entity) {
+        return entity instanceof EntityPlayer && ((EntityPlayer) entity).func_175149_v();
+    }
+
+    private static void appendEntityCollisionBoxesVanilla(World world, Entity entityIn, AxisAlignedBB bb,
+            List<AxisAlignedBB> out) {
+        List<Entity> list = world.func_72839_b(entityIn, bb.func_72314_b(0.25D, 0.25D, 0.25D));
+        for (int i = 0; i < list.size(); i++) {
+            Entity other = list.get(i);
+            AxisAlignedBB coll = other.func_70046_E();
+            if (coll != null && coll.func_72326_a(bb)) out.add(coll);
+            coll = entityIn.func_70114_g(other);
+            if (coll != null && coll.func_72326_a(bb)) out.add(coll);
+        }
     }
 }
