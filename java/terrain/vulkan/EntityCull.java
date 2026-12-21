@@ -41,6 +41,7 @@ import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.ClassInheritanceMultiMap;
 import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.EmptyChunk;
 import terrain.client.M5Queue;
 import terrain.client.SectionEntry;
 
@@ -210,12 +211,15 @@ public final class EntityCull {
     private static byte[] outVisArr = new byte[INITIAL_CAP];
     private static double[] auditBoxes;
 
-    // Pass-local chunk column cache for non-M5Queue.Node sections (cleared before prepareEntities returns).
-    private static final int CHUNK_CACHE_SIZE = 256;
-    private static final int CHUNK_CACHE_MASK = CHUNK_CACHE_SIZE - 1;
+    // Pass-local 64x64 direct-mapped chunk column cache (zero collisions up to render distance 31;
+    // populated slots are cleared in finally before prepareEntities returns).
+    private static final int CHUNK_CACHE_SIDE = 64;
+    private static final int CHUNK_CACHE_SIDE_MASK = CHUNK_CACHE_SIDE - 1;
+    private static final int CHUNK_CACHE_SIZE = CHUNK_CACHE_SIDE * CHUNK_CACHE_SIDE;
     private static final long[] chunkCacheKeys = new long[CHUNK_CACHE_SIZE];
     private static final int[] chunkCacheEpoch = new int[CHUNK_CACHE_SIZE];
     private static final Chunk[] chunkCacheVals = new Chunk[CHUNK_CACHE_SIZE];
+    private static final int[] chunkCacheDirty = new int[CHUNK_CACHE_SIZE];
     private static int chunkEpoch;
 
     // Reusable candidate staging arrays (shared between entities & tiles passes, which are sequential).
@@ -551,6 +555,17 @@ public final class EntityCull {
         outVisBuf.get(outVisArr, 0, count);
     }
 
+    private static void verifyEmptyChunk(Chunk c) {
+        ClassInheritanceMultiMap<Entity>[] lists = c.func_177429_s();
+        if (lists == null) return;
+        for (int k = 0; k < lists.length; ++k) {
+            ClassInheritanceMultiMap<Entity> m = lists[k];
+            if (m != null && !m.isEmpty()) {
+                throw new AssertionError("EmptyChunk unexpectedly contained entities at y=" + k);
+            }
+        }
+    }
+
     /**
      * Bulk-culls all entities across the visible render sections before the
      * entities loop in RenderGlobal.func_180446_a. Returns a filtered list of
@@ -598,8 +613,13 @@ public final class EntityCull {
         final ArrayList<?> secArr = sections.getClass() == ArrayList.class ? (ArrayList<?>) sections : null;
         int lastCx = Integer.MIN_VALUE, lastCz = Integer.MIN_VALUE;
         Chunk lastChunk = null;
-        boolean usedChunkCache = false;
-        int cEpoch = 0;
+        int cEpoch = ++chunkEpoch;
+        if (cEpoch == 0) {
+            Arrays.fill(chunkCacheEpoch, 0);
+            cEpoch = ++chunkEpoch;
+        }
+        int dirtyCount = 0;
+        boolean dirtyOverflow = false;
         Class<?> lastCls = null;
         int lastCf = 0;
 
@@ -620,31 +640,42 @@ public final class EntityCull {
                 if (cx == lastCx && cz == lastCz) {
                     chunk = lastChunk;
                 } else {
-                    chunk = null;
-                    if (section instanceof M5Queue.Node) {
-                        Chunk c = ((M5Queue.Node) section).nt$chunk();
-                        if (c != null && c.field_76635_g == cx && c.field_76647_h == cz) {
-                            chunk = c;
-                        }
-                    }
-                    if (chunk == null) {
-                        if (!usedChunkCache) {
-                            usedChunkCache = true;
-                            cEpoch = ++chunkEpoch;
-                            if (cEpoch == 0) {
-                                Arrays.fill(chunkCacheEpoch, 0);
-                                cEpoch = ++chunkEpoch;
+                    long key = (((long) cx) << 32) | (cz & 0xffffffffL);
+                    int slot = ((cz & CHUNK_CACHE_SIDE_MASK) << 6) | (cx & CHUNK_CACHE_SIDE_MASK);
+                    if (chunkCacheEpoch[slot] == cEpoch && chunkCacheKeys[slot] == key) {
+                        chunk = chunkCacheVals[slot];
+                    } else {
+                        chunk = null;
+                        boolean resolved = false;
+                        if (section instanceof M5Queue.Node) {
+                            Chunk c = ((M5Queue.Node) section).nt$chunk();
+                            if (c != null) {
+                                if (c.getClass() == EmptyChunk.class) {
+                                    if (auditing) verifyEmptyChunk(c);
+                                    resolved = true;
+                                } else if (c.field_76635_g == cx && c.field_76647_h == cz) {
+                                    chunk = c;
+                                    resolved = true;
+                                }
                             }
                         }
-                        long key = (((long) cx) << 32) | (cz & 0xffffffffL);
-                        int slot = (cx * 31 + cz) & CHUNK_CACHE_MASK;
-                        if (chunkCacheEpoch[slot] == cEpoch && chunkCacheKeys[slot] == key) {
-                            chunk = chunkCacheVals[slot];
-                        } else {
-                            chunk = world.func_175726_f(pos);
-                            chunkCacheKeys[slot] = key;
-                            chunkCacheEpoch[slot] = cEpoch;
-                            chunkCacheVals[slot] = chunk;
+                        if (!resolved) {
+                            Chunk c = world.func_175726_f(pos);
+                            if (c != null && c.getClass() == EmptyChunk.class) {
+                                if (auditing) verifyEmptyChunk(c);
+                            } else {
+                                chunk = c;
+                            }
+                        }
+                        chunkCacheKeys[slot] = key;
+                        chunkCacheEpoch[slot] = cEpoch;
+                        chunkCacheVals[slot] = chunk;
+                        if (chunk != null) {
+                            if (dirtyCount < chunkCacheDirty.length) {
+                                chunkCacheDirty[dirtyCount++] = slot;
+                            } else {
+                                dirtyOverflow = true;
+                            }
                         }
                     }
                     lastCx = cx;
@@ -778,7 +809,13 @@ public final class EntityCull {
                 }
             }
         } finally {
-            if (usedChunkCache) Arrays.fill(chunkCacheVals, null);
+            if (dirtyOverflow) {
+                Arrays.fill(chunkCacheVals, null);
+            } else {
+                for (int k = 0; k < dirtyCount; ++k) {
+                    chunkCacheVals[chunkCacheDirty[k]] = null;
+                }
+            }
         }
 
         sectionInsideSkipped += passInside;

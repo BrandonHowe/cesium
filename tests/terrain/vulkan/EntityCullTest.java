@@ -572,6 +572,7 @@ public final class EntityCullTest implements Opcodes {
         testBytecodeHooks();
         testEntityAndTileCulling();
         testWave6CFastPaths();
+        Wave7ATest.run();
         System.out.println("PASS EntityCullTest (Forge+M5 hooks, nameplate protection, entity/tile bulk culling, Wave 6C fast paths)");
     }
 

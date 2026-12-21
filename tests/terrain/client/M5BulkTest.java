@@ -8,6 +8,7 @@ import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.util.EnumWorldBlockLayer;
 import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.EmptyChunk;
 
 /**
  * Unit tests for M5Queue bulk drain: chunkHasEntities direct read, per-column
@@ -34,7 +35,7 @@ final class M5BulkTest {
     private static final class FakeSection extends RenderChunk
             implements M5Queue.Node, SectionStamp, SectionStamp.Updates {
         final FakeInfo info;
-        final Chunk chunk;
+        Chunk chunk;
         int chunkLookups;
         int lastFrame = -1;
         boolean dirty;
@@ -353,10 +354,154 @@ final class M5BulkTest {
         require((plan.layers[lastSolidSec.slot] & 1) != 0, "last solid subset entry must have SOLID bit");
     }
 
+    private static void testUnloadedColumnCache() {
+        // Verify isUnloadedEmpty classification
+        EmptyChunk empty = new EmptyChunk(null, 0, 0);
+        require(M5Queue.isUnloadedEmpty(empty), "unloaded EmptyChunk must be classified unloaded");
+        EmptyChunk loadedEmpty = new EmptyChunk(null, 0, 0);
+        loadedEmpty.func_177417_c(true);
+        require(!M5Queue.isUnloadedEmpty(loadedEmpty), "loaded EmptyChunk must not be classified unloaded");
+        Chunk realChunk = new Chunk(null, 0, 0);
+        require(!M5Queue.isUnloadedEmpty(realChunk), "real Chunk must not be classified unloaded");
+        require(!M5Queue.isUnloadedEmpty(null), "null Chunk must not be classified unloaded");
+
+        int width = 3;
+        int totalSlots = width * width * 16;
+        // col 0: loaded chunk with entities; col 1: loaded chunk without entities; col 2: unloaded EmptyChunk
+        Chunk col0Chunk = new Chunk(null, 0, 0);
+        col0Chunk.func_177417_c(true);
+        col0Chunk.func_177409_g(true);
+        Chunk col1Chunk = new Chunk(null, 1, 0);
+        col1Chunk.func_177417_c(true);
+        col1Chunk.func_177409_g(false);
+        EmptyChunk col2Empty = new EmptyChunk(null, 0, 0);
+
+        FakeSection[] grid = new FakeSection[totalSlots];
+        int[] stamps = new int[totalSlots];
+        for (int z = 0; z < width; ++z) {
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 0; x < width; ++x) {
+                    int slot = (z * 16 + y) * width + x;
+                    Chunk c = (z == 0 && x == 0) ? col0Chunk : (z == 0 && x == 1) ? col1Chunk : col2Empty;
+                    FakeSection s = new FakeSection(new BlockPos(x * 16, y * 16, z * 16), c);
+                    s.nt$attach(stamps, slot);
+                    grid[slot] = s;
+                }
+            }
+        }
+
+        NativeWalk plan = new NativeWalk(width, grid, new int[totalSlots * 6], stamps);
+        M5Queue queue = new M5Queue(grid, width, plan);
+
+        // Traverse all 16 vertical sections of col 0, col 1, and col 2 (48 sections).
+        int count = 48;
+        int[] slots = new int[count];
+        int[] routes = new int[count];
+        for (int y = 0; y < 16; ++y) {
+            slots[y] = y * width;
+            routes[y] = y == 0 ? 0 : (((EnumFacing.UP.ordinal() + 1) << 6) | 2);
+            slots[16 + y] = y * width + 1;
+            routes[16 + y] = (((EnumFacing.EAST.ordinal() + 1) << 6) | 4);
+            slots[32 + y] = y * width + 2;
+            routes[32 + y] = (((EnumFacing.EAST.ordinal() + 1) << 6) | 4);
+        }
+
+        FakeInfo root = new FakeInfo(grid[slots[0]]);
+        int ver = Visibility.version();
+        List<Object> infos = new ArrayList<>();
+        List<Object> entities = new ArrayList<>();
+        List<Object> tiles = new ArrayList<>();
+
+        // Frame 1: first drain queries each column once and records col 2 as unloaded.
+        plan.setTraversalForTest(count, slots, routes);
+        queue.prepareForTest(root, 100, count, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        require(M5Queue.drain(queue, infos, entities, tiles), "unloaded test frame 1 drain");
+        require(entities.size() == 16, "frame 1 entities count " + entities.size());
+        int c0 = 0, c1 = 0, c2 = 0;
+        for (int y = 0; y < 16; ++y) {
+            c0 += grid[slots[y]].chunkLookups;
+            c1 += grid[slots[16 + y]].chunkLookups;
+            c2 += grid[slots[32 + y]].chunkLookups;
+            grid[slots[y]].chunkLookups = 0;
+            grid[slots[16 + y]].chunkLookups = 0;
+            grid[slots[32 + y]].chunkLookups = 0;
+        }
+        require(c0 == 1 && c1 == 1 && c2 == 1, "frame 1 expected 1/1/1 lookups, got " + c0 + "/" + c1 + "/" + c2);
+
+        // Frame 2 (same chunkEpoch): loaded columns re-check once, unloaded col 2 has ZERO nt$chunk() calls!
+        infos.clear(); entities.clear(); tiles.clear();
+        plan.setTraversalForTest(count, slots, routes);
+        queue.prepareForTest(root, 101, count, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        require(M5Queue.drain(queue, infos, entities, tiles), "unloaded test frame 2 drain");
+        require(entities.size() == 16, "frame 2 entities count " + entities.size());
+        c0 = c1 = c2 = 0;
+        for (int y = 0; y < 16; ++y) {
+            c0 += grid[slots[y]].chunkLookups;
+            c1 += grid[slots[16 + y]].chunkLookups;
+            c2 += grid[slots[32 + y]].chunkLookups;
+            grid[slots[y]].chunkLookups = 0;
+            grid[slots[16 + y]].chunkLookups = 0;
+            grid[slots[32 + y]].chunkLookups = 0;
+        }
+        require(c0 == 1 && c1 == 1 && c2 == 0,
+                "frame 2 expected 1/1/0 lookups (col 2 cached unloaded), got " + c0 + "/" + c1 + "/" + c2);
+
+        // Now simulate a real chunk loading into col 2 with entities + SectionSearch.chunkChanged()!
+        Chunk col2Loaded = new Chunk(null, 2, 0);
+        col2Loaded.func_177417_c(true);
+        col2Loaded.func_177409_g(true);
+        for (int y = 0; y < 16; ++y) grid[slots[32 + y]].chunk = col2Loaded;
+        SectionSearch.chunkChanged();
+
+        infos.clear(); entities.clear(); tiles.clear();
+        plan.setTraversalForTest(count, slots, routes);
+        queue.prepareForTest(root, 102, count, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        require(M5Queue.drain(queue, infos, entities, tiles), "unloaded test frame 3 drain");
+        require(entities.size() == 32, "newly loaded col 2 with entities must appear, got " + entities.size());
+        c2 = 0;
+        for (int y = 0; y < 16; ++y) {
+            c2 += grid[slots[32 + y]].chunkLookups;
+            grid[slots[32 + y]].chunkLookups = 0;
+        }
+        require(c2 == 1, "col 2 must be re-queried after chunkChanged(), got " + c2);
+
+        // Verify SectionSearch.moved() also invalidates unloadedAt cache!
+        for (int y = 0; y < 16; ++y) grid[slots[32 + y]].chunk = col2Empty;
+        SectionSearch.chunkChanged();
+        infos.clear(); entities.clear(); tiles.clear();
+        plan.setTraversalForTest(count, slots, routes);
+        queue.prepareForTest(root, 103, count, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        require(M5Queue.drain(queue, infos, entities, tiles), "unloaded test frame 4 drain");
+        for (int y = 0; y < 16; ++y) grid[slots[32 + y]].chunkLookups = 0;
+
+        SectionSearch.moved();
+        infos.clear(); entities.clear(); tiles.clear();
+        plan.setTraversalForTest(count, slots, routes);
+        queue.prepareForTest(root, 104, count, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        require(M5Queue.drain(queue, infos, entities, tiles), "unloaded test frame 5 drain");
+        c2 = 0;
+        for (int y = 0; y < 16; ++y) c2 += grid[slots[32 + y]].chunkLookups;
+        require(c2 == 1, "SectionSearch.moved() must invalidate unloadedAt cache, got " + c2);
+
+        // Verify verifyBulk throws AssertionError if a cached-unloaded column silently becomes loaded!
+        // Frame 5 just populated unloadedAt[col2]. Replace col2 chunk WITHOUT bumping chunkEpoch:
+        for (int y = 0; y < 16; ++y) grid[slots[32 + y]].chunk = col2Loaded;
+        plan.setTraversalForTest(count, slots, routes);
+        queue.prepareForTest(root, 105, count, ver, SectionSearch.updateVersion(), 0, 0, 0);
+        boolean caughtStale = false;
+        try {
+            queue.verifyBulk(infos, entities, tiles);
+        } catch (AssertionError expected) {
+            caughtStale = true;
+        }
+        require(caughtStale, "verifyBulk must throw AssertionError if unloadedAt missed a loaded chunk");
+    }
+
     static void run() {
         testChunkHasEntities();
         testBulkDrainAndCaching();
-        System.out.println("PASS M5Queue bulk drain, column Chunk cache, cleanAt tracking, pre-indexed adopt and audit");
+        testUnloadedColumnCache();
+        System.out.println("PASS M5Queue bulk drain, column Chunk cache, unloaded-col cache, cleanAt tracking, pre-indexed adopt and audit");
     }
 
     private M5BulkTest() {}

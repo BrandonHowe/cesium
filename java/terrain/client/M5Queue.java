@@ -16,6 +16,7 @@ import net.minecraft.client.renderer.culling.ICamera;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.EnumFacing;
 import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.EmptyChunk;
 
 /**
  * In M5 the game builds three different render lists while draining a
@@ -28,6 +29,7 @@ public final class M5Queue extends ArrayDeque<Object> {
     private static final EnumFacing[] FACES = EnumFacing.values();
     private static final boolean VERIFY_ALL = Boolean.getBoolean("nativeterrain.verifyWalk");
     private static final boolean NO_BULK = Boolean.getBoolean("nativeterrain.noM5Bulk");
+    private static final boolean UNLOADED_COL_CACHE = !Boolean.getBoolean("nativeterrain.noUnloadedColCache");
     private static final MethodHandle CHUNK_ENTITIES = resolveChunkEntities();
     private static M5Queue audit;
     static int applied, bulkApplied;
@@ -38,14 +40,15 @@ public final class M5Queue extends ArrayDeque<Object> {
     private final NativeWalk plan;
     private final short[] slotCol;
     private final int[] colState;
+    private final int[] unloadedAt;
     private final int[] cleanAt;
-    private long cleanEpochHi;
+    private long cleanEpochHi, unloadedEpochHi;
     private int drainEpoch;
     private int frame, checked, version;
     private int index, end;
     private int lastInfos, lastEntities, lastTiles;
     private int baseInfos = -1, baseEntities = -1, baseTiles = -1;
-    private long auditDirtyVer;
+    private long auditDirtyVer, auditChunkVer;
     private Info first, auditRoot;
     private ArrayList<Object> auditInfos, auditEntities, auditTiles;
 
@@ -89,6 +92,7 @@ public final class M5Queue extends ArrayDeque<Object> {
         this.plan = plan;
         int columns = width * width;
         colState = new int[columns];
+        unloadedAt = new int[columns];
         cleanAt = new int[grid.length];
         slotCol = new short[grid.length];
         int stride = width * 16;
@@ -139,6 +143,7 @@ public final class M5Queue extends ArrayDeque<Object> {
             checked = 0;
             auditRoot = root;
             auditDirtyVer = SectionSearch.updateVersion();
+            auditChunkVer = SectionSearch.chunkEpoch();
             baseInfos = baseEntities = baseTiles = -1;
             audit = this;
             return original;
@@ -194,6 +199,29 @@ public final class M5Queue extends ArrayDeque<Object> {
         return lo;
     }
 
+    private int resolveUnloadedKey(long chunkVer) {
+        if (!UNLOADED_COL_CACHE || chunkVer == 0L) return 0;
+        long hi = chunkVer >>> 31;
+        int lo = (int) (chunkVer & 0x7fffffffL);
+        if (lo == 0) return 0;
+        if (hi != unloadedEpochHi) {
+            Arrays.fill(unloadedAt, 0);
+            unloadedEpochHi = hi;
+        }
+        return lo;
+    }
+
+    static boolean isUnloadedEmpty(Chunk ch) {
+        return ch != null && ch.getClass() == EmptyChunk.class && !ch.func_177410_o();
+    }
+
+    private static void verifyUnloadedCol(int col, int slot, Chunk ch) {
+        if (!isUnloadedEmpty(ch) || chunkHasEntities(ch)) {
+            throw new AssertionError("M5 bulk unloadedAt missed loaded chunk at col " + col
+                    + " slot " + slot + " hasEntities=" + chunkHasEntities(ch) + " chunk=" + ch);
+        }
+    }
+
     boolean drainAll(List<Object> infos, List<Object> entities, List<Object> tiles) {
         if (CHUNK_ENTITIES == null || grid.length == 0 || !(grid[0] instanceof Node)) return false;
         final int total = end;
@@ -203,6 +231,7 @@ public final class M5Queue extends ArrayDeque<Object> {
         final int frame = this.frame;
         final boolean trackDirty = grid[0] instanceof SectionStamp.Updates;
         final int dirtyKey = resolveDirtyKey(trackDirty, trackDirty ? SectionSearch.updateVersion() : 0L);
+        final int unloadedKey = resolveUnloadedKey(UNLOADED_COL_CACHE ? SectionSearch.chunkEpoch() : 0L);
         final boolean preindex = plan.canPreindex() && infos.isEmpty();
         final boolean fresh = version == Visibility.version();
 
@@ -231,6 +260,7 @@ public final class M5Queue extends ArrayDeque<Object> {
         final int[] steps = plan.readSteps(total);
         final short[] slotCol = this.slotCol;
         final int[] colState = this.colState;
+        final int[] unloadedAt = this.unloadedAt;
         final int[] cleanAt = this.cleanAt;
         final EnumFacing[] faces = FACES;
 
@@ -268,9 +298,23 @@ public final class M5Queue extends ArrayDeque<Object> {
                 else if (dirtyKey != 0) cleanAt[slot0] = dirtyKey;
             }
             final int col0 = slotCol[slot0];
-            if (sec0 == null) sec0 = grid[slot0];
-            final boolean addEnt0 = chunkHasEntities(((Node) sec0).nt$chunk());
-            colState[col0] = epoch2 | (addEnt0 ? 1 : 0);
+            final boolean addEnt0;
+            if (unloadedKey != 0 && unloadedAt[col0] == unloadedKey) {
+                if (NativeWalk.VERIFY) {
+                    if (sec0 == null) sec0 = grid[slot0];
+                    verifyUnloadedCol(col0, slot0, ((Node) sec0).nt$chunk());
+                }
+                addEnt0 = false;
+                colState[col0] = epoch2;
+            } else {
+                if (sec0 == null) sec0 = grid[slot0];
+                Chunk ch0 = ((Node) sec0).nt$chunk();
+                addEnt0 = chunkHasEntities(ch0);
+                colState[col0] = epoch2 | (addEnt0 ? 1 : 0);
+                if (!addEnt0 && unloadedKey != 0 && isUnloadedEmpty(ch0)) {
+                    unloadedAt[col0] = unloadedKey;
+                }
+            }
             final boolean addTile0 = (mask0 & 16) != 0;
             if (addInfo0 | addEnt0 | addTile0) {
                 final Info root = first;
@@ -322,10 +366,21 @@ public final class M5Queue extends ArrayDeque<Object> {
                 final boolean addEnt;
                 if ((cs & ~1) == epoch2) {
                     addEnt = (cs & 1) != 0;
+                } else if (unloadedKey != 0 && unloadedAt[col] == unloadedKey) {
+                    if (NativeWalk.VERIFY) {
+                        if (section == null) section = grid[slot];
+                        verifyUnloadedCol(col, slot, ((Node) section).nt$chunk());
+                    }
+                    addEnt = false;
+                    colState[col] = epoch2;
                 } else {
                     if (section == null) section = grid[slot];
-                    addEnt = chunkHasEntities(((Node) section).nt$chunk());
+                    Chunk ch = ((Node) section).nt$chunk();
+                    addEnt = chunkHasEntities(ch);
                     colState[col] = epoch2 | (addEnt ? 1 : 0);
+                    if (!addEnt && unloadedKey != 0 && isUnloadedEmpty(ch)) {
+                        unloadedAt[col] = unloadedKey;
+                    }
                 }
 
                 final boolean addTile = (mask & 16) != 0;
@@ -393,10 +448,21 @@ public final class M5Queue extends ArrayDeque<Object> {
                 final boolean addEnt;
                 if ((cs & ~1) == epoch2) {
                     addEnt = (cs & 1) != 0;
+                } else if (unloadedKey != 0 && unloadedAt[col] == unloadedKey) {
+                    if (NativeWalk.VERIFY) {
+                        if (section == null) section = grid[slot];
+                        verifyUnloadedCol(col, slot, ((Node) section).nt$chunk());
+                    }
+                    addEnt = false;
+                    colState[col] = epoch2;
                 } else {
                     if (section == null) section = grid[slot];
-                    addEnt = chunkHasEntities(((Node) section).nt$chunk());
+                    Chunk ch = ((Node) section).nt$chunk();
+                    addEnt = chunkHasEntities(ch);
                     colState[col] = epoch2 | (addEnt ? 1 : 0);
+                    if (!addEnt && unloadedKey != 0 && isUnloadedEmpty(ch)) {
+                        unloadedAt[col] = unloadedKey;
+                    }
                 }
 
                 final boolean addTile = (mask & 16) != 0;
@@ -492,6 +558,7 @@ public final class M5Queue extends ArrayDeque<Object> {
         if (CHUNK_ENTITIES == null || grid.length == 0 || !(grid[0] instanceof Node)) return;
         final boolean trackDirty = grid[0] instanceof SectionStamp.Updates;
         if (trackDirty && SectionSearch.updateVersion() != auditDirtyVer) return;
+        if (UNLOADED_COL_CACHE && SectionSearch.chunkEpoch() != auditChunkVer) return;
         if (auditInfos == null) {
             auditInfos = new ArrayList<>();
             auditEntities = new ArrayList<>();
@@ -502,6 +569,7 @@ public final class M5Queue extends ArrayDeque<Object> {
         auditTiles.clear();
         final int epoch2 = nextColEpoch();
         final int dirtyKey = resolveDirtyKey(trackDirty, auditDirtyVer);
+        final int unloadedKey = resolveUnloadedKey(auditChunkVer);
         final int total = plan.size();
         final byte[] layers = plan.layers;
         for (int i = 0; i < total; ++i) {
@@ -523,8 +591,17 @@ public final class M5Queue extends ArrayDeque<Object> {
             if ((cs & ~1) == epoch2) {
                 addEnt = (cs & 1) != 0;
             } else {
-                addEnt = chunkHasEntities(((Node) section).nt$chunk());
+                boolean cachedUnloaded = unloadedKey != 0 && unloadedAt[col] == unloadedKey;
+                Chunk ch = ((Node) section).nt$chunk();
+                addEnt = chunkHasEntities(ch);
+                if (cachedUnloaded && (addEnt || !isUnloadedEmpty(ch))) {
+                    throw new AssertionError("M5 bulk unloadedAt missed loaded chunk at col " + col
+                            + " slot " + slot + " hasEntities=" + addEnt + " chunk=" + ch);
+                }
                 colState[col] = epoch2 | (addEnt ? 1 : 0);
+                if (!addEnt && unloadedKey != 0 && isUnloadedEmpty(ch)) {
+                    unloadedAt[col] = unloadedKey;
+                }
             }
             final boolean addTile = (mask & 16) != 0;
             if (addInfo | addEnt | addTile) {
@@ -534,7 +611,8 @@ public final class M5Queue extends ArrayDeque<Object> {
                 if (addTile) auditTiles.add(info);
             }
         }
-        if (version != Visibility.version() || (trackDirty && SectionSearch.updateVersion() != auditDirtyVer)) return;
+        if (version != Visibility.version() || (trackDirty && SectionSearch.updateVersion() != auditDirtyVer)
+                || (UNLOADED_COL_CACHE && SectionSearch.chunkEpoch() != auditChunkVer)) return;
         compareList("renderInfos", infos, baseInfos, auditInfos);
         compareList("renderInfosEntities", entities, baseEntities, auditEntities);
         compareList("renderInfosTileEntities", tiles, baseTiles, auditTiles);
@@ -561,6 +639,7 @@ public final class M5Queue extends ArrayDeque<Object> {
         this.end = count;
         this.version = version;
         this.auditDirtyVer = auditDirtyVer;
+        this.auditChunkVer = SectionSearch.chunkEpoch();
         this.baseInfos = baseInfos;
         this.baseEntities = baseEntities;
         this.baseTiles = baseTiles;

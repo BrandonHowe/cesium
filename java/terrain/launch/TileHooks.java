@@ -29,6 +29,7 @@ final class TileHooks implements Opcodes {
     private static final String SKULLS = "terrain/vulkan/Skulls";
     private static final String LABELS = "terrain/vulkan/Labels";
     private static final String ITEM_MESHES = "terrain/vulkan/ItemMeshes";
+    private static final String SECTION_SEARCH = "terrain/client/SectionSearch";
     private static final String TILE_CACHE = TILES + "$TileCache";
     private static final String TEX_CACHE = TILES + "$TexCache";
     private static final String SIGN_CACHE = SIGNS + "$SignCache";
@@ -42,6 +43,7 @@ final class TileHooks implements Opcodes {
     private static final String FONT = "net/minecraft/client/gui/FontRenderer";
     private static final String WORLD = "net/minecraft/world/World";
     private static final String WORLD_CLIENT = "net/minecraft/client/multiplayer/WorldClient";
+    private static final String CHUNK_PROVIDER_CLIENT = "net/minecraft/client/multiplayer/ChunkProviderClient";
     private static final String RENDER_GLOBAL = "net/minecraft/client/renderer/RenderGlobal";
     private static final String RENDER_HELPER = "net/minecraft/client/renderer/RenderHelper";
     private static final String TEX_MANAGER = "net/minecraft/client/renderer/texture/TextureManager";
@@ -60,6 +62,7 @@ final class TileHooks implements Opcodes {
             "net.minecraft.client.renderer.RenderHelper",
             "net.minecraft.client.renderer.RenderGlobal",
             "net.minecraft.client.multiplayer.WorldClient",
+            "net.minecraft.client.multiplayer.ChunkProviderClient",
             "net.minecraft.client.renderer.tileentity.TileEntityRendererDispatcher",
             "net.minecraft.client.renderer.tileentity.TileEntitySignRenderer",
             "net.minecraft.client.renderer.tileentity.TileEntitySkullRenderer",
@@ -82,9 +85,11 @@ final class TileHooks implements Opcodes {
             MethodNode m = (MethodNode) o;
             for (AbstractInsnNode n = m.instructions.getFirst(); n != null; n = n.getNext()) {
                 if (n instanceof MethodInsnNode) {
-                    String owner = ((MethodInsnNode) n).owner;
+                    MethodInsnNode call = (MethodInsnNode) n;
+                    String owner = call.owner;
                     if (TILES.equals(owner) || SIGNS.equals(owner) || SKULLS.equals(owner)
-                            || LABELS.equals(owner) || ITEM_MESHES.equals(owner)) return true;
+                            || LABELS.equals(owner) || ITEM_MESHES.equals(owner)
+                            || (SECTION_SEARCH.equals(owner) && "chunkChanged".equals(call.name))) return true;
                 }
             }
         }
@@ -102,6 +107,7 @@ final class TileHooks implements Opcodes {
         boolean noLabels = Boolean.getBoolean("nativeterrain.noLabels");
         boolean noCustomHeadFast = Boolean.getBoolean("nativeterrain.noCustomHeadFast")
                 || Boolean.getBoolean("nativeterrain.noItems");
+        boolean noUnloadedColCache = Boolean.getBoolean("nativeterrain.noUnloadedColCache");
 
         switch (type.name) {
             case TILE_ENTITY:
@@ -118,7 +124,10 @@ final class TileHooks implements Opcodes {
             case RENDER_GLOBAL:
                 return (!noLightCache || !noBoxCache) && patchRenderGlobal(type);
             case WORLD_CLIENT:
-                return (!noLightCache || !noBoxCache) && patchWorldClient(type);
+                return ((!noLightCache || !noBoxCache) || !noUnloadedColCache)
+                        && patchWorldClient(type, !noLightCache || !noBoxCache, !noUnloadedColCache);
+            case CHUNK_PROVIDER_CLIENT:
+                return !noUnloadedColCache && patchChunkProviderClient(type);
             case TE_DISPATCHER:
                 return (!noLightDedupe || !noLightCache || !noBoxCache)
                         && patchDispatcher(type, !noLightDedupe, !noLightCache, !noLightCache || !noBoxCache);
@@ -369,13 +378,27 @@ final class TileHooks implements Opcodes {
         return changed;
     }
 
-    // ---- WorldClient: bump lightEpoch on client chunk load/unload ----
-    private static boolean patchWorldClient(ClassNode type) {
+    // ---- WorldClient: bump lightEpoch and chunkEpoch on client chunk load/unload ----
+    private static boolean patchWorldClient(ClassNode type, boolean lightOrBox, boolean trackChunks) {
         boolean changed = false;
         for (Object o : type.methods) {
             MethodNode m = (MethodNode) o;
             if ("func_73025_a".equals(m.name) && "(IIZ)V".equals(m.desc)) {
-                changed |= insertBeforeExit(m, TILES, "invalidateLight");
+                if (lightOrBox) changed |= insertBeforeExit(m, TILES, "invalidateLight");
+                if (trackChunks) changed |= insertBeforeExit(m, SECTION_SEARCH, "chunkChanged");
+            }
+        }
+        return changed;
+    }
+
+    // ---- ChunkProviderClient: bump chunkEpoch on loadChunk / unloadChunk ----
+    private static boolean patchChunkProviderClient(ClassNode type) {
+        boolean changed = false;
+        for (Object o : type.methods) {
+            MethodNode m = (MethodNode) o;
+            if (("func_73158_c".equals(m.name) && "(II)Lnet/minecraft/world/chunk/Chunk;".equals(m.desc))
+                    || ("func_73234_b".equals(m.name) && "(II)V".equals(m.desc))) {
+                changed |= insertBeforeExit(m, SECTION_SEARCH, "chunkChanged");
             }
         }
         return changed;

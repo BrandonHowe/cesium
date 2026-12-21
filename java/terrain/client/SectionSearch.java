@@ -61,6 +61,7 @@ public final class SectionSearch {
     private final ClassInheritanceMultiMap<?>[] occupants;
     private final long[] emptyAt, cleanAt;
     private static final AtomicLong updateVersion = new AtomicLong(1);
+    private static final AtomicLong chunkEpoch = new AtomicLong(1);
     private static boolean verifiedUpdates;
     private List<?> published;
     private int publishedSize;
@@ -116,6 +117,7 @@ public final class SectionSearch {
     static void moved() {
         SectionSearch search = current;
         if (search != null) search.positioned = false;
+        chunkChanged();
     }
 
     public static void reposition(ViewFrustum view, double x, double z) {
@@ -155,6 +157,12 @@ public final class SectionSearch {
     }
 
     static long updateVersion() { return updateVersion.get(); }
+
+    public static void chunkChanged() {
+        if (chunkEpoch.incrementAndGet() == 0L) chunkEpoch.incrementAndGet();
+    }
+
+    static long chunkEpoch() { return chunkEpoch.get(); }
 
     public static List<?> rebuilds(List<?> source, Set<?> prior) {
         SectionSearch search = lookup(source);
@@ -259,6 +267,7 @@ public final class SectionSearch {
         M5Queue.reset();
         current = null;
         searches = 0;
+        chunkChanged();
     }
 
     // A prior result is reusable only while it is still the exact list we

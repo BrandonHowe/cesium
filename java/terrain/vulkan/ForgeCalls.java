@@ -3,19 +3,24 @@ package terrain.vulkan;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import net.minecraft.client.renderer.block.model.ItemCameraTransforms.TransformType;
+import net.minecraft.client.renderer.entity.RendererLivingEntity;
 import net.minecraft.client.renderer.vertex.VertexFormat;
 import net.minecraft.client.renderer.vertex.VertexFormatElement.EnumUsage;
 import net.minecraft.client.resources.model.IBakedModel;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraftforge.client.ForgeHooksClient;
+import net.minecraftforge.client.event.RenderLivingEvent;
+import net.minecraftforge.common.MinecraftForge;
 
 /**
  * OptiFine reaches Forge's per-object render hooks through reflection, with an
@@ -33,18 +38,23 @@ public final class ForgeCalls {
     private static final int ENTITY_PASS = 0, TILE_PASS = 1, TILE_BOX = 2, TILE_FAST = 3, PRE_DRAW = 4, POST_DRAW = 5,
             ARMOR = 6, ITEM_MODEL = 7, CAMERA_TRANSFORMS = 8;
     private static final MethodType CALL = MethodType.methodType(Object.class, Object.class, Object.class, Object[].class);
-    private static final MethodHandle RESOLVED, FAILED, CALL_BOOLEAN, CALL_OBJECT, CALL_STATIC_OBJECT, CALL_VOID, CALL_STRING,
-            POST;
+    private static final MethodHandle RESOLVED, RESOLVED_CTOR, FAILED, CALL_BOOLEAN, CALL_OBJECT, CALL_STATIC_OBJECT,
+            CALL_VOID, CALL_STRING, POST;
     private static final Method[] EXPECTED = new Method[9], SEEN = new Method[9];
-    private static final MethodHandle[] DIRECT = new MethodHandle[6];
+    private static final Constructor<?>[] EXPECTED_CTORS = new Constructor<?>[4], SEEN_CTORS = new Constructor<?>[4];
+    private static final boolean DIRECT_EVENTS;
     private static final MethodHandle ENTITY_PASS_CALL, TILE_PASS_CALL, TILE_BOX_CALL, TILE_FAST_CALL, PRE_DRAW_CALL,
             POST_DRAW_CALL, ARMOR_CALL, ITEM_MODEL_CALL, CAMERA_TRANSFORMS_CALL;
-    private static long direct, original, skipped, posted;
+    private static long direct, original, skipped, posted, directEvents;
+
+    // Package-private test hooks (null in production).
+    static MethodHandle testCtorResolver;
+    static MethodHandle testPostFallback;
 
     static {
         MethodHandles.Lookup lookup = MethodHandles.lookup();
-        MethodHandle resolved = null, failed = null, callBoolean = null, callObject = null, callStaticObject = null,
-                callVoid = null, post = null, callString = null;
+        MethodHandle resolved = null, resolvedCtor = null, failed = null, callBoolean = null, callObject = null,
+                callStaticObject = null, callVoid = null, post = null, callString = null;
         try {
             ClassLoader loader = ForgeCalls.class.getClassLoader();
             Class<?> reflector = Class.forName("net.optifine.reflect.Reflector", true, loader);
@@ -64,6 +74,12 @@ public final class ForgeCalls {
                     .asFixedArity().asType(MethodType.methodType(boolean.class, Object.class, Object[].class));
             MethodHandle target = lookup.unreflect(method.getMethod("getTargetMethod"))
                     .asType(MethodType.methodType(Method.class, Object.class));
+            try {
+                resolvedCtor = lookup.unreflect(constructor.getMethod("getTargetConstructor"))
+                        .asType(MethodType.methodType(Constructor.class, Object.class));
+            } catch (ReflectiveOperationException | LinkageError | RuntimeException ignored) {
+                resolvedCtor = null;
+            }
             Method handler = reflector.getDeclaredMethod("handleException", Throwable.class, Object.class, method,
                     Object[].class);
             handler.setAccessible(true);
@@ -71,9 +87,10 @@ public final class ForgeCalls {
                     Throwable.class, Object.class, Object.class, Object[].class));
             resolved = target;
         } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
-            resolved = failed = null;
+            resolved = resolvedCtor = failed = null;
         }
         RESOLVED = resolved;
+        RESOLVED_CTOR = resolvedCtor;
         FAILED = failed;
         CALL_BOOLEAN = callBoolean;
         CALL_OBJECT = callObject;
@@ -81,7 +98,15 @@ public final class ForgeCalls {
         CALL_VOID = callVoid;
         CALL_STRING = callString;
         POST = post;
-        boolean enabled = resolved != null && !Boolean.getBoolean("nativeterrain.noDirectCalls");
+        boolean directAllowed = !Boolean.getBoolean("nativeterrain.noDirectCalls");
+        boolean enabled = resolved != null && directAllowed;
+        DIRECT_EVENTS = directAllowed;
+        if (directAllowed) {
+            EXPECTED_CTORS[Events.LIVING_PRE] = findCtor(RenderLivingEvent.Pre.class);
+            EXPECTED_CTORS[Events.LIVING_POST] = findCtor(RenderLivingEvent.Post.class);
+            EXPECTED_CTORS[Events.SPECIALS_PRE] = findCtor(RenderLivingEvent.Specials.Pre.class);
+            EXPECTED_CTORS[Events.SPECIALS_POST] = findCtor(RenderLivingEvent.Specials.Post.class);
+        }
         ENTITY_PASS_CALL = enabled ? find(lookup, ENTITY_PASS, Entity.class, "shouldRenderInPass",
                 MethodType.methodType(boolean.class, Entity.class, int.class), int.class) : null;
         TILE_PASS_CALL = enabled ? find(lookup, TILE_PASS, TileEntity.class, "shouldRenderInPass",
@@ -117,6 +142,32 @@ public final class ForgeCalls {
         } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
             return null;
         }
+    }
+
+    private static Constructor<?> findCtor(Class<?> owner) {
+        try {
+            return owner.getConstructor(EntityLivingBase.class, RendererLivingEntity.class,
+                    double.class, double.class, double.class);
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+            return null;
+        }
+    }
+
+    // OptiFine resolves a constructor on first use and can deactivate it.
+    private static boolean resolvedCtor(int kind, Object constructor) {
+        MethodHandle resolver = testCtorResolver != null ? testCtorResolver : RESOLVED_CTOR;
+        if (resolver == null || constructor == null || EXPECTED_CTORS[kind] == null) return false;
+        Constructor<?> actual;
+        try {
+            actual = (Constructor<?>) resolver.invokeExact(constructor);
+        } catch (Throwable e) {
+            return false;
+        }
+        if (actual == null) return false;
+        if (actual == SEEN_CTORS[kind]) return true;
+        if (!actual.equals(EXPECTED_CTORS[kind])) return false;
+        SEEN_CTORS[kind] = actual;
+        return true;
     }
 
     // OptiFine resolves a method by name on first use and can deactivate it.
@@ -443,18 +494,53 @@ public final class ForgeCalls {
     }
 
     // Posting an event that has no listener on the Forge bus only builds it.
-    // Delegate idle detection to the per-frame Events latch.
+    // Delegate idle detection to the per-frame Events latch, and construct
+    // active RenderLivingEvent subclasses directly to avoid boxing doubles,
+    // Object[] varargs, and reflective Constructor.newInstance calls.
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    private static boolean postDirect(int kind, EntityLivingBase entity, RendererLivingEntity renderer,
+                                      double x, double y, double z) {
+        ++posted;
+        ++directEvents;
+        switch (kind) {
+            case Events.LIVING_PRE:
+                return MinecraftForge.EVENT_BUS.post(new RenderLivingEvent.Pre(entity, renderer, x, y, z));
+            case Events.LIVING_POST:
+                return MinecraftForge.EVENT_BUS.post(new RenderLivingEvent.Post(entity, renderer, x, y, z));
+            case Events.SPECIALS_PRE:
+                return MinecraftForge.EVENT_BUS.post(new RenderLivingEvent.Specials.Pre(entity, renderer, x, y, z));
+            case Events.SPECIALS_POST:
+                return MinecraftForge.EVENT_BUS.post(new RenderLivingEvent.Specials.Post(entity, renderer, x, y, z));
+            default:
+                throw new IllegalArgumentException("Unknown RenderLivingEvent kind " + kind);
+        }
+    }
+
+    private static boolean postReflective(Object constructor, Object[] args) {
+        ++posted;
+        MethodHandle postHandle = testPostFallback != null ? testPostFallback : POST;
+        try {
+            return (boolean) postHandle.invokeExact(constructor, args);
+        } catch (Throwable e) {
+            throw ForgeCalls.<RuntimeException>raise(e);
+        }
+    }
+
     private static boolean post(int kind, Object constructor, Object[] args) {
         if (Events.idle(kind)) {
             ++skipped;
             return false;
         }
-        ++posted;
-        try {
-            return (boolean) POST.invokeExact(constructor, args);
-        } catch (Throwable e) {
-            throw ForgeCalls.<RuntimeException>raise(e);
+        if (DIRECT_EVENTS && args != null && args.length == 5
+                && (args[0] == null || args[0] instanceof EntityLivingBase)
+                && (args[1] == null || args[1] instanceof RendererLivingEntity)
+                && args[2] instanceof Double && args[3] instanceof Double && args[4] instanceof Double
+                && resolvedCtor(kind, constructor)) {
+            return postDirect(kind, (EntityLivingBase) args[0], (RendererLivingEntity<?>) args[1],
+                    ((Double) args[2]).doubleValue(), ((Double) args[3]).doubleValue(),
+                    ((Double) args[4]).doubleValue());
         }
+        return postReflective(constructor, args);
     }
 
     public static boolean livingPre(Object constructor, Object[] args) { return post(Events.LIVING_PRE, constructor, args); }
@@ -468,7 +554,13 @@ public final class ForgeCalls {
             ++skipped;
             return false;
         }
-        return post(kind, constructor, new Object[] {entity, renderer, x, y, z});
+        if (DIRECT_EVENTS
+                && (entity == null || entity instanceof EntityLivingBase)
+                && (renderer == null || renderer instanceof RendererLivingEntity)
+                && resolvedCtor(kind, constructor)) {
+            return postDirect(kind, (EntityLivingBase) entity, (RendererLivingEntity<?>) renderer, x, y, z);
+        }
+        return postReflective(constructor, new Object[] {entity, renderer, x, y, z});
     }
 
     public static boolean livingPre(Object constructor, Object entity, Object renderer, double x, double y, double z) {
@@ -489,11 +581,16 @@ public final class ForgeCalls {
         return post(Events.SPECIALS_POST, constructor, entity, renderer, x, y, z);
     }
 
+    static long directEventsCount() { return directEvents; }
+    static long skippedEventsCount() { return skipped; }
+    static long postedEventsCount() { return posted; }
+
     static void report() {
         if (direct + original + skipped + posted != 0)
             System.out.println("[Native Terrain] direct Forge calls=" + direct + " reflective=" + original
-                    + " idle events=" + skipped + " posted=" + posted);
-        direct = original = skipped = posted = 0;
+                    + " idle events=" + skipped + " posted=" + posted
+                    + (directEvents != 0 ? " (direct=" + directEvents + ")" : ""));
+        direct = original = skipped = posted = directEvents = 0;
     }
 
     private ForgeCalls() {}
