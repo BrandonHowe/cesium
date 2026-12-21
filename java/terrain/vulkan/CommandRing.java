@@ -47,13 +47,14 @@ final class CommandRing {
     static final int SD_LIGHTS      = Shadow.R_LIGHTS;
     static final int SD_FOG         = Shadow.R_FOG;
     static final int SD_VIEWPORT    = Shadow.R_VIEWPORT;
-    static final int SD_PROJECTION  = 1 << 15;
-    static final int SD_TEX_MAT0    = 1 << 16;
-    static final int SD_TEX_MAT1    = 1 << 17;
-    static final int SD_ALL         = (1 << 18) - 1;
+    static final int SD_TEXGEN      = Shadow.R_TEXGEN;
+    static final int SD_PROJECTION  = 1 << 16;
+    static final int SD_TEX_MAT0    = 1 << 17;
+    static final int SD_TEX_MAT1    = 1 << 18;
+    static final int SD_ALL         = (1 << 19) - 1;
 
-    // 4 (header) + 4+16+8+12+4+4+8+8+8+20+4+24+48+36+44+64+64+64 = 444 bytes.
-    static final int MAX_STATE_DELTA_BYTES = 444;
+    // 4 (header) + 4+16+8+12+4+4+8+8+8+20+4+24+48+36+44+68+64+64+64 = 512 bytes.
+    static final int MAX_STATE_DELTA_BYTES = 512;
     private static final int MV_PARENT_BYTES = 68;
     private static final int POSE_BYTES = 32;
     private static final int PLAY_BYTES = 8;
@@ -79,6 +80,7 @@ final class CommandRing {
     private static int pos;
     private static boolean ready;
     private static boolean synced;
+    private static boolean texGenSynced;
     private static int lastMvStamp, lastProjStamp, lastTex0Stamp, lastTex1Stamp;
 
     // Zero-allocation linear-probing open-addressed cache of nameplates whose
@@ -113,6 +115,7 @@ final class CommandRing {
         capacity = CAPACITY;
         pos = 0;
         synced = false;
+        texGenSynced = false;
         lastMvStamp = lastProjStamp = lastTex0Stamp = lastTex1Stamp = 0;
         clearPlates();
         Shadow.markRingAll();
@@ -124,6 +127,7 @@ final class CommandRing {
         if (ready) flush(FLUSH_FRAME);
         ready = false;
         synced = false;
+        texGenSynced = false;
         pos = 0;
         lastMvStamp = lastProjStamp = lastTex0Stamp = lastTex1Stamp = 0;
         clearPlates();
@@ -137,6 +141,7 @@ final class CommandRing {
         capacity = testCapacity;
         pos = 0;
         synced = false;
+        texGenSynced = false;
         lastMvStamp = lastProjStamp = lastTex0Stamp = lastTex1Stamp = 0;
         clearPlates();
         Shadow.markRingAll();
@@ -146,6 +151,7 @@ final class CommandRing {
     static void stopTest() {
         ready = false;
         synced = false;
+        texGenSynced = false;
         pos = 0;
         capacity = CAPACITY;
         sink = NATIVE_SINK;
@@ -180,14 +186,24 @@ final class CommandRing {
         Shadow.ensureCurrent();
         int mask;
         if (!synced) {
-            mask = SD_ALL;
+            boolean wantTexGen = Shadow.hasTexGen();
+            mask = wantTexGen ? SD_ALL : (SD_ALL & ~SD_TEXGEN);
             Shadow.takeRingDirty();
+            texGenSynced = wantTexGen;
             lastProjStamp = Matrices.projectionStamp();
             lastTex0Stamp = Matrices.textureStamp(0);
             lastTex1Stamp = Matrices.textureStamp(1);
             synced = true;
         } else {
             mask = Shadow.takeRingDirty();
+            if ((mask & SD_TEXGEN) != 0) {
+                texGenSynced = false;
+                mask &= ~SD_TEXGEN;
+            }
+            if (!texGenSynced && Shadow.hasTexGen()) {
+                mask |= SD_TEXGEN;
+                texGenSynced = true;
+            }
             int ps = Matrices.projectionStamp();
             if (ps != lastProjStamp) {
                 mask |= SD_PROJECTION;
@@ -308,6 +324,12 @@ final class CommandRing {
             dst.putInt(p + 36, src.getInt(Shadow.POLYGON_OFFSET_FACTOR));
             dst.putInt(p + 40, src.getInt(Shadow.POLYGON_OFFSET_UNITS));
             p += 44;
+        }
+        if ((mask & SD_TEXGEN) != 0) {
+            dst.putInt(p, Shadow.packTexGenModes());
+            p += 4;
+            for (int i = 0; i < 16; ++i) dst.putInt(p + i * 4, src.getInt(Shadow.TEXGEN_PLANE + i * 4));
+            p += 64;
         }
         if ((mask & SD_PROJECTION) != 0) {
             Matrices.writeProjection(dst, p);

@@ -544,7 +544,7 @@ public final class ShadowTest implements Opcodes {
                 {Shadow.TEX_MATRIX0_STAMP, 516}, {Shadow.TEX_MATRIX1_STAMP, 520}, {Shadow.MATRIX_MODE, 524},
                 {Shadow.ACTIVE_TEXTURE, 528}, {Shadow.TEX_ENV_COMBINE_RGB, 532}, {Shadow.SHADE_MODEL, 536},
                 {Shadow.LOGIC_OP, 540}, {Shadow.COLOR_MATERIAL_FACE, 544}, {Shadow.COLOR_MATERIAL_MODE, 548},
-                {Shadow.STATE_BYTES, 552}};
+                {Shadow.TEXGEN_MODE, 552}, {Shadow.TEXGEN_PLANE, 568}, {Shadow.STATE_BYTES, 632}};
         for (int[] offset : offsets) same(offset[1], offset[0], "state block offset");
         int[][] bits = {
                 {Shadow.ENABLE_CULL_FACE, 0}, {Shadow.ENABLE_TEXTURE0, 1}, {Shadow.ENABLE_TEXTURE1, 2},
@@ -559,15 +559,16 @@ public final class ShadowTest implements Opcodes {
         same(2, Shadow.VALID_COLOR, "valid bit");
         same(4, Shadow.VALID_NORMAL, "valid bit");
         same(8, Shadow.VALID_LIGHT_COORD, "valid bit");
+        same(16, Shadow.VALID_TEXGEN, "valid bit");
 
         Shadow.headless();
         ByteBuffer state = block();
         require(state.isDirect() && state.order() == ByteOrder.nativeOrder(), "direct native-order block");
         same(Shadow.STATE_BYTES, state.capacity(), "block size");
         require(state == Shadow.buffer(), "one block for the life of the process");
-        same(0x4e545331, state.getInt(Shadow.MAGIC), "magic");
+        same(0x4e545332, state.getInt(Shadow.MAGIC), "magic");
         same(Shadow.STATE_BYTES, state.getInt(Shadow.SIZE), "recorded size");
-        same(15, state.getInt(Shadow.VALID), "everything valid at the start");
+        same(Shadow.shadowTexGen() ? 31 : 15, state.getInt(Shadow.VALID), "everything valid at the start");
         // OpenGL's initial state.
         same(0, state.getInt(Shadow.ENABLE), "initial enables");
         same(0x0207, state.getInt(Shadow.ALPHA_FUNC), "initial alpha func");
@@ -588,6 +589,86 @@ public final class ShadowTest implements Opcodes {
         floatsAt(Shadow.LIGHT1, "initial light 1", 0, 0, 1, 0);
         same(0x2100, state.getInt(Shadow.TEX_ENV_MODE), "initial env mode");
         same(0x1d01, state.getInt(Shadow.SHADE_MODEL), "initial shade model");
+        intsAt(Shadow.TEXGEN_MODE, "initial texgen modes", 0x2400, 0x2400, 0x2400, 0x2400);
+        floatsAt(Shadow.TEXGEN_PLANE, "initial texgen S plane", 1, 0, 0, 0);
+        floatsAt(Shadow.TEXGEN_PLANE + 16, "initial texgen T plane", 0, 1, 0, 0);
+        floatsAt(Shadow.TEXGEN_PLANE + 32, "initial texgen R plane", 0, 0, 0, 0);
+        floatsAt(Shadow.TEXGEN_PLANE + 48, "initial texgen Q plane", 0, 0, 0, 0);
+    }
+
+    private static void texGen() {
+        Shadow.headless();
+        ByteBuffer state = block();
+
+        // End portal setup: S/T/R OBJECT_LINEAR, Q EYE_LINEAR under translated modelview.
+        Matrices.glLoadIdentity();
+        Matrices.glTranslatef(12.5f, -4.25f, 7.75f);
+        Shadow.glTexGeni(0x2000, 0x2500, 0x2401);
+        Shadow.glTexGeni(0x2001, 0x2500, 0x2401);
+        Shadow.glTexGeni(0x2002, 0x2500, 0x2401);
+        Shadow.glTexGeni(0x2003, 0x2500, 0x2400);
+        Shadow.glTexGen(0x2000, 0x2501, floats(1, 0, 0, 0));
+        Shadow.glTexGen(0x2001, 0x2501, floats(0, 0, 1, 0));
+        Shadow.glTexGen(0x2002, 0x2501, floats(0, 0, 0, 1));
+        Shadow.glTexGen(0x2003, 0x2502, floats(0, 1, 0, 0));
+
+        intsAt(Shadow.TEXGEN_MODE, "end portal texgen modes", 0x2401, 0x2401, 0x2401, 0x2400);
+        same(0x02010101, Shadow.packTexGenModes(), "packed end portal texgen modes");
+        floatsAt(Shadow.TEXGEN_PLANE, "S object plane", 1, 0, 0, 0);
+        floatsAt(Shadow.TEXGEN_PLANE + 16, "T object plane", 0, 0, 1, 0);
+        floatsAt(Shadow.TEXGEN_PLANE + 32, "R object plane", 0, 0, 0, 1);
+        // Under T(12.5, -4.25, 7.75), p_eye = (0,1,0,0) * T^{-1} = (0, 1, 0, +4.25).
+        floatsAt(Shadow.TEXGEN_PLANE + 48, "Q eye plane under translation", 0, 1, 0, 4.25f);
+
+        // General composed modelview (translate + rotate + non-uniform scale):
+        // Verify dot(p_eye, M * v) == dot(p, v) for arbitrary vectors v.
+        Matrices.glLoadIdentity();
+        Matrices.glTranslatef(3.5f, -7.25f, 11.0f);
+        Matrices.glRotatef(37.5f, 1f, -2f, 0.5f);
+        Matrices.glScalef(2.0f, 0.5f, -1.5f);
+        float[] p = {0.75f, -1.25f, 2.5f, -0.5f};
+        Shadow.glTexGen(0x2003, 0x2502, floats(p[0], p[1], p[2], p[3]));
+        float[] mv = modelView();
+        float pe0 = state.getFloat(Shadow.TEXGEN_PLANE + 48);
+        float pe1 = state.getFloat(Shadow.TEXGEN_PLANE + 52);
+        float pe2 = state.getFloat(Shadow.TEXGEN_PLANE + 56);
+        float pe3 = state.getFloat(Shadow.TEXGEN_PLANE + 60);
+        float[][] verts = {{0, 0, 0, 1}, {1, 2, 3, 1}, {-5.5f, 4.25f, -1.75f, 1}, {10, -20, 30, 1}};
+        for (float[] v : verts) {
+            double vx = mv[0] * v[0] + mv[4] * v[1] + mv[8] * v[2] + mv[12] * v[3];
+            double vy = mv[1] * v[0] + mv[5] * v[1] + mv[9] * v[2] + mv[13] * v[3];
+            double vz = mv[2] * v[0] + mv[6] * v[1] + mv[10] * v[2] + mv[14] * v[3];
+            double vw = mv[3] * v[0] + mv[7] * v[1] + mv[11] * v[2] + mv[15] * v[3];
+            double lhs = pe0 * vx + pe1 * vy + pe2 * vz + pe3 * vw;
+            double rhs = p[0] * v[0] + p[1] * v[1] + p[2] * v[2] + p[3] * v[3];
+            near(rhs, (float) lhs, "dot(p_eye, M*v) == dot(p, v)");
+        }
+
+        // Switching mode swaps active plane in block without losing the other plane.
+        Shadow.glTexGen(0x2003, 0x2501, floats(4, 5, 6, 7));
+        floatsAt(Shadow.TEXGEN_PLANE + 48, "Q still eye plane while mode=EYE_LINEAR", pe0, pe1, pe2, pe3);
+        Shadow.glTexGeni(0x2003, 0x2500, 0x2401);
+        floatsAt(Shadow.TEXGEN_PLANE + 48, "Q switched to object plane", 4, 5, 6, 7);
+        Shadow.glTexGeni(0x2003, 0x2500, 0x2400);
+        floatsAt(Shadow.TEXGEN_PLANE + 48, "Q restored eye plane", pe0, pe1, pe2, pe3);
+
+        // GL_LIGHTING_BIT push/pop must NOT clobber texgen state.
+        Shadow.glPushAttrib(0x40);
+        Shadow.glTexGeni(0x2000, 0x2500, 0x2400);
+        Shadow.glPopAttrib();
+        same(0x2400, state.getInt(Shadow.TEXGEN_MODE), "LIGHTING_BIT pop preserves texgen mode");
+
+        // GL_TEXTURE_BIT push/pop saves and restores texgen modes and planes.
+        Shadow.glTexGeni(0x2000, 0x2500, 0x2401);
+        Shadow.glTexGen(0x2000, 0x2501, floats(1, 2, 3, 4));
+        Shadow.glPushAttrib(0x40000);
+        Shadow.glTexGeni(0x2000, 0x2500, 0x2400);
+        Shadow.glTexGen(0x2000, 0x2501, floats(9, 9, 9, 9));
+        Shadow.glTexGen(0x2003, 0x2502, floats(0, 0, 0, 1));
+        Shadow.glPopAttrib();
+        same(0x2401, state.getInt(Shadow.TEXGEN_MODE), "TEXTURE_BIT restores S mode");
+        floatsAt(Shadow.TEXGEN_PLANE, "TEXTURE_BIT restores S object plane", 1, 2, 3, 4);
+        floatsAt(Shadow.TEXGEN_PLANE + 48, "TEXTURE_BIT restores Q eye plane", pe0, pe1, pe2, pe3);
     }
 
     private static void packing() {
@@ -703,14 +784,15 @@ public final class ShadowTest implements Opcodes {
         floatsAt(Shadow.LIGHT_TEX_COORD, "unit 0 coordinate", 15, 208);
 
         // A draw from arrays leaves the current attributes to OpenGL until they are set again.
-        same(15, state.getInt(Shadow.VALID), "valid before a draw");
+        int baseValid = Shadow.VALID_LIVE | (Shadow.shadowTexGen() ? Shadow.VALID_TEXGEN : 0);
+        same(baseValid | 14, state.getInt(Shadow.VALID), "valid before a draw");
         Shadow.drew();
-        same(Shadow.VALID_LIVE, state.getInt(Shadow.VALID), "valid after a draw");
+        same(baseValid, state.getInt(Shadow.VALID), "valid after a draw");
         Shadow.glColor4f(1, 1, 1, 1);
-        same(Shadow.VALID_LIVE | Shadow.VALID_COLOR, state.getInt(Shadow.VALID), "color set again");
+        same(baseValid | Shadow.VALID_COLOR, state.getInt(Shadow.VALID), "color set again");
         Shadow.glNormal3f(0, 1, 0);
         Shadow.glMultiTexCoord2f(TEXTURE1, 0, 240);
-        same(15, state.getInt(Shadow.VALID), "everything set again");
+        same(baseValid | 14, state.getInt(Shadow.VALID), "everything set again");
 
         Shadow.glFogi(0x0b65, 0x2601);
         same(0x2601, state.getInt(Shadow.FOG_MODE), "fog mode");
@@ -1038,9 +1120,10 @@ public final class ShadowTest implements Opcodes {
         Shadow.drew();
         Shadow.glPushAttrib(0x1);
         Shadow.glColor4f(0, 1, 0, 1);
-        same(Shadow.VALID_LIVE | Shadow.VALID_COLOR, state.getInt(Shadow.VALID), "color known inside the push");
+        int baseValid = Shadow.VALID_LIVE | (Shadow.shadowTexGen() ? Shadow.VALID_TEXGEN : 0);
+        same(baseValid | Shadow.VALID_COLOR, state.getInt(Shadow.VALID), "color known inside the push");
         Shadow.glPopAttrib();
-        same(Shadow.VALID_LIVE, state.getInt(Shadow.VALID), "unknown again after the pop");
+        same(baseValid, state.getInt(Shadow.VALID), "unknown again after the pop");
         Shadow.glColor4f(1, 1, 1, 1);
         Shadow.glNormal3f(0, 0, 1);
         Shadow.glMultiTexCoord2f(TEXTURE1, 0, 0);
@@ -1315,6 +1398,8 @@ public final class ShadowTest implements Opcodes {
         require(ShadowHooks.mirror(GL11, "glPushMatrix", "()V").equals(MATRICES)
                 && ShadowHooks.mirror("org/lwjgl/util/glu/Project", "gluPerspective", "(FFFF)V").equals(MATRICES)
                 && ShadowHooks.mirror(GL11, "glEnable", "(I)V").equals(SHADOW)
+                && ShadowHooks.mirror(GL11, "glTexGeni", "(III)V").equals(SHADOW)
+                && ShadowHooks.mirror(GL11, "glTexGen", "(IILjava/nio/FloatBuffer;)V").equals(SHADOW)
                 && ShadowHooks.mirror("org/lwjgl/opengl/EXTBlendFuncSeparate", "glBlendFuncSeparateEXT", "(IIII)V")
                         .equals(SHADOW), "mirror targets");
         require(ShadowHooks.mirror(GL11, "gluPerspective", "(FFFF)V") == null
@@ -1520,6 +1605,7 @@ public final class ShadowTest implements Opcodes {
     public static void main(String[] args) throws Exception {
         if (!Boolean.getBoolean("nativeterrain.vulkan")) throw new AssertionError("Run with -Dnativeterrain.vulkan=true");
         layout();
+        texGen();
         matrixMath();
         stacks();
         replay();

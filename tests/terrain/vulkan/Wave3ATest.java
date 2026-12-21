@@ -24,6 +24,7 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.tileentity.TileEntityChest;
 import net.minecraft.tileentity.TileEntityEndPortal;
+import net.minecraft.tileentity.TileEntityPiston;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.util.BlockPos;
 import net.minecraft.util.ClassInheritanceMultiMap;
@@ -225,12 +226,14 @@ public final class Wave3ATest {
             if (!outSurv.equals(Collections.<Object>singletonList(outsideProtected)))
                 throw new AssertionError("Expected only protected entity to survive SEC_OUTSIDE: " + outSurv);
 
-            // Tile SEC_OUTSIDE test: chest dropped, end portal protected!
+            // Tile SEC_OUTSIDE test: chest and end portal dropped, piston protected!
             TileEntityChest farChest = new TileEntityChest();
             farChest.func_174878_a(new BlockPos(164, 65, 4));
             TileEntityEndPortal farPortal = new TileEntityEndPortal();
             farPortal.func_174878_a(new BlockPos(165, 65, 4));
-            List<TileEntity> farTiles = Arrays.<TileEntity>asList(farChest, farPortal);
+            TileEntityPiston farPiston = new TileEntityPiston();
+            farPiston.func_174878_a(new BlockPos(166, 65, 4));
+            List<TileEntity> farTiles = Arrays.<TileEntity>asList(farChest, farPortal, farPiston);
             Field compF = StubRenderChunk.class.getDeclaredField("compiled");
             compF.setAccessible(true);
             compF.set(farRc, new StubCompiled(farTiles));
@@ -242,10 +245,10 @@ public final class Wave3ATest {
             Iterator<?> tit = EntityCull.tileIterator(farTiles);
             List<Object> tSurv = new ArrayList<>();
             while (tit.hasNext()) tSurv.add(tit.next());
-            if (!tSurv.equals(Collections.<Object>singletonList(farPortal)))
-                throw new AssertionError("Expected end portal to survive and chest to drop in SEC_OUTSIDE: " + tSurv);
-            if (EntityCull.sectionOutsideDroppedCount() != 2)
-                throw new AssertionError("Expected 2 outside fast-drops, got " + EntityCull.sectionOutsideDroppedCount());
+            if (!tSurv.equals(Collections.<Object>singletonList(farPiston)))
+                throw new AssertionError("Expected piston to survive and chest+portal to drop in SEC_OUTSIDE: " + tSurv);
+            if (EntityCull.sectionOutsideDroppedCount() != 3)
+                throw new AssertionError("Expected 3 outside fast-drops, got " + EntityCull.sectionOutsideDroppedCount());
             EntityCull.finish();
             EntityCull.report();
         } finally {

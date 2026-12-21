@@ -536,7 +536,8 @@ public final class EntityCull {
     private static boolean isBoundedStockTile(Class<?> cls) {
         return cls == TileEntitySign.class || cls == TileEntityBanner.class
                 || cls == TileEntitySkull.class || cls == TileEntityEnchantmentTable.class
-                || cls == TileEntityChest.class || cls == TileEntityEnderChest.class;
+                || cls == TileEntityChest.class || cls == TileEntityEnderChest.class
+                || cls == TileEntityEndPortal.class;
     }
 
     private static void runNativeCull(int count, float[] viewProj16) {
@@ -1231,7 +1232,7 @@ public final class EntityCull {
     private static int stageTile(TileEntity te, Class<?> cls, BlockPos cachedPos,
                                  double camX, double camY, double camZ,
                                  int boxIndex, boolean auditing, boolean ignoreFrustum) {
-        if (cls == TileEntityBeacon.class || cls == TileEntityEndPortal.class || cls == TileEntityPiston.class) {
+        if (cls == TileEntityBeacon.class || cls == TileEntityPiston.class) {
             return -1;
         }
         double minX, minY, minZ, maxX, maxY, maxZ;
@@ -1275,6 +1276,12 @@ public final class EntityCull {
             double x = p.func_177958_n(), y = p.func_177956_o(), z = p.func_177952_p();
             minX = x - 0.1D; minY = y - 0.1D; minZ = z - 0.1D;
             maxX = x + 1.1D; maxY = y + 1.5D; maxZ = z + 1.1D;
+        } else if (cls == TileEntityEndPortal.class) {
+            BlockPos p = cachedPos != null ? cachedPos : te.func_174877_v();
+            if (p == null) return -1;
+            double x = p.func_177958_n(), y = p.func_177956_o(), z = p.func_177952_p();
+            minX = x;        minY = y;        minZ = z;
+            maxX = x + 1.0D; maxY = y + 1.0D; maxZ = z + 1.0D;
         } else {
             AxisAlignedBB bb = tileRenderBoxOf(te);
             if (bb == null || bb == INFINITE_AABB) return -1;

@@ -39,6 +39,21 @@ uint8_t computeCullMode(int32_t cullMode, int32_t frontFace) {
 }
 
 constexpr uint32_t ASYNC_POSE_CHUNK = 256;
+
+void applyRingTexGen(Uniform &u, const ring::RingState &rs) noexcept {
+    u.flags[0] &= ~128;
+    u.flags[3] = 0;
+    const int32_t en = rs.enable;
+    if (!(en & shadow::ENABLE_TEX_GEN)) return;
+    for (int i = 0; i < 4; ++i) {
+        if (!(en & (shadow::ENABLE_TEX_GEN_S << i))) continue;
+        uint32_t m = (rs.texGenModes >> (i * 8)) & 0xFFu;
+        if (m != 1u && m != 2u) continue;
+        for (int j = 0; j < 4; ++j) u.texgen[i][j] = rs.texGenPlanes[i][j];
+        u.flags[0] |= 128;
+        u.flags[3] |= (m == 2u ? 17 : 1) << i;
+    }
+}
 } // namespace
 
 void Renderer::initRing(const uint8_t *buf, size_t capacity, bool allowAsyncPose) {
@@ -129,6 +144,7 @@ void Renderer::rebuildCachedFromRing() {
     std::memcpy(cachedData.tex, rs.texMatrix0, sizeof(cachedData.tex));
     texMatrixIdentity = isIdentityMat4(cachedData.tex);
     std::memcpy(cachedData.lightMatrix, rs.texMatrix1, sizeof(cachedData.lightMatrix));
+    applyRingTexGen(cachedData, rs);
 
     cachedData.constantLight[0] = rs.lightTexCoord[0];
     cachedData.constantLight[1] = rs.lightTexCoord[1];
@@ -172,7 +188,7 @@ void Renderer::applyRingStateDelta(uint32_t mask, const uint8_t *&ptr, const uin
 
     const auto &rs = ringState;
     const int32_t en = rs.enable;
-    bool refreshTex0 = false, refreshTex1 = false, refreshLights = false, refreshBlend = false;
+    bool refreshTex0 = false, refreshTex1 = false, refreshLights = false, refreshBlend = false, refreshTexGen = false;
 
     if (mask & ring::SD_ENABLE) {
         const int32_t diff = en ^ oldEn;
@@ -219,6 +235,7 @@ void Renderer::applyRingStateDelta(uint32_t mask, const uint8_t *&ptr, const uin
         }
         if (diff & shadow::ENABLE_TEXTURE0) refreshTex0 = true;
         if (diff & shadow::ENABLE_TEXTURE1) refreshTex1 = true;
+        if (diff & shadow::ENABLE_TEX_GEN) refreshTexGen = true;
     }
 
     if (mask & ring::SD_COLOR) {
@@ -319,6 +336,11 @@ void Renderer::applyRingStateDelta(uint32_t mask, const uint8_t *&ptr, const uin
     if (mask & ring::SD_VIEWPORT) {
         dynamicReady = false;
         ringBatchValid = false;
+    }
+    if (mask & ring::SD_TEXGEN) refreshTexGen = true;
+    if (refreshTexGen) {
+        applyRingTexGen(cachedData, rs);
+        ringBatchValid = ringTemplateValid = false;
     }
     if (mask & ring::SD_PROJECTION) {
         std::memcpy(cachedData.projection, rs.projection, sizeof(cachedData.projection));

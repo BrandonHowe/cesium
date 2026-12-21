@@ -74,7 +74,9 @@ import org.lwjgl.opengl.GLContext;
  * 540 LOGIC_OP              int       GL_LOGIC_OP_MODE
  * 544 COLOR_MATERIAL_FACE   int
  * 548 COLOR_MATERIAL_MODE   int
- * 552 STATE_BYTES
+ * 552 TEXGEN_MODE           int[4]    GL_TEXTURE_GEN_MODE of S, T, R, Q on unit 0
+ * 568 TEXGEN_PLANE          float[16] active plane (4x4) of S, T, R, Q on unit 0
+ * 632 STATE_BYTES
  * </pre>
  *
  * Fields up to SCISSOR and from TEX_ENV_COMBINE_RGB on are written by the
@@ -98,10 +100,12 @@ public final class Shadow {
             MODEL_VIEW = 252, PROJECTION = 316, TEX_MATRIX0 = 380, TEX_MATRIX1 = 444,
             MODEL_VIEW_STAMP = 508, PROJECTION_STAMP = 512, TEX_MATRIX0_STAMP = 516, TEX_MATRIX1_STAMP = 520,
             MATRIX_MODE = 524, ACTIVE_TEXTURE = 528, TEX_ENV_COMBINE_RGB = 532, SHADE_MODEL = 536,
-            LOGIC_OP = 540, COLOR_MATERIAL_FACE = 544, COLOR_MATERIAL_MODE = 548, STATE_BYTES = 552;
-    public static final int LAYOUT = 0x4e545331;
+            LOGIC_OP = 540, COLOR_MATERIAL_FACE = 544, COLOR_MATERIAL_MODE = 548,
+            TEXGEN_MODE = 552, TEXGEN_PLANE = 568, STATE_BYTES = 632;
+    public static final int LAYOUT = 0x4e545332;
 
-    public static final int VALID_LIVE = 1, VALID_COLOR = 2, VALID_NORMAL = 4, VALID_LIGHT_COORD = 8;
+    public static final int VALID_LIVE = 1, VALID_COLOR = 2, VALID_NORMAL = 4, VALID_LIGHT_COORD = 8,
+            VALID_TEXGEN = 16;
     private static final int VALID_CURRENT = VALID_COLOR | VALID_NORMAL | VALID_LIGHT_COORD;
 
     public static final int ENABLE_CULL_FACE = 1, ENABLE_TEXTURE0 = 1 << 1, ENABLE_TEXTURE1 = 1 << 2,
@@ -120,6 +124,7 @@ public final class Shadow {
     private static final boolean SKIP_GL = Boolean.parseBoolean(System.getProperty("nativeterrain.skipGL", "true"));
     private static final boolean VERIFY_ALWAYS = Boolean.getBoolean("nativeterrain.shadowVerify");
     private static final boolean SAMPLER_DEDUPE = !Boolean.getBoolean("nativeterrain.noSamplerDedupe");
+    private static final boolean SHADOW_TEXGEN = !Boolean.getBoolean("nativeterrain.noShadowTexGen");
 
     private static final ByteBuffer state = ByteBuffer.allocateDirect(STATE_BYTES).order(ByteOrder.nativeOrder());
 
@@ -143,6 +148,11 @@ public final class Shadow {
     private static final int[] bound = new int[Matrices.UNITS], glBound = new int[Matrices.UNITS];
     /** Eye-space position and diffuse color of GL_LIGHT0 and GL_LIGHT1, as OpenGL stores them. */
     private static final float[] lightEye = new float[8], lightDiffuse = new float[8];
+    /** Texture coordinate generation state of unit 0 (S, T, R, Q). */
+    private static final int[] texGenMode = new int[4];
+    private static final float[] texGenObjPlane = new float[16], texGenEyePlane = new float[16];
+    private static final float[] texGenMv = new float[16];
+    private static final double[] texGenInv = new double[16];
     private static boolean fogDistance = true;
     private static int fogDistanceMode = 0x855c;
     private static int maxViewportWidth = Integer.MAX_VALUE, maxViewportHeight = Integer.MAX_VALUE;
@@ -150,14 +160,15 @@ public final class Shadow {
     // Groups whose OpenGL copy is stale while calls are skipped.
     private static final int D_ALPHA = 1, D_DEPTH = 2, D_CULL = 4, D_COLOR_MASK = 8, D_BLEND = 16,
             D_POLYGON_OFFSET = 32, D_LINE = 64, D_COLOR = 128, D_NORMAL = 256, D_LIGHT_COORD = 512, D_FOG = 1024,
-            D_LIGHTS = 2048, D_TEX_ENV = 4096, D_VIEWPORT = 8192, D_SCISSOR = 16384, D_MISC = 32768, D_ALL = 65535;
+            D_LIGHTS = 2048, D_TEX_ENV = 4096, D_VIEWPORT = 8192, D_SCISSOR = 16384, D_MISC = 32768,
+            D_TEXGEN = 65536, D_ALL = 131071;
     private static int glDirty;
 
     // Fine-grained dirty bits consumed by CommandRing (independent of skip/glDirty).
     static final int R_ENABLE = 1 << 0, R_COLOR = 1 << 1, R_LIGHT_COORD = 1 << 2, R_NORMAL = 1 << 3,
             R_TEX0 = 1 << 4, R_TEX1 = 1 << 5, R_ALPHA = 1 << 6, R_DEPTH = 1 << 7, R_CULL = 1 << 8,
             R_BLEND = 1 << 9, R_COLOR_MASK = 1 << 10, R_TEX_ENV = 1 << 11, R_LIGHTS = 1 << 12,
-            R_FOG = 1 << 13, R_VIEWPORT = 1 << 14, R_ALL = (1 << 15) - 1;
+            R_FOG = 1 << 13, R_VIEWPORT = 1 << 14, R_TEXGEN = 1 << 15, R_ALL = (1 << 16) - 1;
     private static int ringDirty = R_ALL;
 
     static int takeRingDirty() { int d = ringDirty; ringDirty = 0; return d; }
@@ -165,6 +176,17 @@ public final class Shadow {
     static int enableBits() { return enable; }
     static int boundTex(int unit) { return bound[unit]; }
     static void ensureCurrent() { if ((valid & VALID_CURRENT) != VALID_CURRENT) pullCurrent(); }
+    static float lightTexCoordS() { ensureCurrent(); return state.getFloat(LIGHT_TEX_COORD); }
+    static float lightTexCoordT() { ensureCurrent(); return state.getFloat(LIGHT_TEX_COORD + 4); }
+    static int packTexGenModes() {
+        int packed = 0;
+        for (int i = 0; i < 4; ++i) {
+            int m = texGenMode[i];
+            int code = m == 0x2401 ? 1 : m == 0x2400 ? 2 : 0;
+            packed |= code << (i * 8);
+        }
+        return packed;
+    }
 
     private static long verifies, mismatches, servedReads, filterDedupes, filterChecks, samplerDedupes, samplerChecks,
             pulls, syncs;
@@ -208,8 +230,14 @@ public final class Shadow {
         lightDiffuse[7] = 1;
         storeLight(0);
         storeLight(1);
+        java.util.Arrays.fill(texGenMode, 0x2400);
+        java.util.Arrays.fill(texGenObjPlane, 0);
+        java.util.Arrays.fill(texGenEyePlane, 0);
+        texGenObjPlane[0] = texGenObjPlane[5] = 1;
+        texGenEyePlane[0] = texGenEyePlane[5] = 1;
+        for (int i = 0; i < 4; ++i) storeTexGen(i);
         enable = glEnable = 0;
-        valid = VALID_CURRENT;
+        valid = VALID_CURRENT | (SHADOW_TEXGEN ? VALID_TEXGEN : 0);
         state.putInt(VALID, valid);
         bound[0] = bound[1] = glBound[0] = glBound[1] = 0;
         fogDistanceMode = 0x855c;
@@ -254,6 +282,7 @@ public final class Shadow {
     public static boolean skipping() { return skip; }
     static boolean verifying() { return verify; }
     static boolean hasTexGen() { return (enable & ENABLE_TEX_GEN) != 0; }
+    static boolean shadowTexGen() { return SHADOW_TEXGEN; }
 
     /** The renderer took over this thread's context. Read everything once. */
     static void start(boolean audit) {
@@ -969,6 +998,170 @@ public final class Shadow {
         else GL11.glTexEnv(target, name, values);
     }
 
+    private static boolean validTexGenMode(int coordIdx, int mode) {
+        if (mode == 0x2400 || mode == 0x2401) return true; // GL_EYE_LINEAR, GL_OBJECT_LINEAR
+        if (mode == 0x2402) return coordIdx <= 1; // GL_SPHERE_MAP (S, T)
+        return (mode == 0x8511 || mode == 0x8512) && coordIdx <= 2; // GL_NORMAL_MAP, GL_REFLECTION_MAP (S, T, R)
+    }
+
+    private static void storeTexGen(int c) {
+        int mode = texGenMode[c];
+        state.putInt(TEXGEN_MODE + c * 4, mode);
+        float[] src = mode == 0x2401 ? texGenObjPlane : texGenEyePlane;
+        int at = TEXGEN_PLANE + c * 16, off = c * 4;
+        for (int j = 0; j < 4; ++j) state.putFloat(at + j * 4, src[off + j]);
+        ringDirty |= R_TEXGEN;
+    }
+
+    /** Invert a column-major 4x4 matrix in double precision. Returns false if singular. */
+    static boolean invert4x4(float[] src, double[] inv) {
+        double m0 = src[0],  m1 = src[1],  m2 = src[2],  m3 = src[3];
+        double m4 = src[4],  m5 = src[5],  m6 = src[6],  m7 = src[7];
+        double m8 = src[8],  m9 = src[9],  m10 = src[10], m11 = src[11];
+        double m12 = src[12], m13 = src[13], m14 = src[14], m15 = src[15];
+
+        inv[0] = m5 * m10 * m15 - m5 * m11 * m14 - m9 * m6 * m15
+                + m9 * m7 * m14 + m13 * m6 * m11 - m13 * m7 * m10;
+        inv[4] = -m4 * m10 * m15 + m4 * m11 * m14 + m8 * m6 * m15
+                - m8 * m7 * m14 - m12 * m6 * m11 + m12 * m7 * m10;
+        inv[8] = m4 * m9 * m15 - m4 * m11 * m13 - m8 * m5 * m15
+                + m8 * m7 * m13 + m12 * m5 * m11 - m12 * m7 * m9;
+        inv[12] = -m4 * m9 * m14 + m4 * m10 * m13 + m8 * m5 * m14
+                - m8 * m6 * m13 - m12 * m5 * m10 + m12 * m6 * m9;
+
+        inv[1] = -m1 * m10 * m15 + m1 * m11 * m14 + m9 * m2 * m15
+                - m9 * m3 * m14 - m13 * m2 * m11 + m13 * m3 * m10;
+        inv[5] = m0 * m10 * m15 - m0 * m11 * m14 - m8 * m2 * m15
+                + m8 * m3 * m14 + m12 * m2 * m11 - m12 * m3 * m10;
+        inv[9] = -m0 * m9 * m15 + m0 * m11 * m13 + m8 * m1 * m15
+                - m8 * m3 * m13 - m12 * m1 * m11 + m12 * m3 * m9;
+        inv[13] = m0 * m9 * m14 - m0 * m10 * m13 - m8 * m1 * m14
+                + m8 * m2 * m13 + m12 * m1 * m10 - m12 * m2 * m9;
+
+        inv[2] = m1 * m6 * m15 - m1 * m7 * m14 - m5 * m2 * m15
+                + m5 * m3 * m14 + m13 * m2 * m7 - m13 * m3 * m6;
+        inv[6] = -m0 * m6 * m15 + m0 * m7 * m14 + m4 * m2 * m15
+                - m4 * m3 * m14 - m12 * m2 * m7 + m12 * m3 * m6;
+        inv[10] = m0 * m5 * m15 - m0 * m7 * m13 - m4 * m1 * m15
+                + m4 * m3 * m13 + m12 * m1 * m7 - m12 * m3 * m5;
+        inv[14] = -m0 * m5 * m14 + m0 * m6 * m13 + m4 * m1 * m14
+                - m4 * m2 * m13 - m12 * m1 * m6 + m12 * m2 * m5;
+
+        inv[3] = -m1 * m6 * m11 + m1 * m7 * m10 + m5 * m2 * m11
+                - m5 * m3 * m10 - m9 * m2 * m7 + m9 * m3 * m6;
+        inv[7] = m0 * m6 * m11 - m0 * m7 * m10 - m4 * m2 * m11
+                + m4 * m3 * m10 + m8 * m2 * m7 - m8 * m3 * m6;
+        inv[11] = -m0 * m5 * m11 + m0 * m7 * m9 + m4 * m1 * m11
+                - m4 * m3 * m9 - m8 * m1 * m7 + m8 * m3 * m5;
+        inv[15] = m0 * m5 * m10 - m0 * m6 * m9 - m4 * m1 * m10
+                + m4 * m2 * m9 + m8 * m1 * m6 - m8 * m2 * m5;
+
+        double det = m0 * inv[0] + m1 * inv[4] + m2 * inv[8] + m3 * inv[12];
+        if (!Double.isFinite(det) || Math.abs(det) <= 1e-30) return false;
+        double scale = 1.0 / det;
+        for (int i = 0; i < 16; ++i) inv[i] *= scale;
+        return true;
+    }
+
+    /** Transform a GL_EYE_PLANE row vector p by M^{-1}: p_eye = p * M^{-1}. */
+    private static boolean transformEyePlane(float[] mv, float p0, float p1, float p2, float p3,
+                                             float[] out, int outOff) {
+        if (!invert4x4(mv, texGenInv)) return false;
+        double[] inv = texGenInv;
+        out[outOff]     = (float) (p0 * inv[0]  + p1 * inv[1]  + p2 * inv[2]  + p3 * inv[3]);
+        out[outOff + 1] = (float) (p0 * inv[4]  + p1 * inv[5]  + p2 * inv[6]  + p3 * inv[7]);
+        out[outOff + 2] = (float) (p0 * inv[8]  + p1 * inv[9]  + p2 * inv[10] + p3 * inv[11]);
+        out[outOff + 3] = (float) (p0 * inv[12] + p1 * inv[13] + p2 * inv[14] + p3 * inv[15]);
+        return true;
+    }
+
+    public static void glTexGeni(int coord, int pname, int param) {
+        if (off()) {
+            GL11.glTexGeni(coord, pname, param);
+            return;
+        }
+        int c = coord - 0x2000;
+        if (!SHADOW_TEXGEN || Matrices.unit != 0 || c < 0 || c > 3 || pname != 0x2500) {
+            if (owned()) GL11.glTexGeni(coord, pname, param);
+            return;
+        }
+        if (!validTexGenMode(c, param)) {
+            if (!skip && !headless) GL11.glTexGeni(coord, pname, param);
+            return;
+        }
+        if (texGenMode[c] != param) {
+            texGenMode[c] = param;
+            storeTexGen(c);
+        }
+        if (skip) glDirty |= D_TEXGEN;
+        else if (!headless) GL11.glTexGeni(coord, pname, param);
+    }
+
+    public static void glTexGen(int coord, int pname, FloatBuffer params) {
+        if (off()) {
+            GL11.glTexGen(coord, pname, params);
+            return;
+        }
+        int c = coord - 0x2000;
+        if (!SHADOW_TEXGEN || Matrices.unit != 0 || c < 0 || c > 3 || params == null) {
+            if (owned()) {
+                if (skip && pname == 0x2502) Matrices.syncToGL();
+                GL11.glTexGen(coord, pname, params);
+            }
+            return;
+        }
+        int at = params.position();
+        if (pname == 0x2500) {
+            if (params.remaining() < 1) {
+                if (owned()) GL11.glTexGen(coord, pname, params);
+                return;
+            }
+            int mode = (int) params.get(at);
+            if (validTexGenMode(c, mode)) {
+                if (texGenMode[c] != mode) {
+                    texGenMode[c] = mode;
+                    storeTexGen(c);
+                }
+                if (skip) glDirty |= D_TEXGEN;
+                else if (!headless) GL11.glTexGen(coord, pname, params);
+            } else if (!skip && !headless) {
+                GL11.glTexGen(coord, pname, params);
+            }
+            return;
+        }
+        if ((pname != 0x2501 && pname != 0x2502) || params.remaining() < 4) {
+            if (owned()) GL11.glTexGen(coord, pname, params);
+            return;
+        }
+        float p0 = params.get(at), p1 = params.get(at + 1), p2 = params.get(at + 2), p3 = params.get(at + 3);
+        if (pname == 0x2501) {
+            int off = c * 4;
+            texGenObjPlane[off] = p0;
+            texGenObjPlane[off + 1] = p1;
+            texGenObjPlane[off + 2] = p2;
+            texGenObjPlane[off + 3] = p3;
+            if (texGenMode[c] == 0x2401) storeTexGen(c);
+            if (skip) glDirty |= D_TEXGEN;
+            else if (!headless) GL11.glTexGen(coord, pname, params);
+            return;
+        }
+        Matrices.modelView(texGenMv);
+        if (!transformEyePlane(texGenMv, p0, p1, p2, p3, texGenEyePlane, c * 4)) {
+            if (!headless) {
+                if (skip) syncToGL();
+                GL11.glTexGen(coord, pname, params);
+                floats.clear();
+                GL11.glGetTexGen(coord, 0x2502, floats);
+                floats.get(texGenEyePlane, c * 4, 4);
+                if (texGenMode[c] == 0x2400) storeTexGen(c);
+            }
+            return;
+        }
+        if (texGenMode[c] == 0x2400) storeTexGen(c);
+        if (skip) glDirty |= D_TEXGEN;
+        else if (!headless) GL11.glTexGen(coord, pname, params);
+    }
+
     public static void glBindTexture(int target, int id) {
         lastTexParamNoOp = false;
         if (off()) {
@@ -1197,17 +1390,22 @@ public final class Shadow {
     private static final int UNSUPPORTED_BITS = 0x4 | 0x8 | 0x80 | 0x80000;
     private static final int FALLBACK = -1;
     private static final int ATTRIB_FLOATS = 16;
+    private static final int ATTRIB_TEXGEN_FLOATS = 32;
     private static int attribLimit = 16, attribDepth;
     private static int[] attribMask = new int[16], attribInts = new int[16 * 8];
+    private static int[] attribTexGenModes = new int[16 * 4];
     private static byte[] attribState = new byte[16 * STATE_BYTES];
     private static float[] attribLights = new float[16 * ATTRIB_FLOATS];
+    private static float[] attribTexGenPlanes = new float[16 * ATTRIB_TEXGEN_FLOATS];
 
     private static void attribCapacity(int levels) {
         if (attribMask.length >= levels) return;
         attribMask = java.util.Arrays.copyOf(attribMask, levels);
         attribInts = java.util.Arrays.copyOf(attribInts, levels * 8);
+        attribTexGenModes = java.util.Arrays.copyOf(attribTexGenModes, levels * 4);
         attribState = java.util.Arrays.copyOf(attribState, levels * STATE_BYTES);
         attribLights = java.util.Arrays.copyOf(attribLights, levels * ATTRIB_FLOATS);
+        attribTexGenPlanes = java.util.Arrays.copyOf(attribTexGenPlanes, levels * ATTRIB_TEXGEN_FLOATS);
     }
 
     public static void glPushAttrib(int mask) {
@@ -1226,6 +1424,9 @@ public final class Shadow {
         for (int i = 0; i < STATE_BYTES; ++i) attribState[level * STATE_BYTES + i] = state.get(i);
         System.arraycopy(lightEye, 0, attribLights, level * ATTRIB_FLOATS, 8);
         System.arraycopy(lightDiffuse, 0, attribLights, level * ATTRIB_FLOATS + 8, 8);
+        System.arraycopy(texGenMode, 0, attribTexGenModes, level * 4, 4);
+        System.arraycopy(texGenObjPlane, 0, attribTexGenPlanes, level * ATTRIB_TEXGEN_FLOATS, 16);
+        System.arraycopy(texGenEyePlane, 0, attribTexGenPlanes, level * ATTRIB_TEXGEN_FLOATS + 16, 16);
         int at = level * 8;
         attribInts[at] = enable;
         attribInts[at + 1] = valid;
@@ -1267,7 +1468,7 @@ public final class Shadow {
             bits |= ENABLE_LIGHTING | ENABLE_LIGHT0 | ENABLE_LIGHT1 | ENABLE_COLOR_MATERIAL;
             restore(level, AMBIENT, TEX_ENV_MODE);
             restore(level, SHADE_MODEL, LOGIC_OP);
-            restore(level, COLOR_MATERIAL_FACE, STATE_BYTES);
+            restore(level, COLOR_MATERIAL_FACE, TEXGEN_MODE);
             System.arraycopy(attribLights, level * ATTRIB_FLOATS, lightEye, 0, 8);
             System.arraycopy(attribLights, level * ATTRIB_FLOATS + 8, lightDiffuse, 0, 8);
         }
@@ -1290,6 +1491,10 @@ public final class Shadow {
             bits |= ENABLE_UNIT0 | ENABLE_UNIT1;
             restore(level, TEX_ENV_MODE, VIEWPORT);
             restore(level, TEX_ENV_COMBINE_RGB, SHADE_MODEL);
+            System.arraycopy(attribTexGenModes, level * 4, texGenMode, 0, 4);
+            System.arraycopy(attribTexGenPlanes, level * ATTRIB_TEXGEN_FLOATS, texGenObjPlane, 0, 16);
+            System.arraycopy(attribTexGenPlanes, level * ATTRIB_TEXGEN_FLOATS + 16, texGenEyePlane, 0, 16);
+            for (int i = 0; i < 4; ++i) storeTexGen(i);
             bound[0] = attribInts[at + 2];
             bound[1] = attribInts[at + 3];
             Matrices.unit = attribInts[at + 5];
@@ -1570,6 +1775,21 @@ public final class Shadow {
             GL11.glLogicOp(state.getInt(LOGIC_OP));
             GL11.glColorMaterial(state.getInt(COLOR_MATERIAL_FACE), state.getInt(COLOR_MATERIAL_MODE));
         }
+        if ((dirty & D_TEXGEN) != 0 && SHADOW_TEXGEN) {
+            if (Matrices.glUnit != 0) GL13.glActiveTexture(0x84c0 + (Matrices.glUnit = 0));
+            // Stored eye planes are already transformed into eye space.
+            Matrices.identityForLights();
+            for (int i = 0; i < 4; ++i) {
+                int coord = 0x2000 + i;
+                GL11.glTexGeni(coord, 0x2500, texGenMode[i]);
+                floats.clear();
+                floats.put(texGenObjPlane, i * 4, 4).flip();
+                GL11.glTexGen(coord, 0x2501, floats);
+                floats.clear();
+                floats.put(texGenEyePlane, i * 4, 4).flip();
+                GL11.glTexGen(coord, 0x2502, floats);
+            }
+        }
     }
 
     /**
@@ -1731,6 +1951,17 @@ public final class Shadow {
         if (unit != 0) GL13.glActiveTexture(0x84c0);
         bits |= capabilities(UNIT0_CAPS, UNIT0_BITS);
         bound[0] = glBound[0] = integer(0x8069);
+        for (int i = 0; i < 4; ++i) {
+            int coord = 0x2000 + i;
+            texGenMode[i] = GL11.glGetTexGeni(coord, 0x2500);
+            floats.clear();
+            GL11.glGetTexGen(coord, 0x2501, floats);
+            floats.get(texGenObjPlane, i * 4, 4);
+            floats.clear();
+            GL11.glGetTexGen(coord, 0x2502, floats);
+            floats.get(texGenEyePlane, i * 4, 4);
+            storeTexGen(i);
+        }
         GL13.glActiveTexture(0x84c1);
         bits |= capabilities(UNIT1_CAPS, UNIT1_BITS);
         bound[1] = glBound[1] = integer(0x8069);
@@ -1745,7 +1976,7 @@ public final class Shadow {
         state.putInt(BOUND_TEX1, bound[1]);
         enable = glEnable = bits;
         state.putInt(ENABLE, bits);
-        valid = VALID_LIVE | VALID_CURRENT;
+        valid = VALID_LIVE | VALID_CURRENT | (SHADOW_TEXGEN ? VALID_TEXGEN : 0);
         state.putInt(VALID, valid);
         glDirty = 0;
         ringDirty = R_ALL;
@@ -1868,6 +2099,29 @@ public final class Shadow {
         if (unit != 0) GL13.glActiveTexture(0x84c0);
         real |= capabilities(UNIT0_CAPS, UNIT0_BITS);
         same(e, "boundTex0", state.getInt(BOUND_TEX0), integer(0x8069));
+        if (SHADOW_TEXGEN) {
+            for (int i = 0; i < 4; ++i) {
+                int coord = 0x2000 + i;
+                int realMode = GL11.glGetTexGeni(coord, 0x2500);
+                same(e, "texGenMode[" + i + ']', texGenMode[i], realMode);
+                same(e, "texGenModeBlock[" + i + ']', state.getInt(TEXGEN_MODE + i * 4), realMode);
+                floats.clear();
+                GL11.glGetTexGen(coord, 0x2501, floats);
+                for (int j = 0; j < 4; ++j)
+                    near(e, "texGenObjPlane[" + i + "][" + j + ']', texGenObjPlane[i * 4 + j], floats.get(j));
+                floats.clear();
+                GL11.glGetTexGen(coord, 0x2502, floats);
+                for (int j = 0; j < 4; ++j)
+                    near(e, "texGenEyePlane[" + i + "][" + j + ']', texGenEyePlane[i * 4 + j], floats.get(j));
+                if (realMode == 0x2401 || realMode == 0x2400) {
+                    floats.clear();
+                    GL11.glGetTexGen(coord, realMode == 0x2401 ? 0x2501 : 0x2502, floats);
+                    for (int j = 0; j < 4; ++j)
+                        near(e, "texGenPlaneBlock[" + i + "][" + j + ']',
+                                state.getFloat(TEXGEN_PLANE + (i * 4 + j) * 4), floats.get(j));
+                }
+            }
+        }
         GL13.glActiveTexture(0x84c1);
         real |= capabilities(UNIT1_CAPS, UNIT1_BITS);
         same(e, "boundTex1", state.getInt(BOUND_TEX1), integer(0x8069));

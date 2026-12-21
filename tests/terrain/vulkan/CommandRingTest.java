@@ -120,6 +120,7 @@ public final class CommandRingTest {
         if ((mask & CommandRing.SD_LIGHTS) != 0) n += 48;
         if ((mask & CommandRing.SD_FOG) != 0) n += 36;
         if ((mask & CommandRing.SD_VIEWPORT) != 0) n += 44;
+        if ((mask & CommandRing.SD_TEXGEN) != 0) n += 68;
         if ((mask & CommandRing.SD_PROJECTION) != 0) n += 64;
         if ((mask & CommandRing.SD_TEX_MAT0) != 0) n += 64;
         if ((mask & CommandRing.SD_TEX_MAT1) != 0) n += 64;
@@ -145,8 +146,8 @@ public final class CommandRingTest {
             same(1, sink.flushes, "Single flush");
             same(5, sink.ops.size(), "Initial full delta + MV + 3 poses");
             same(CommandRing.OP_STATE_DELTA, sink.ops.get(0).opcode, "Op 0 is STATE_DELTA");
-            same(CommandRing.SD_ALL, sink.ops.get(0).arg, "Op 0 mask is SD_ALL");
-            same(CommandRing.MAX_STATE_DELTA_BYTES - 4, sink.ops.get(0).payload.length, "Full delta payload length");
+            same(CommandRing.SD_ALL & ~CommandRing.SD_TEXGEN, sink.ops.get(0).arg, "Op 0 omits SD_TEXGEN when disabled");
+            same(CommandRing.MAX_STATE_DELTA_BYTES - 4 - 68, sink.ops.get(0).payload.length, "Initial delta payload length");
             same(CommandRing.OP_MV_PARENT, sink.ops.get(1).opcode, "Op 1 is MV_PARENT");
             same(CommandRing.OP_POSE, sink.ops.get(2).opcode, "Op 2 is POSE");
             same(CommandRing.OP_POSE, sink.ops.get(3).opcode, "Op 3 is POSE (no delta/MV)");
@@ -606,6 +607,75 @@ public final class CommandRingTest {
         }
     }
 
+    private static void testTexGenDelta() {
+        Shadow.headless();
+        RecordingSink sink = new RecordingSink();
+        CommandRing.startTest(sink, 64 * 1024);
+        try {
+            // Prime initial state with texgen enabled -> full SD_ALL including SD_TEXGEN.
+            Shadow.glEnable(0x0c60);
+            CommandRing.enqueuePlay(1);
+            CommandRing.flush();
+            same(CommandRing.SD_ALL, sink.ops.get(0).arg, "Initial delta with texgen enabled has full SD_ALL");
+            same(CommandRing.MAX_STATE_DELTA_BYTES - 4, sink.ops.get(0).payload.length, "Full delta payload matches MAX");
+            sink.clear();
+
+            // Disable texgen and modify planes -> SD_TEXGEN must NOT be emitted while disabled.
+            Shadow.glDisable(0x0c60);
+            FloatBuffer fb = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            Shadow.glTexGeni(0x2000, 0x2500, 0x2401);
+            Shadow.glTexGeni(0x2001, 0x2500, 0x2401);
+            Shadow.glTexGeni(0x2002, 0x2500, 0x2401);
+            Shadow.glTexGeni(0x2003, 0x2500, 0x2400);
+            fb.clear(); fb.put(new float[] {1, 0, 0, 0}).flip(); Shadow.glTexGen(0x2000, 0x2501, fb);
+            fb.clear(); fb.put(new float[] {0, 0, 1, 0}).flip(); Shadow.glTexGen(0x2001, 0x2501, fb);
+            fb.clear(); fb.put(new float[] {0, 0, 0, 1}).flip(); Shadow.glTexGen(0x2002, 0x2501, fb);
+            Matrices.glLoadIdentity();
+            Matrices.glTranslatef(0f, 5f, 0f);
+            fb.clear(); fb.put(new float[] {0, 1, 0, 0}).flip(); Shadow.glTexGen(0x2003, 0x2502, fb);
+            Matrices.glLoadIdentity();
+            CommandRing.enqueuePlay(2);
+            CommandRing.flush();
+            same(CommandRing.OP_STATE_DELTA, sink.ops.get(0).opcode, "Disable delta");
+            same(CommandRing.SD_ENABLE, sink.ops.get(0).arg, "No SD_TEXGEN while disabled");
+            sink.clear();
+
+            // Now enable texgen -> deferred SD_TEXGEN must be emitted along with SD_ENABLE!
+            Shadow.glEnable(0x0c60);
+            Shadow.glEnable(0x0c61);
+            Shadow.glEnable(0x0c62);
+            Shadow.glEnable(0x0c63);
+            CommandRing.enqueuePlay(3);
+            // Second draw with unchanged texgen -> NO delta!
+            CommandRing.enqueuePlay(4);
+            // Update Q eye plane under a new translation -> ONLY SD_TEXGEN emitted!
+            Matrices.glPushMatrix();
+            Matrices.glTranslatef(0f, -8f, 0f);
+            fb.clear(); fb.put(new float[] {0, 1, 0, 0}).flip(); Shadow.glTexGen(0x2003, 0x2502, fb);
+            Matrices.glPopMatrix();
+            CommandRing.enqueuePlay(5);
+            CommandRing.flush();
+
+            same(CommandRing.OP_STATE_DELTA, sink.ops.get(0).opcode, "Enable+texgen delta");
+            same(CommandRing.SD_ENABLE | CommandRing.SD_TEXGEN, sink.ops.get(0).arg, "SD_ENABLE|SD_TEXGEN");
+            ByteBuffer d0 = wrap(sink.ops.get(0).payload);
+            same(0x02010101, d0.getInt(4), "Packed modes S/T/R=OBJ, Q=EYE");
+            near(1f, d0.getFloat(8), "S plane x");
+            near(1f, d0.getFloat(8 + 16 + 8), "T plane z");
+            near(1f, d0.getFloat(8 + 32 + 12), "R plane w");
+            near(-5f, d0.getFloat(8 + 48 + 12), "Q eye plane w (-5)");
+            same(CommandRing.OP_PLAY, sink.ops.get(1).opcode, "Play 3");
+            same(CommandRing.OP_PLAY, sink.ops.get(2).opcode, "Play 4 without delta");
+            same(CommandRing.OP_STATE_DELTA, sink.ops.get(3).opcode, "Q update delta");
+            same(CommandRing.SD_TEXGEN, sink.ops.get(3).arg, "Only SD_TEXGEN on Q update");
+            ByteBuffer d1 = wrap(sink.ops.get(3).payload);
+            near(8f, d1.getFloat(4 + 48 + 12), "Updated Q eye plane w (+8)");
+            same(CommandRing.OP_PLAY, sink.ops.get(4).opcode, "Play 5");
+        } finally {
+            CommandRing.stopTest();
+        }
+    }
+
     public static void main(String[] args) {
         testInitialAndDedup();
         testFineGrainedDeltasAndMatrices();
@@ -613,6 +683,7 @@ public final class CommandRingTest {
         testOverflowAndOrdering();
         testWarmPlates();
         testTexParamDedupeAvoidsRingFlush();
+        testTexGenDelta();
         testFlushReasonTagging();
         System.out.println("CommandRingTest: " + checks + " checks passed");
     }

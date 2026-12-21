@@ -34,12 +34,13 @@ constexpr uint32_t SD_TEX_ENV     = 1u << 11; // int32 mode, combineRgb, float[4
 constexpr uint32_t SD_LIGHTS      = 1u << 12; // float[4] ambient, light0, light1 (48B)
 constexpr uint32_t SD_FOG         = 1u << 13; // int32 mode, float[4] color, float[4] params (36B)
 constexpr uint32_t SD_VIEWPORT    = 1u << 14; // int32[4] vp, int32[4] sc, float lineW, polyF, polyU (44B)
-constexpr uint32_t SD_PROJECTION  = 1u << 15; // float[16] projection (64B)
-constexpr uint32_t SD_TEX_MAT0    = 1u << 16; // float[16] texMatrix0 (64B)
-constexpr uint32_t SD_TEX_MAT1    = 1u << 17; // float[16] texMatrix1 (64B)
-constexpr uint32_t SD_ALL         = (1u << 18) - 1u;
+constexpr uint32_t SD_TEXGEN      = 1u << 15; // uint32 packed modes + float[4][4] active planes (68B)
+constexpr uint32_t SD_PROJECTION  = 1u << 16; // float[16] projection (64B)
+constexpr uint32_t SD_TEX_MAT0    = 1u << 17; // float[16] texMatrix0 (64B)
+constexpr uint32_t SD_TEX_MAT1    = 1u << 18; // float[16] texMatrix1 (64B)
+constexpr uint32_t SD_ALL         = (1u << 19) - 1u;
 
-constexpr size_t MAX_STATE_DELTA_BYTES = 4 + 4 + 16 + 8 + 12 + 4 + 4 + 8 + 8 + 8 + 20 + 4 + 24 + 48 + 36 + 44 + 64 + 64 + 64;
+constexpr size_t MAX_STATE_DELTA_BYTES = 4 + 4 + 16 + 8 + 12 + 4 + 4 + 8 + 8 + 8 + 20 + 4 + 24 + 48 + 36 + 44 + 68 + 64 + 64 + 64;
 constexpr size_t MAX_INLINE_QUAD_BYTES = 49152;
 
 // Decoded mirror of Shadow.java fixed-function state carried by the binary ring.
@@ -70,6 +71,8 @@ struct RingState {
     int32_t viewport[4]{};
     int32_t scissor[4]{};
     float lineWidth{1.f}, polyFactor{}, polyUnits{};
+    uint32_t texGenModes{};
+    float texGenPlanes[4][4]{};
     float projection[16]{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     float texMatrix0[16]{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
     float texMatrix1[16]{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
@@ -112,6 +115,9 @@ inline bool decodeStateDelta(RingState &dst, uint32_t mask, const uint8_t *&ptr,
     if (mask & SD_VIEWPORT)    {
         if (!take(dst.viewport, 16) || !take(dst.scissor, 16) || !take(&dst.lineWidth, 4)
             || !take(&dst.polyFactor, 4) || !take(&dst.polyUnits, 4)) return false;
+    }
+    if (mask & SD_TEXGEN)      {
+        if (!take(&dst.texGenModes, 4) || !take(dst.texGenPlanes, 64)) return false;
     }
     if (mask & SD_PROJECTION)  { if (!take(dst.projection, 64)) return false; }
     if (mask & SD_TEX_MAT0)    { if (!take(dst.texMatrix0, 64)) return false; }

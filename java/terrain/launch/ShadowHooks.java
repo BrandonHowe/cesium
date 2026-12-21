@@ -57,6 +57,10 @@ public final class ShadowHooks implements Opcodes {
                 "glGetInteger(ILjava/nio/IntBuffer;)V", "glGetInteger(I)I", "glNewList(II)V", "glEndList()V",
                 "glCallList(I)V"})
             MIRROR.put(call, SHADOW);
+        if (!Boolean.getBoolean("nativeterrain.noShadowTexGen")) {
+            MIRROR.put("glTexGeni(III)V", SHADOW);
+            MIRROR.put("glTexGen(IILjava/nio/FloatBuffer;)V", SHADOW);
+        }
     }
 
     /** What a call that stays with LWJGL needs from the shadow. */

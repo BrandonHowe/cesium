@@ -13,6 +13,7 @@ import org.objectweb.asm.tree.InsnList;
 import org.objectweb.asm.tree.InsnNode;
 import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.LabelNode;
+import org.objectweb.asm.tree.LdcInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.TypeInsnNode;
@@ -29,6 +30,7 @@ final class TileHooks implements Opcodes {
     private static final String SKULLS = "terrain/vulkan/Skulls";
     private static final String LABELS = "terrain/vulkan/Labels";
     private static final String ITEM_MESHES = "terrain/vulkan/ItemMeshes";
+    private static final String END_PORTALS = "terrain/vulkan/EndPortals";
     private static final String SECTION_SEARCH = "terrain/client/SectionSearch";
     private static final String TILE_CACHE = TILES + "$TileCache";
     private static final String TEX_CACHE = TILES + "$TexCache";
@@ -36,6 +38,7 @@ final class TileHooks implements Opcodes {
 
     private static final String TILE_ENTITY = "net/minecraft/tileentity/TileEntity";
     private static final String TILE_SIGN = "net/minecraft/tileentity/TileEntitySign";
+    private static final String TILE_END_PORTAL = "net/minecraft/tileentity/TileEntityEndPortal";
     private static final String RESOURCE = "net/minecraft/util/ResourceLocation";
     private static final String BLOCK_POS = "net/minecraft/util/BlockPos";
     private static final String BLOCK = "net/minecraft/block/Block";
@@ -51,6 +54,7 @@ final class TileHooks implements Opcodes {
     private static final String TE_SIGN_RENDERER = "net/minecraft/client/renderer/tileentity/TileEntitySignRenderer";
     private static final String TE_SKULL_RENDERER = "net/minecraft/client/renderer/tileentity/TileEntitySkullRenderer";
     private static final String TE_BANNER_RENDERER = "net/minecraft/client/renderer/tileentity/TileEntityBannerRenderer";
+    private static final String TE_END_PORTAL_RENDERER = "net/minecraft/client/renderer/tileentity/TileEntityEndPortalRenderer";
     private static final String TE_ITEM_RENDERER = "net/minecraft/client/renderer/tileentity/TileEntityItemStackRenderer";
     private static final String LAYER_HEAD = "net/minecraft/client/renderer/entity/layers/LayerCustomHead";
 
@@ -67,6 +71,7 @@ final class TileHooks implements Opcodes {
             "net.minecraft.client.renderer.tileentity.TileEntitySignRenderer",
             "net.minecraft.client.renderer.tileentity.TileEntitySkullRenderer",
             "net.minecraft.client.renderer.tileentity.TileEntityBannerRenderer",
+            "net.minecraft.client.renderer.tileentity.TileEntityEndPortalRenderer",
             "net.minecraft.client.renderer.tileentity.TileEntityItemStackRenderer",
             "net.minecraft.client.renderer.entity.layers.LayerCustomHead"));
 
@@ -88,7 +93,7 @@ final class TileHooks implements Opcodes {
                     MethodInsnNode call = (MethodInsnNode) n;
                     String owner = call.owner;
                     if (TILES.equals(owner) || SIGNS.equals(owner) || SKULLS.equals(owner)
-                            || LABELS.equals(owner) || ITEM_MESHES.equals(owner)
+                            || LABELS.equals(owner) || ITEM_MESHES.equals(owner) || END_PORTALS.equals(owner)
                             || (SECTION_SEARCH.equals(owner) && "chunkChanged".equals(call.name))) return true;
                 }
             }
@@ -108,6 +113,7 @@ final class TileHooks implements Opcodes {
         boolean noCustomHeadFast = Boolean.getBoolean("nativeterrain.noCustomHeadFast")
                 || Boolean.getBoolean("nativeterrain.noItems");
         boolean noUnloadedColCache = Boolean.getBoolean("nativeterrain.noUnloadedColCache");
+        boolean noEndPortalBatch = Boolean.getBoolean("nativeterrain.noEndPortalBatch");
 
         switch (type.name) {
             case TILE_ENTITY:
@@ -122,7 +128,8 @@ final class TileHooks implements Opcodes {
             case RENDER_HELPER:
                 return !noLightDedupe && patchRenderHelper(type);
             case RENDER_GLOBAL:
-                return (!noLightCache || !noBoxCache) && patchRenderGlobal(type);
+                return ((!noLightCache || !noBoxCache) || !noEndPortalBatch)
+                        && patchRenderGlobal(type, !noLightCache || !noBoxCache, !noEndPortalBatch);
             case WORLD_CLIENT:
                 return ((!noLightCache || !noBoxCache) || !noUnloadedColCache)
                         && patchWorldClient(type, !noLightCache || !noBoxCache, !noUnloadedColCache);
@@ -137,6 +144,8 @@ final class TileHooks implements Opcodes {
                 return !noSkullCache && patchSkullRenderer(type);
             case TE_BANNER_RENDERER:
                 return !noSkullCache && patchBannerRenderer(type);
+            case TE_END_PORTAL_RENDERER:
+                return !noEndPortalBatch && patchEndPortalRenderer(type);
             case TE_ITEM_RENDERER:
                 return !noSkullCache && patchItemStackRenderer(type);
             case LAYER_HEAD:
@@ -364,15 +373,51 @@ final class TileHooks implements Opcodes {
         return changed;
     }
 
-    // ---- RenderGlobal: bump lightEpoch on block/light/world updates ----
-    private static boolean patchRenderGlobal(ClassNode type) {
+    // ---- RenderGlobal: bump lightEpoch on block/light/world updates + EndPortal batch pass hooks ----
+    private static boolean patchRenderGlobal(ClassNode type, boolean trackLight, boolean batchEndPortals) {
         boolean changed = false;
         for (Object o : type.methods) {
             MethodNode m = (MethodNode) o;
-            if (("func_72725_b".equals(m.name) && "(IIIIII)V".equals(m.desc))
-                    || ("func_72732_a".equals(m.name) && ("(L" + WORLD_CLIENT + ";)V").equals(m.desc))) {
+            if (trackLight && (("func_72725_b".equals(m.name) && "(IIIIII)V".equals(m.desc))
+                    || ("func_72732_a".equals(m.name) && ("(L" + WORLD_CLIENT + ";)V").equals(m.desc)))) {
                 m.instructions.insert(new MethodInsnNode(INVOKESTATIC, TILES, "invalidateLight", "()V", false));
                 changed = true;
+            } else if (batchEndPortals && "func_180446_a".equals(m.name)
+                    && "(Lnet/minecraft/entity/Entity;Lnet/minecraft/client/renderer/culling/ICamera;F)V".equals(m.desc)
+                    && (m.access & ACC_STATIC) == 0) {
+                MethodInsnNode profilerBlockEntities = null;
+                MethodInsnNode preRenderDamaged = null;
+                boolean sawBlockEntities = false;
+                for (AbstractInsnNode n : m.instructions.toArray()) {
+                    if (!sawBlockEntities && n instanceof LdcInsnNode
+                            && "blockentities".equals(((LdcInsnNode) n).cst)) {
+                        sawBlockEntities = true;
+                        continue;
+                    }
+                    if (!(n instanceof MethodInsnNode)) continue;
+                    MethodInsnNode call = (MethodInsnNode) n;
+                    if (sawBlockEntities && profilerBlockEntities == null
+                            && call.getOpcode() == INVOKEVIRTUAL
+                            && "net/minecraft/profiler/Profiler".equals(call.owner)
+                            && "func_76318_c".equals(call.name)
+                            && "(Ljava/lang/String;)V".equals(call.desc)) {
+                        profilerBlockEntities = call;
+                    } else if (profilerBlockEntities != null && preRenderDamaged == null
+                            && call.getOpcode() == INVOKESPECIAL
+                            && RENDER_GLOBAL.equals(call.owner)
+                            && "func_180443_s".equals(call.name)
+                            && "()V".equals(call.desc)) {
+                        preRenderDamaged = call;
+                    }
+                }
+                if (profilerBlockEntities != null && preRenderDamaged != null) {
+                    m.instructions.insert(profilerBlockEntities,
+                            new MethodInsnNode(INVOKESTATIC, END_PORTALS, "beginPass", "()V", false));
+                    m.instructions.insertBefore(preRenderDamaged,
+                            new MethodInsnNode(INVOKESTATIC, END_PORTALS, "flush", "()V", false));
+                    insertBeforeExit(m, END_PORTALS, "endPass");
+                    changed = true;
+                }
             }
         }
         return changed;
@@ -586,6 +631,35 @@ final class TileHooks implements Opcodes {
             }
         }
         return changed;
+    }
+
+    // ---- TileEntityEndPortalRenderer: batch stock EndPortals by Y layer ----
+    private static boolean patchEndPortalRenderer(ClassNode type) {
+        for (Object o : type.methods) {
+            MethodNode m = (MethodNode) o;
+            if (!"func_180535_a".equals(m.name)
+                    || !("(L" + TILE_END_PORTAL + ";DDDFI)V").equals(m.desc)
+                    || (m.access & ACC_STATIC) != 0) {
+                continue;
+            }
+            LabelNode original = new LabelNode();
+            InsnList hook = new InsnList();
+            hook.add(new VarInsnNode(ALOAD, 0));
+            hook.add(new VarInsnNode(ALOAD, 1));
+            hook.add(new VarInsnNode(DLOAD, 2));
+            hook.add(new VarInsnNode(DLOAD, 4));
+            hook.add(new VarInsnNode(DLOAD, 6));
+            hook.add(new VarInsnNode(ILOAD, 9));
+            hook.add(new MethodInsnNode(INVOKESTATIC, END_PORTALS, "enqueue",
+                    "(L" + TE_END_PORTAL_RENDERER + ";L" + TILE_END_PORTAL + ";DDDI)Z", false));
+            hook.add(new JumpInsnNode(IFEQ, original));
+            hook.add(new InsnNode(RETURN));
+            hook.add(original);
+            hook.add(new FrameNode(F_SAME, 0, null, 0, null));
+            m.instructions.insert(hook);
+            return true;
+        }
+        return false;
     }
 
     // ---- TileEntityItemStackRenderer: cache NBTUtil.readGameProfileFromNBT by SkullOwner NBTTagCompound identity ----

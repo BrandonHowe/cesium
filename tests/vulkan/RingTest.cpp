@@ -61,6 +61,9 @@ void testDecodeStateDelta() {
     int32_t vpsc[8] = {0, 0, 1920, 1080, 10, 20, 300, 400};
     pushBytes(payload, vpsc, 32);
     pushF32(payload, 2.5f); pushF32(payload, -1.f); pushF32(payload, -2.f); // SD_VIEWPORT
+    pushI32(payload, 0x02010101);                             // SD_TEXGEN modes
+    float tgp[16] = {1,0,0,0, 0,0,1,0, 0,0,0,1, 0,1,0,-4.25f};
+    pushBytes(payload, tgp, 64);                              // SD_TEXGEN planes
     float m[16];
     for (int i = 0; i < 16; ++i) m[i] = float(i + 1);
     pushBytes(payload, m, 64);                                // SD_PROJECTION
@@ -98,6 +101,11 @@ void testDecodeStateDelta() {
     near(2.5f, st.lineWidth, "lineWidth");
     near(-1.f, st.polyFactor, "polyFactor");
     near(-2.f, st.polyUnits, "polyUnits");
+    require(st.texGenModes == 0x02010101u, "texGenModes");
+    near(1.f, st.texGenPlanes[0][0], "texGenPlanes[0][0]");
+    near(1.f, st.texGenPlanes[1][2], "texGenPlanes[1][2]");
+    near(1.f, st.texGenPlanes[2][3], "texGenPlanes[2][3]");
+    near(-4.25f, st.texGenPlanes[3][3], "texGenPlanes[3][3]");
     near(16.f, st.projection[15], "projection[15]");
     near(116.f, st.texMatrix0[15], "texMatrix0[15]");
     near(216.f, st.texMatrix1[15], "texMatrix1[15]");

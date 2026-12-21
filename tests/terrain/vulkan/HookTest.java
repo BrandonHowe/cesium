@@ -27,7 +27,7 @@ public final class HookTest {
     private final Set<String> covered = new HashSet<>();
     private int classes, calls, occupancyHooks, particles, shadows, layouts;
     private int dirtyWrites, rebuildFilters, viewUpdates, eventHooks, hologramHooks, lightHooks, frameHooks;
-    private int armorFastHooks, heldFastHooks, headFastHooks, layerSkipHooks, belowNameHooks;
+    private int armorFastHooks, heldFastHooks, headFastHooks, layerSkipHooks, belowNameHooks, endPortalHooks;
 
     private void inspect(String name, byte[] bytes) {
         String mapped = name.replace('/', '.');
@@ -99,6 +99,16 @@ public final class HookTest {
                             || !"func_82402_b".equals(((MethodNode) o).name))
                         throw new AssertionError("Misplaced item frame holder in " + mapped);
                     frameHooks++;
+                } else if ("terrain/vulkan/EndPortals".equals(m.owner)) {
+                    if (("enqueue".equals(m.name) && name.endsWith("/TileEntityEndPortalRenderer")
+                            && "func_180535_a".equals(((MethodNode) o).name))
+                            || (("beginPass".equals(m.name) || "flush".equals(m.name) || "endPass".equals(m.name))
+                            && name.endsWith("/RenderGlobal")
+                            && "func_180446_a".equals(((MethodNode) o).name))) {
+                        endPortalHooks++;
+                    } else {
+                        throw new AssertionError("Misplaced EndPortals hook in " + mapped + " " + m.name);
+                    }
                 } else if ("terrain/vulkan/Vulkan".equals(m.owner)) {
                     if (!api.contains(m.name + m.desc))
                         throw new AssertionError("Invalid bridge " + m.name + m.desc);
@@ -154,6 +164,7 @@ public final class HookTest {
         terrain.launch.TickHooksTest.run();
         Wave6BTest.run();
         Wave7BTest.run();
+        EndPortalsTest.run();
         // A stock entity only formats its own name. A player and a villager
         // build theirs from a team or a profession and keep the game's path.
         if (!Names.stock(net.minecraft.entity.item.EntityArmorStand.class)
@@ -181,6 +192,7 @@ public final class HookTest {
         if (test.headFastHooks != 1) throw new AssertionError("Custom head fast hook count " + test.headFastHooks);
         if (test.layerSkipHooks != 1) throw new AssertionError("Player layer skip hook count " + test.layerSkipHooks);
         if (test.belowNameHooks != 1) throw new AssertionError("Below-name score hook count " + test.belowNameHooks);
+        if (test.endPortalHooks < 6) throw new AssertionError("EndPortal hooks count " + test.endPortalHooks);
         for (String name : Arrays.asList("start", "update", "destroy", "activeTexture", "beginSky", "endSky", "glBegin", "glDrawArrays", "glColor4f",
                 "clientRadius", "combinedLight", "armorArgs", "armorName", "armorColor", "beginArmorLayer", "endArmorLayer", "skipArmorAngles", "active", "audit", "auditWatcher", "formattedName", "uploadDraw", "nameplate", "endNameplate", "plainName", "crouched", "visiblePart", "labelWidth", "drawLabel", "modelPart", "itemView", "beginItem", "endItem", "beginModel", "endModel", "beginText", "endText", "flushText", "glCallList", "glMatrixMode", "matrixChanged", "glClear", "glReadPixels", "glGetTexImage", "glCopyTexSubImage2D",
                 "samplerChanged", "setFilters", "glTexSubImage2D", "glNewList", "glDeleteLists", "vboChanged", "vboDeleted",

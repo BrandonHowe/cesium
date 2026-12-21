@@ -74,13 +74,16 @@ constexpr int SHADE_MODEL           = 536;
 constexpr int LOGIC_OP              = 540;
 constexpr int COLOR_MATERIAL_FACE   = 544;
 constexpr int COLOR_MATERIAL_MODE   = 548;
-constexpr int STATE_BYTES           = 552;
-constexpr int32_t LAYOUT            = 0x4e545331;
+constexpr int TEXGEN_MODE           = 552;
+constexpr int TEXGEN_PLANE          = 568;
+constexpr int STATE_BYTES           = 632;
+constexpr int32_t LAYOUT            = 0x4e545332;
 
 constexpr int32_t VALID_LIVE        = 1;
 constexpr int32_t VALID_COLOR       = 2;
 constexpr int32_t VALID_NORMAL      = 4;
 constexpr int32_t VALID_LIGHT_COORD = 8;
+constexpr int32_t VALID_TEXGEN      = 16;
 
 constexpr int32_t ENABLE_CULL_FACE           = 1 << 0;
 constexpr int32_t ENABLE_TEXTURE0            = 1 << 1;
@@ -101,6 +104,7 @@ constexpr int32_t ENABLE_TEX_GEN_S           = 1 << 15;
 constexpr int32_t ENABLE_TEX_GEN_T           = 1 << 16;
 constexpr int32_t ENABLE_TEX_GEN_R           = 1 << 17;
 constexpr int32_t ENABLE_TEX_GEN_Q           = 1 << 18;
+constexpr int32_t ENABLE_TEX_GEN             = ENABLE_TEX_GEN_S | ENABLE_TEX_GEN_T | ENABLE_TEX_GEN_R | ENABLE_TEX_GEN_Q;
 constexpr int32_t ENABLE_COLOR_LOGIC_OP      = 1 << 19;
 } // namespace shadow
 

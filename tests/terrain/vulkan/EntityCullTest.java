@@ -336,42 +336,59 @@ public final class EntityCullTest implements Opcodes {
             chestVisible2.func_174878_a(new BlockPos(12, 64, 6));
             TileEntityPiston piston = new TileEntityPiston();
             piston.func_174878_a(new BlockPos(10, 64, -20));
-            TileEntityEndPortal portal = new TileEntityEndPortal();
-            portal.func_174878_a(new BlockPos(10, 64, -20));
+            TileEntityEndPortal portalHidden = new TileEntityEndPortal();
+            portalHidden.func_174878_a(new BlockPos(10, 64, -20));
+            TileEntityEndPortal portalVisible = new TileEntityEndPortal();
+            portalVisible.func_174878_a(new BlockPos(11, 64, 5));
 
             List<TileEntity> tiles = Arrays.<TileEntity>asList(
-                    chestVisible, enderWall, tableFrustum, bannerWall, chestVisible2, piston, portal);
+                    chestVisible, enderWall, tableFrustum, bannerWall, chestVisible2, piston, portalHidden, portalVisible);
             RenderChunk tileRc = allocateStubRenderChunk(secPos, new StubCompiled(tiles));
             List<Object> tileSections = Collections.<Object>singletonList(new StubSection(tileRc));
 
             EntityCull.testBackend = new EntityCull.CullBackend() {
                 @Override public void cull(FloatBuffer boxes, ByteBuffer flags, ByteBuffer outVis, int count, float[] vp) {
                     capturedCount[0] = count;
-                    for (int i = 0; i < count; ++i) capturedFlags[i] = flags.get(i);
+                    for (int i = 0; i < count; ++i) {
+                        capturedFlags[i] = flags.get(i);
+                        for (int k = 0; k < 6; ++k) capturedBoxes[i * 6 + k] = boxes.get(i * 6 + k);
+                    }
                     outVis.put(0, EntityCull.VIS_VISIBLE);        // chestVisible
                     outVis.put(1, EntityCull.VIS_WALL_OCCLUDED);  // enderWall
                     outVis.put(2, EntityCull.VIS_FRUSTUM_CULLED); // tableFrustum
                     outVis.put(3, EntityCull.VIS_WALL_OCCLUDED);  // bannerWall
                     outVis.put(4, EntityCull.VIS_VISIBLE);        // chestVisible2
+                    outVis.put(5, EntityCull.VIS_WALL_OCCLUDED);  // portalHidden
+                    outVis.put(6, EntityCull.VIS_VISIBLE);        // portalVisible
                 }
             };
 
             List<?> keptTileSections = EntityCull.prepareTiles(tileSections, frustum, null, 0.0F);
-            if (capturedCount[0] != 5)
-                throw new AssertionError("Expected 5 tile candidates (piston & portal protected), got " + capturedCount[0]);
-            for (int i = 0; i < 5; ++i) {
+            if (capturedCount[0] != 7)
+                throw new AssertionError("Expected 7 tile candidates (only piston protected), got " + capturedCount[0]);
+            for (int i = 0; i < 7; ++i) {
                 if (capturedFlags[i] != EntityCull.FLAG_ALLOW_WALL)
                     throw new AssertionError("Finite tile " + i + " must allow wall occlusion");
+            }
+            // Verify exact 1x1x1 block AABB for TileEntityEndPortal (portalVisible at (11,64,5), cam at (10,64,10)):
+            // center = (11.5-10, 64.5-64, 5.5-10) = (1.5, 0.5, -4.5), half-extents = (0.5, 0.5, 0.5).
+            if (Math.abs(capturedBoxes[6 * 6] - 1.5f) > 1e-4f
+                    || Math.abs(capturedBoxes[6 * 6 + 1] - 0.5f) > 1e-4f
+                    || Math.abs(capturedBoxes[6 * 6 + 2] - (-4.5f)) > 1e-4f
+                    || Math.abs(capturedBoxes[6 * 6 + 3] - 0.5f) > 1e-4f
+                    || Math.abs(capturedBoxes[6 * 6 + 4] - 0.5f) > 1e-4f
+                    || Math.abs(capturedBoxes[6 * 6 + 5] - 0.5f) > 1e-4f) {
+                throw new AssertionError("Unexpected EndPortal AABB");
             }
             if (keptTileSections.size() != 1) throw new AssertionError("Expected 1 surviving tile section");
             Iterator<?> tit = EntityCull.tileIterator(tiles);
             List<Object> tileSurvived = new ArrayList<>();
             while (tit.hasNext()) tileSurvived.add(tit.next());
-            List<Object> tileExpected = Arrays.<Object>asList(chestVisible, chestVisible2, piston, portal);
+            List<Object> tileExpected = Arrays.<Object>asList(chestVisible, chestVisible2, piston, portalVisible);
             if (!tileSurvived.equals(tileExpected))
                 throw new AssertionError("Unexpected tile survivors: " + tileSurvived + " vs " + tileExpected);
 
-            if (EntityCull.testedCount() != 10 || EntityCull.frustumCulledCount() != 2 || EntityCull.wallCulledCount() != 4) {
+            if (EntityCull.testedCount() != 12 || EntityCull.frustumCulledCount() != 2 || EntityCull.wallCulledCount() != 5) {
                 throw new AssertionError("Unexpected cull counters: tested=" + EntityCull.testedCount()
                         + " frustum=" + EntityCull.frustumCulledCount() + " wall=" + EntityCull.wallCulledCount());
             }

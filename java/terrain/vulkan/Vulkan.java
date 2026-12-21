@@ -175,7 +175,7 @@ public final class Vulkan {
         if (Shadow.verify) Shadow.verifyAgainstGL();
         else if (Shadow.live()) {
             Shadow.flush();
-            if (Shadow.skip && (activeProgram != 0 || Shadow.hasTexGen())) Shadow.syncToGL();
+            if (Shadow.skip && (activeProgram != 0 || (Shadow.hasTexGen() && !Shadow.shadowTexGen()))) Shadow.syncToGL();
         }
         int changes = dirty;
         bound = light = white = 0;
@@ -183,7 +183,8 @@ public final class Vulkan {
         return CACHE ? changes : -1;
     }
     private static boolean canRing() {
-        return CommandRing.isReady() && activeProgram == 0 && !gameList && !Shadow.hasTexGen() && Shadow.live();
+        return CommandRing.isReady() && activeProgram == 0 && !gameList
+                && (!Shadow.hasTexGen() || Shadow.shadowTexGen()) && Shadow.live();
     }
     private static void consumeRingState() {
         if (Shadow.verify) Shadow.verifyAgainstGL();
@@ -357,6 +358,7 @@ public final class Vulkan {
             Tiles.report();
             Signs.report();
             Skulls.report();
+            EndPortals.report();
             EntityCull.report();
         }
         Shadow.report();
@@ -678,6 +680,7 @@ public final class Vulkan {
         Signs.clear();
         Skulls.clear();
         Tiles.clear();
+        EndPortals.clear();
         EntityCull.clear();
     }
     static void recordItem(int id, int mode, int count) {

@@ -315,21 +315,37 @@ void Renderer::stateFromShadow(Uniform &u, Pipeline &p, DynamicState &d, VkDescr
         passGlobalsDirty = true;
     }
     shadowStampsValid = true;
-    if (changes == All && (en & shadow::ENABLE_TEX_GEN_S)) {
-        // End portal texgen planes live in OpenGL (Vulkan.state() synced GL when hasTexGen()).
-        GLint saved = integer(GL_ACTIVE_TEXTURE);
-        if (saved != GL_TEXTURE0) glActiveTexture(GL_TEXTURE0);
-        for (int i = 0; i < 4; ++i) {
-            if (!(en & (shadow::ENABLE_TEX_GEN_S << i))) continue;
-            GLint mode = 0;
-            glGetTexGeniv(GL_S + i, GL_TEXTURE_GEN_MODE, &mode);
-            bool eye = mode == GL_EYE_LINEAR;
-            if (!eye && mode != GL_OBJECT_LINEAR) continue;
-            glGetTexGenfv(GL_S + i, eye ? GL_EYE_PLANE : GL_OBJECT_PLANE, u.texgen[i]);
-            u.flags[0] |= 128;
-            u.flags[3] |= (eye ? 17 : 1) << i;
+    if (changes == All) {
+        u.flags[0] &= ~128;
+        u.flags[3] = 0;
+        if (en & shadow::ENABLE_TEX_GEN) {
+            if (shadowInt(shadow::VALID) & shadow::VALID_TEXGEN) {
+                for (int i = 0; i < 4; ++i) {
+                    if (!(en & (shadow::ENABLE_TEX_GEN_S << i))) continue;
+                    int32_t mode = shadowInt(shadow::TEXGEN_MODE + i * 4);
+                    bool eye = mode == GL_EYE_LINEAR;
+                    if (!eye && mode != GL_OBJECT_LINEAR) continue;
+                    shadowCopy(u.texgen[i], shadow::TEXGEN_PLANE + i * 16, 16);
+                    u.flags[0] |= 128;
+                    u.flags[3] |= (eye ? 17 : 1) << i;
+                }
+            } else {
+                // Fallback when -Dnativeterrain.noShadowTexGen=true.
+                GLint saved = integer(GL_ACTIVE_TEXTURE);
+                if (saved != GL_TEXTURE0) glActiveTexture(GL_TEXTURE0);
+                for (int i = 0; i < 4; ++i) {
+                    if (!(en & (shadow::ENABLE_TEX_GEN_S << i))) continue;
+                    GLint mode = 0;
+                    glGetTexGeniv(GL_S + i, GL_TEXTURE_GEN_MODE, &mode);
+                    bool eye = mode == GL_EYE_LINEAR;
+                    if (!eye && mode != GL_OBJECT_LINEAR) continue;
+                    glGetTexGenfv(GL_S + i, eye ? GL_EYE_PLANE : GL_OBJECT_PLANE, u.texgen[i]);
+                    u.flags[0] |= 128;
+                    u.flags[3] |= (eye ? 17 : 1) << i;
+                }
+                if (saved != GL_TEXTURE0) glActiveTexture(saved);
+            }
         }
-        if (saved != GL_TEXTURE0) glActiveTexture(saved);
     }
     if (changes & Lightmap) {
         shadowCopy(u.constantLight, shadow::LIGHT_TEX_COORD, 2 * sizeof(float));
@@ -456,6 +472,24 @@ void Renderer::verifyShadowState(const Uniform &u, const Pipeline &p, const Dyna
         require(nearFloat(u.tex[i], glTex0[i]), "Shadow texMatrix0 differs from OpenGL");
     GLuint glId0 = glIsEnabled(GL_TEXTURE_2D) ? GLuint(integer(GL_TEXTURE_BINDING_2D)) : 0u;
     require(sourceID[0] == glId0 && bool(u.flags[0] & 1) == bool(glId0), "Shadow tex0 differs from OpenGL");
+    int32_t glTexGenBits = 0;
+    float glTexGenPlanes[4][4]{};
+    for (int i = 0; i < 4; ++i) {
+        if (!glIsEnabled(GL_TEXTURE_GEN_S + i)) continue;
+        GLint mode = 0;
+        glGetTexGeniv(GL_S + i, GL_TEXTURE_GEN_MODE, &mode);
+        bool eye = mode == GL_EYE_LINEAR;
+        if (!eye && mode != GL_OBJECT_LINEAR) continue;
+        glGetTexGenfv(GL_S + i, eye ? GL_EYE_PLANE : GL_OBJECT_PLANE, glTexGenPlanes[i]);
+        glTexGenBits |= (eye ? 17 : 1) << i;
+    }
+    require(bool(u.flags[0] & 128) == (glTexGenBits != 0) && u.flags[3] == glTexGenBits,
+            "Shadow texGen flags differ from OpenGL");
+    for (int i = 0; i < 4; ++i) {
+        if (!(glTexGenBits & (1 << i))) continue;
+        for (int j = 0; j < 4; ++j)
+            require(nearFloat(u.texgen[i][j], glTexGenPlanes[i][j]), "Shadow texGen plane differs from OpenGL");
+    }
 
     glActiveTexture(GL_TEXTURE1);
     float glTex1[16]{}, glLm[4]{};
