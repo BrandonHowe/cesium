@@ -146,6 +146,7 @@ public final class HookTest {
         terrain.launch.Wave3AHookTest.run();
         Wave3ATest.run();
         Wave5ATest.run();
+        terrain.launch.TickHooksTest.run();
         // A stock entity only formats its own name. A player and a villager
         // build theirs from a team or a profession and keep the game's path.
         if (!Names.stock(net.minecraft.entity.item.EntityArmorStand.class)

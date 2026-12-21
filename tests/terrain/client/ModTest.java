@@ -534,6 +534,7 @@ public final class ModTest {
         frustum();
         if (nativeBuild) WalkTest.run();
         if (nativeBuild) GatherTest.run();
+        TickOptTest.run();
         transform("net.minecraftforge.client.ForgeHooksClient", -1);
         transform("chunk.RenderChunk", 1);
         transform("RenderGlobal", 2);
