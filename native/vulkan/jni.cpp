@@ -191,6 +191,36 @@ JNIEXPORT void JNICALL JAVA(forgetBuffer)(JNIEnv *env, jclass, jint id) {
 JNIEXPORT void JNICALL JAVA(forget)(JNIEnv *env, jclass, jint id) {
     call(env, [&] { gpu().forget(id); });
 }
+JNIEXPORT void JNICALL JAVA(texImage2D)(JNIEnv *env, jclass, jint id, jint level, jint internal, jint w, jint h,
+                                        jint border, jint format, jint type, jobject data, jint byteOffset,
+                                        jint availBytes, jint elemBytes) {
+    call(env, [&] {
+        const uint8_t *src = nullptr;
+        size_t avail = 0;
+        if (data) {
+            require(byteOffset >= 0 && availBytes >= 0 && (elemBytes == 1 || elemBytes == 4),
+                    "Invalid texture buffer arguments");
+            jlong cap = env->GetDirectBufferCapacity(data);
+            require(cap >= 0 && int64_t(byteOffset) + int64_t(availBytes) <= cap * int64_t(elemBytes),
+                    "Short or non-direct texture buffer");
+            auto *base = static_cast<const uint8_t *>(env->GetDirectBufferAddress(data));
+            require(base, "Missing texture buffer");
+            src = base + byteOffset;
+            avail = size_t(availBytes);
+        }
+        gpu().texImage2D(GLuint(id), level, internal, w, h, border, format, type, src, avail);
+    });
+}
+JNIEXPORT jlong JNICALL JAVA(directTexInits)(JNIEnv *env, jclass) {
+    jlong result{};
+    call(env, [&] { result = jlong(gpu().directTextureInits()); });
+    return result;
+}
+JNIEXPORT jlong JNICALL JAVA(glTexReadbacks)(JNIEnv *env, jclass) {
+    jlong result{};
+    call(env, [&] { result = jlong(gpu().glTextureReadbacks()); });
+    return result;
+}
 JNIEXPORT void JNICALL JAVA(filters)(JNIEnv *env, jclass, jint id, jint min, jint mag, jboolean audit) {
     call(env, [=] { gpu().filters(GLuint(id), min, mag, audit != JNI_FALSE); });
 }
