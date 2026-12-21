@@ -49,14 +49,14 @@ import org.lwjgl.opengl.GL11;
  * the game. A different tint or a custom model takes the original path.
  */
 public final class ItemMeshes {
-    private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noItems");
-    private static final boolean HELD_FAST = !Boolean.getBoolean("nativeterrain.noHeldItemFast");
-    private static final boolean HEAD_FAST = !Boolean.getBoolean("nativeterrain.noCustomHeadFast");
-    private static final boolean TRACE = Boolean.getBoolean("nativeterrain.traceItems");
+    private static final boolean DISABLED = Boolean.getBoolean("cesium.noItems");
+    private static final boolean HELD_FAST = !Boolean.getBoolean("cesium.noHeldItemFast");
+    private static final boolean HEAD_FAST = !Boolean.getBoolean("cesium.noCustomHeadFast");
+    private static final boolean TRACE = Boolean.getBoolean("cesium.traceItems");
     private static final int MAX_MODELS = 1024, MAX_VERTICES = 262144;
     private static final IdentityHashMap<IBakedModel, Entry> cache = new IdentityHashMap<>();
     private static final Entry SKIP = new Entry();
-    private static final boolean VIEWS = !Boolean.getBoolean("nativeterrain.noItemViews");
+    private static final boolean VIEWS = !Boolean.getBoolean("cesium.noItemViews");
     private static final IdentityHashMap<IBakedModel, View[]> views = new IdentityHashMap<>();
     private static final String FORGE_ITEM = "net.minecraftforge.client.model.ItemLayerModel$BakedItemModel";
     private static final String FORGE_BAKED = "net.minecraftforge.client.model.ItemLayerModel$BakedModel";
@@ -358,7 +358,7 @@ public final class ItemMeshes {
         if (entry == null) {
             if (cache.size() >= MAX_MODELS) return false;
             entry = inspect(key);
-            if (TRACE) System.out.println("[TerrainVK] item model=" + model.getClass().getName()
+            if (TRACE) System.out.println("[CesiumVK] item model=" + model.getClass().getName()
                     + " leaf=" + key.getClass().getName()
                     + " eligible=" + (entry != SKIP) + " tint=" + entry.tint);
             cache.put(key, entry);
@@ -844,10 +844,10 @@ public final class ItemMeshes {
 
     static void reportHeld() {
         if (heldHits + heldAudited != 0)
-            System.out.println("[Native Terrain] held items fast=" + heldHits
+            System.out.println("[Cesium] held items fast=" + heldHits
                     + (heldAudited != 0 ? " audited=" + heldAudited : ""));
         if (headHits + headAudited != 0)
-            System.out.println("[Native Terrain] custom heads fast=" + headHits
+            System.out.println("[Cesium] custom heads fast=" + headHits
                     + (headAudited != 0 ? " audited=" + headAudited : ""));
         heldHits = heldAudited = 0;
         headHits = headAudited = 0;
@@ -855,9 +855,9 @@ public final class ItemMeshes {
 
     static void clear() {
         if (TRACE && (misses != 0 || hits != 0))
-            System.out.println("[TerrainVK] item meshes=" + misses + " reused=" + hits + " vertices=" + vertices);
+            System.out.println("[CesiumVK] item meshes=" + misses + " reused=" + hits + " vertices=" + vertices);
         if (names > 0) Vulkan.deleteItems(names);
-        if (viewsChecked > 0) System.out.println("[Native Terrain] verified item transforms=" + viewsChecked);
+        if (viewsChecked > 0) System.out.println("[Cesium] verified item transforms=" + viewsChecked);
         views.clear();
         viewsChecked = 0;
         cache.clear();

@@ -5,6 +5,8 @@
 #include <utility>
 #ifdef __linux__
 #include <pthread.h>
+#elif defined(_WIN32)
+#include <windows.h>
 #endif
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
@@ -258,7 +260,13 @@ void Recorder::push(const DrawCall &call, bool publishNow) {
 
 void Recorder::run() {
 #ifdef __linux__
-    pthread_setname_np(pthread_self(), "TerrainVK-Rec");
+    pthread_setname_np(pthread_self(), "CesiumVK-Rec");
+#elif defined(_WIN32)
+    // Windows 10 1607 and later. Profilers and debuggers show the name.
+    using Describe = HRESULT (WINAPI *)(HANDLE, PCWSTR);
+    if (auto describe = reinterpret_cast<Describe>(reinterpret_cast<void (*)()>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription"))))
+        describe(GetCurrentThread(), L"CesiumVK-Rec");
 #endif
     using Clock = std::chrono::steady_clock;
     constexpr auto SPIN_LIMIT = std::chrono::microseconds(35);

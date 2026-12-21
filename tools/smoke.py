@@ -88,8 +88,8 @@ def stutter(cp, options, output):
     # The optional G1 path counts its decisions separately. On the default
     # path every burst still has to issue the first request.
     flags = getattr(options, "jvm_arg", None) or []
-    keep = "-Dnativeterrain.keepWorldGc=true" in flags
-    automatic_loads = "-Dnativeterrain.g1WorldLoads=true" in flags
+    keep = "-Dcesium.keepWorldGc=true" in flags
+    automatic_loads = "-Dcesium.g1WorldLoads=true" in flags
     left_to_g1 = 0
     data = read(saved)
     if options.flight_only:
@@ -199,7 +199,7 @@ def smoke(cp, options, output, pair=None, meter=None, return_capture=False):
             width, height = 1920, 1080
         if getattr(options, "resolution", None):
             width, height = options.resolution
-        (game / "options.txt").write_text(f"useVbo:true\nrenderDistance:{distance}\nenableVsync:false\n"
+        (game / "options.txt").write_text(f"useVbo:{str(not getattr(options, 'default_flags', False)).lower()}\nrenderDistance:{distance}\nenableVsync:false\n"
                                          f"maxFps:{fps}\nfullscreen:{str(lobby).lower()}\nfancyGraphics:{str(lobby).lower()}\n"
                                          f"fboEnable:{str(not options.direct).lower()}\n"
                                          "pauseOnLostFocus:false\nsnooperEnabled:false\n")
@@ -274,12 +274,14 @@ def smoke(cp, options, output, pair=None, meter=None, return_capture=False):
                 "-Dterrain.stutter=" + str(long_run).lower(),
                 "-Dterrain.stutterFlightOnly=" + str(flight_only).lower(),
                 f"-Dterrain.width={width}", f"-Dterrain.height={height}", f"-Dterrain.distance={distance}",
-                "-Dnativeterrain.vulkan=" + str(vulkan or fallback or combined).lower(),
-                "-Dnativeterrain.optifine=" + str(combined).lower(),
-                "-Dnativeterrain.timings=" + str(vulkan and getattr(options, "timings", False)).lower(),
+                "-Dterrain.defaultFlags=" + str(getattr(options, "default_flags", False)).lower(),
+                *([] if getattr(options, "default_flags", False) else [
+                    "-Dcesium.vulkan=" + str(vulkan or fallback or combined).lower(),
+                    "-Dcesium.optifine=" + str(combined).lower()]),
+                "-Dcesium.timings=" + str(vulkan and getattr(options, "timings", False)).lower(),
                 "-Dterrain.expectFallback=" + str(fallback or shader_test).lower(),
                 "-Dterrain.expectShader=" + str(shader_test).lower(),
-                "-Dnativeterrain.audit=" + str(vulkan and options.audit).lower(),
+                "-Dcesium.audit=" + str(vulkan and options.audit).lower(),
                 "-Dterrain.capture=" + capture,
                 "-Dterrain.screenshots=" + str(screenshots).lower(),
                 "-Dterrain.direct=" + str(options.direct).lower(),
@@ -291,7 +293,7 @@ def smoke(cp, options, output, pair=None, meter=None, return_capture=False):
                 "-Dterrain.hills=" + str(options.hills).lower(),
                 "-Dterrain.gpu=" + str(gpu).lower(),
                 "-Dterrain.benchmark=" + str(benchmark).lower(),
-                "-Dnativeterrain.javaOnly=" + str(java_only).lower(),
+                "-Dcesium.javaOnly=" + str(java_only).lower(),
                 "-cp", classpath(libraries), "net.minecraft.launchwrapper.Launch",
                 "--version", "1.8.9", "--username", "TerrainTest", "--accessToken", "0",
                 "--userProperties", "{}", "--gameDir", str(game), "--assetsDir", str(assets),
@@ -339,7 +341,7 @@ def smoke(cp, options, output, pair=None, meter=None, return_capture=False):
             # Zink and the game can still use the system Vulkan driver.
             prefix = "fallback-" + prefix
             env["VK_LAYER_PATH"] = str(home / "tmp")
-            env["NT_VK_VALIDATION"] = "1"
+            env["CESIUM_VK_VALIDATION"] = "1"
         if vulkan:
             if combined:
                 prefix = "m5-" + prefix
@@ -352,7 +354,7 @@ def smoke(cp, options, output, pair=None, meter=None, return_capture=False):
                     validation = path + "/share/vulkan/explicit_layer.d"
                 if validation:
                     env["VK_LAYER_PATH"] = validation
-                env["NT_VK_VALIDATION"] = "1"
+                env["CESIUM_VK_VALIDATION"] = "1"
                 env["VK_LAYER_VALIDATE_SYNC"] = "1"
         if pair:
             env["NT_TIMEOUT"] = "600"
@@ -376,7 +378,7 @@ def smoke(cp, options, output, pair=None, meter=None, return_capture=False):
                                     cwd=game, env=env, stdout=out, stderr=subprocess.STDOUT)
         text = log.read_text(errors="replace")
         for line in text.splitlines():
-            if ("NT_TEST" in line and "NT_TEST samples" not in line) or "[Native Terrain]" in line:
+            if ("NT_TEST" in line and "NT_TEST samples" not in line) or "[Cesium]" in line:
                 print(line)
         if optifine:
             if "OptiFine_1.8.9_HD_U_M5" not in text and "OptiFine 1.8.9_HD_U_M5" not in text:
@@ -411,7 +413,7 @@ def smoke(cp, options, output, pair=None, meter=None, return_capture=False):
                         raise SystemExit(f"Unexpected OptiFine setting {k}. See {log}")
         if fallback and ("Vulkan startup failed, keeping OpenGL" not in text or "Vulkan active" in text):
             raise SystemExit("Vulkan fallback was not exercised. See " + str(log))
-        if vulkan and ("[Native Terrain] Vulkan active" not in text or "Vulkan failure" in text
+        if vulkan and ("[Cesium] Vulkan active" not in text or "Vulkan failure" in text
                        or "Validation Error" in text or "VUID-" in text or "SYNC-HAZARD-" in text):
             raise SystemExit("Vulkan startup or validation failed. See " + str(log))
         if vulkan and options.audit:

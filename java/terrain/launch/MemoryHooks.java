@@ -40,7 +40,7 @@ final class MemoryHooks implements Opcodes {
             if (requests != 1) continue;
             // loadWorld(null, ...) also runs on disconnect. Pass the argument
             // only to the opt-in G1 path so it can tell loads from unloads.
-            if (LOAD.equals(method.desc) && Boolean.getBoolean("nativeterrain.g1WorldLoads")) {
+            if (LOAD.equals(method.desc) && Boolean.getBoolean("cesium.g1WorldLoads")) {
                 if ((method.access & ACC_STATIC) != 0) continue;
                 method.instructions.insertBefore(request, new VarInsnNode(ALOAD, 1));
                 request.desc = "(Ljava/lang/Object;)V";

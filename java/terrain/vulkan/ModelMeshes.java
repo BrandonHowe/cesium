@@ -23,7 +23,7 @@ import org.lwjgl.opengl.GL11;
  * another brightness or tint, or different quads take the original path.
  */
 final class ModelMeshes {
-    private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noModelMeshes");
+    private static final boolean DISABLED = Boolean.getBoolean("cesium.noModelMeshes");
     // Item meshes count down from -1 and labels count up from -1048576.
     private static final int FIRST = -2097152, MAX_MODELS = 64, MAX_VERTICES = 65536;
     private static final EnumFacing[] FACES = EnumFacing.values();
@@ -88,7 +88,7 @@ final class ModelMeshes {
         if (DISABLED || model == null) return false;
         Class<?> type = model.getClass();
         if (Vulkan.TRACE_CACHES && traced.add(type))
-            System.out.println("[Native Terrain] brightness model " + type.getName() + " eligible=" + eligible(type));
+            System.out.println("[Cesium] brightness model " + type.getName() + " eligible=" + eligible(type));
         Entry entry = cache.get(model);
         if (entry == null) {
             if (names >= MAX_MODELS || vertices >= MAX_VERTICES || !eligible(type)) return false;
@@ -190,7 +190,7 @@ final class ModelMeshes {
     static void clear() {
         if (current != null) abandon();
         if ((Vulkan.audit() || Vulkan.TRACE_CACHES) && hits + misses != 0)
-            System.out.println("[Native Terrain] model meshes=" + misses + " reused=" + hits + " changed=" + changed
+            System.out.println("[Cesium] model meshes=" + misses + " reused=" + hits + " changed=" + changed
                     + " vertices=" + vertices);
         if (names > 0) Vulkan.releaseLabels(FIRST - names + 1, names);
         cache.clear();

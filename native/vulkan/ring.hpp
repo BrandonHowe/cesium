@@ -152,7 +152,7 @@ inline void computePoseMatrix(float * __restrict dst, const float * __restrict p
 }
 
 // Immutable per-frame structures for offloading pose matrix math + InstanceData SSBO writes
-// to the TerrainVK-Rec worker thread.
+// to the CesiumVK-Rec worker thread.
 struct alignas(16) PoseParent {
     float m[16];
 };

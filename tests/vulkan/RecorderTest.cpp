@@ -36,7 +36,7 @@ void checkThreadName() {
     if (!expectWorkerName || sawWorkerName) return;
     char name[32]{};
     pthread_getname_np(pthread_self(), name, sizeof(name));
-    if (std::strcmp(name, "TerrainVK-Rec") == 0) sawWorkerName = true;
+    if (std::strcmp(name, "CesiumVK-Rec") == 0) sawWorkerName = true;
 #endif
 }
 } // namespace

@@ -27,8 +27,8 @@ import net.minecraftforge.fml.common.eventhandler.EventPriority;
 import net.minecraftforge.fml.common.eventhandler.IEventListener;
 import net.minecraftforge.fml.common.eventhandler.ListenerList;
 
-/** Unit tests for the Wave 2C runtime helpers: Armor tables, player events, Frames, EntityLight. */
-public final class Wave2CTest {
+/** Unit tests for the player and item frame helpers: Armor tables, player events, Frames, EntityLight. */
+public final class PlayerFramesTest {
     private static Field vulkanOwner() throws Exception {
         Field f = Vulkan.class.getDeclaredField("owner");
         f.setAccessible(true);
@@ -286,8 +286,8 @@ public final class Wave2CTest {
             Armor.clear();
             Frames.clear();
         }
-        System.out.println("PASS Wave 2C runtime tests (Armor tables, player events, Frames, EntityLight)");
+        System.out.println("PASS player and item frame tests (Armor tables, player events, Frames, EntityLight)");
     }
 
-    private Wave2CTest() {}
+    private PlayerFramesTest() {}
 }

@@ -120,11 +120,11 @@ public final class Shadow {
     /** Largest difference accepted between a float here and the same float in OpenGL. */
     static final float EPSILON = 1e-4f;
 
-    private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noShadowState");
-    private static final boolean SKIP_GL = Boolean.parseBoolean(System.getProperty("nativeterrain.skipGL", "true"));
-    private static final boolean VERIFY_ALWAYS = Boolean.getBoolean("nativeterrain.shadowVerify");
-    private static final boolean SAMPLER_DEDUPE = !Boolean.getBoolean("nativeterrain.noSamplerDedupe");
-    private static final boolean SHADOW_TEXGEN = !Boolean.getBoolean("nativeterrain.noShadowTexGen");
+    private static final boolean DISABLED = Boolean.getBoolean("cesium.noShadowState");
+    private static final boolean SKIP_GL = Boolean.parseBoolean(System.getProperty("cesium.skipGL", "true"));
+    private static final boolean VERIFY_ALWAYS = Boolean.getBoolean("cesium.shadowVerify");
+    private static final boolean SAMPLER_DEDUPE = !Boolean.getBoolean("cesium.noSamplerDedupe");
+    private static final boolean SHADOW_TEXGEN = !Boolean.getBoolean("cesium.noShadowTexGen");
 
     private static final ByteBuffer state = ByteBuffer.allocateDirect(STATE_BYTES).order(ByteOrder.nativeOrder());
 
@@ -295,7 +295,7 @@ public final class Shadow {
         pull(false);
         verify = audit || VERIFY_ALWAYS;
         skip = SKIP_GL && !audit;
-        if (skip) System.out.println("[Native Terrain] shadow state defers OpenGL calls");
+        if (skip) System.out.println("[Cesium] shadow state defers OpenGL calls");
     }
 
     /** The renderer is not going to start. Stop mirroring for nothing. */
@@ -316,7 +316,7 @@ public final class Shadow {
 
     static void report() {
         if (verifies + servedReads + filterDedupes + samplerDedupes + pulls + syncs == 0) return;
-        System.out.println("[Native Terrain] shadow state verifies=" + verifies + " mismatches=" + mismatches
+        System.out.println("[Cesium] shadow state verifies=" + verifies + " mismatches=" + mismatches
                 + " matrix error="
                 + Matrices.worst + " served reads=" + servedReads + " filter dedupes=" + filterDedupes
                 + " filter checks=" + filterChecks + " sampler dedupes=" + samplerDedupes

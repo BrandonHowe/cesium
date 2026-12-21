@@ -61,8 +61,8 @@ final class CommandRing {
     private static final int PLATE_BYTES = 20;
     private static final int FILTERS_BYTES = 16;
 
-    static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noCommandRing");
-    static final boolean ASYNC_POSE = !Boolean.getBoolean("nativeterrain.noAsyncPose");
+    static final boolean DISABLED = Boolean.getBoolean("cesium.noCommandRing");
+    static final boolean ASYNC_POSE = !Boolean.getBoolean("cesium.noAsyncPose");
 
     interface Sink {
         void submit(ByteBuffer buffer, int bytes);

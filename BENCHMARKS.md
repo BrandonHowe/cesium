@@ -1,10 +1,10 @@
-# Native Terrain benchmarks
+# Cesium benchmarks
 
 The primary test compares two separately launched **Minecraft 1.8.9 clients** at **1920×1080 fullscreen, 16 chunks and Fancy graphics**. These are offline rendering measurements on one computer. No server was contacted. The 12-player and 72-player scenes approximate a match and a crowded lobby. They do not reproduce a particular map, scoreboard, server, packet stream or modpack.
 
 ## Current build with OptiFine M5
 
-Both clients used the same tuned OptiFine M5 jar with connected textures enabled and shader packs off. The second client also loaded Native Terrain with Vulkan enabled. The island test used 12 logical processors, a 95° field of view and the default resource pack.
+Both clients used the same tuned OptiFine M5 jar with connected textures enabled and shader packs off. The second client also loaded Cesium with Vulkan enabled. The island test used 12 logical processors, a 95° field of view and the default resource pack.
 
 | Offline island scene | M5 FPS | M5 + Vulkan FPS | Speedup | M5 p99 | M5 + Vulkan p99 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -108,7 +108,7 @@ Separate validation runs draw the same game frame through both the Vulkan and Op
 
 ## Reproduce
 
-See [build and GPU requirements](README.md#build). Use your own local copy of OptiFine. The test runs in disposable directories. The following commands keep each pair on the exact same packaged renderer. They take several minutes each.
+See [build and GPU requirements](docs/TESTING.md#build). Use your own local copy of OptiFine. The test runs in disposable directories. The following commands keep each pair on the exact same packaged renderer. They take several minutes each.
 
 ```sh
 OF=/path/to/OptiFine_1.8.9_HD_U_M5.jar
@@ -132,7 +132,7 @@ done
 
 To check new full client logs, use `python3 tools/results.py --pair first-vulkan.log first-baseline.log --pair second-vulkan.log second-baseline.log --out build/results/check`. Each pair must share a trial ID. Save the first two logs before starting the second pair because the individual log names are reused. The `--report` command handles this automatically.
 
-For measurements from a specific world or a permitted online session, see [Frame Meter](README.md#measure-your-own-game). Measure both profiles on the same route and report the resolution, active mods, cap, camera motion and approximate crowd size.
+For measurements from a specific world or a permitted online session, see [Frame Meter](docs/TESTING.md#frame-meter). Measure both profiles on the same route and report the resolution, active mods, cap, camera motion and approximate crowd size.
 
 ## Crowded hub
 
@@ -178,7 +178,7 @@ Allocation per frame was more stable than frame time under load. Each row is the
 | concourse | before | 617 KB (600 to 630) | 14.8 (12 to 19) | 114 ms |
 | concourse | after | 285 KB (267 to 305) | 7.8 (6 to 10) | 94 ms |
 
-Allocation per frame falls by 56% and 54% and young collections by 41% and 47%. Each remaining collection is longer on average, 20 → 25 ms in the hub and 8 → 12 ms in the concourse, so the time spent in them falls by less: 27% and 18%. With `-Dnativeterrain.noUnpackedCalls=true -Dnativeterrain.noNeighborLight=true` the new build allocates 580 and 609 KB per frame again, so those two changes account for the whole difference. The travel scene has few entities and allocates the same in both builds.
+Allocation per frame falls by 56% and 54% and young collections by 41% and 47%. Each remaining collection is longer on average, 20 → 25 ms in the hub and 8 → 12 ms in the concourse, so the time spent in them falls by less: 27% and 18%. With `-Dcesium.noUnpackedCalls=true -Dcesium.noNeighborLight=true` the new build allocates 580 and 609 KB per frame again, so those two changes account for the whole difference. The travel scene has few entities and allocates the same in both builds.
 
 ### Frame times under equal load
 
@@ -227,7 +227,7 @@ OF=/path/to/OptiFine_1.8.9_HD_U_M5.jar
 python3 tools/stutter.py before=build/stutter/before-1.log after=build/stutter/after-1.log
 ```
 
-With the default burst rule, a run fails if a build that counts its world-change requests skips the collection of a single change, skips none or all three of a triple, or reroutes any request while `-Dnativeterrain.keepWorldGc=true` is set. The optional G1 mode tracks entries left to the JVM separately. Add `--jvm-arg=-Dterrain.stutterWorlds=true` to print which worlds are still reachable after each full collection.
+With the default burst rule, a run fails if a build that counts its world-change requests skips the collection of a single change, skips none or all three of a triple, or reroutes any request while `-Dcesium.keepWorldGc=true` is set. The optional G1 mode tracks entries left to the JVM separately. Add `--jvm-arg=-Dterrain.stutterWorlds=true` to print which worlds are still reachable after each full collection.
 
 ## Java 8 collector comparison
 
@@ -297,13 +297,13 @@ Use a local OptiFine 1.8.9 HD U M5 jar and Java 8. The offline harness uses `-Xm
 ```bash
 OF=/path/to/OptiFine_1.8.9_HD_U_M5.jar
 ./build.sh --test --vulkan
-JAR=build/libs/native-terrain-1.8.9-0.1.0-vulkan.jar
+JAR=build/libs/cesium-1.8.9-0.1.0-vulkan.jar
 common=(--jar "$JAR" --with-optifine --optifine "$OF" --single-gl --all-cores)
 flight=(--flight-only --stutter-distance 24)
 g1=(--jvm-arg=-Xms2048m --jvm-arg=-XX:+UseG1GC --jvm-arg=-XX:MaxGCPauseMillis=12
-    --jvm-arg=-XX:+ExplicitGCInvokesConcurrent --jvm-arg=-Dnativeterrain.g1WorldLoads=true)
+    --jvm-arg=-XX:+ExplicitGCInvokesConcurrent --jvm-arg=-Dcesium.g1WorldLoads=true)
 
-./build.sh --stutter fixed-24 "${common[@]}" "${flight[@]}" --jvm-arg=-Dnativeterrain.cacheMiB=384
+./build.sh --stutter fixed-24 "${common[@]}" "${flight[@]}" --jvm-arg=-Dcesium.cacheMiB=384
 ./build.sh --stutter auto-24 "${common[@]}" "${flight[@]}"
 ./build.sh --stutter tuned-24 "${common[@]}" "${flight[@]}" "${g1[@]}"
 python3 tools/stutter.py fixed=build/stutter/fixed-24.log auto=build/stutter/auto-24.log tuned=build/stutter/tuned-24.log
@@ -313,4 +313,4 @@ python3 tools/stutter.py fixed=build/stutter/fixed-24.log auto=build/stutter/aut
     --jvm-arg=-Dterrain.stutterCycles=12 --jvm-arg=-Dterrain.stutterReturn=true
 ```
 
-Use `--jvm-arg=-Dnativeterrain.cacheMiB=1024` to test only the larger logical limit on the installed build. For G1 with ordinary world loads omit the last G1 argument. To pool repeated recordings pass comma-separated paths after each label, for example `python3 tools/stutter.py auto=build/stutter/auto-24.log,build/stutter/auto-24b.log`. Flight-only recordings contribute to travel figures. Rates spanning all three gameplay scenes and world-change medians use only full recordings.
+Use `--jvm-arg=-Dcesium.cacheMiB=1024` to test only the larger logical limit on the installed build. For G1 with ordinary world loads omit the last G1 argument. To pool repeated recordings pass comma-separated paths after each label, for example `python3 tools/stutter.py auto=build/stutter/auto-24.log,build/stutter/auto-24b.log`. Flight-only recordings contribute to travel figures. Rates spanning all three gameplay scenes and world-change medians use only full recordings.

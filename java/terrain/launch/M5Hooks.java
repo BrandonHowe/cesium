@@ -98,7 +98,7 @@ final class M5Hooks implements Opcodes {
             chunk.add(new MethodInsnNode(INVOKEVIRTUAL, type.name, "getChunk", "()" + CHUNK, false));
             chunk.add(new InsnNode(ARETURN));
         }
-        if (!Boolean.getBoolean("nativeterrain.noRebuildCache")) trackUpdates(type);
+        if (!Boolean.getBoolean("cesium.noRebuildCache")) trackUpdates(type);
     }
 
     private static AbstractInsnNode step(AbstractInsnNode n, int count) {
@@ -215,8 +215,8 @@ final class M5Hooks implements Opcodes {
     }
 
     static void patch(ClassNode type, MethodNode method) {
-        patch(type, method, !Boolean.getBoolean("nativeterrain.noM5Bulk"),
-                Boolean.getBoolean("nativeterrain.audit") || Boolean.getBoolean("nativeterrain.verifyWalk"));
+        patch(type, method, !Boolean.getBoolean("cesium.noM5Bulk"),
+                Boolean.getBoolean("cesium.audit") || Boolean.getBoolean("cesium.verifyWalk"));
     }
 
     static void patch(ClassNode type, MethodNode method, boolean enableBulk, boolean auditMode) {
@@ -326,12 +326,12 @@ final class M5Hooks implements Opcodes {
                         new MethodInsnNode(INVOKESTATIC, API, "finish", "()V", false));
             }
         }
-        if (!Boolean.getBoolean("nativeterrain.noM5Reposition")
-                && !Boolean.getBoolean("nativeterrain.noPositionCache")) {
+        if (!Boolean.getBoolean("cesium.noM5Reposition")
+                && !Boolean.getBoolean("cesium.noPositionCache")) {
             patchReposition(method);
         }
-        if (!Boolean.getBoolean("nativeterrain.noM5RebuildSkip")
-                && !Boolean.getBoolean("nativeterrain.noRebuildCache")) {
+        if (!Boolean.getBoolean("cesium.noM5RebuildSkip")
+                && !Boolean.getBoolean("cesium.noRebuildCache")) {
             patchRebuilds(method);
         }
     }

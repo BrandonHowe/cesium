@@ -42,8 +42,8 @@ public final class Players {
         List<?> terrain$layers();
     }
 
-    private static final boolean LAYER_SKIP = !Boolean.getBoolean("nativeterrain.noLayerSkip");
-    private static final boolean BELOW_NAME = !Boolean.getBoolean("nativeterrain.noBelowNameCache");
+    private static final boolean LAYER_SKIP = !Boolean.getBoolean("cesium.noLayerSkip");
+    private static final boolean BELOW_NAME = !Boolean.getBoolean("cesium.noBelowNameCache");
 
     private static final ClassValue<Boolean> STOCK_SET_BRIGHTNESS = new ClassValue<Boolean>() {
         @Override protected Boolean computeValue(Class<?> type) {
@@ -232,7 +232,7 @@ public final class Players {
 
     static void report() {
         if (layersSkipped + layersRun + scoreHits + scoreMisses != 0) {
-            System.out.println("[Native Terrain] player layers skipped=" + layersSkipped
+            System.out.println("[Cesium] player layers skipped=" + layersSkipped
                     + " run=" + layersRun + " brightSkipped=" + brightnessSkipped
                     + " belowNameHits=" + scoreHits + " misses=" + scoreMisses
                     + (layerAudited + scoreAudited != 0 ? " audited=" + layerAudited + "/" + scoreAudited : ""));

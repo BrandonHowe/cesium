@@ -21,9 +21,9 @@ public final class WorldMemory {
     static final long BURST_NANOS = 1_000_000_000L;
     /** Growth since the last world-change request returned. From here on even a repeat runs. */
     static final long REDUNDANT = 16 * MIB;
-    private static final boolean KEEP = Boolean.getBoolean("nativeterrain.keepWorldGc");
+    private static final boolean KEEP = Boolean.getBoolean("cesium.keepWorldGc");
     private static final MemoryPoolMXBean OLD = oldGeneration();
-    private static final boolean G1_LOADS = Boolean.getBoolean("nativeterrain.g1WorldLoads")
+    private static final boolean G1_LOADS = Boolean.getBoolean("cesium.g1WorldLoads")
             && OLD != null && "G1 Old Gen".equals(OLD.getName());
     private static long last, requested, collected, automatic;
     private static long oldAfterRequest = -1;

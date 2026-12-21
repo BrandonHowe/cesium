@@ -12,7 +12,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
-CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")).resolve() / "native-terrain"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")).resolve() / "cesium"
 JDK = Path(os.environ["JAVA_HOME"]).resolve()
 JAVA = str(JDK / "bin/java")
 JAVAC = str(JDK / "bin/javac")
@@ -21,7 +21,7 @@ VERSION = "0.1.0"
 
 def artifact(native, vulkan=False):
     classifier = "-vulkan" if vulkan else "" if native else "-java"
-    return BUILD / "libs" / ("native-terrain-1.8.9-" + VERSION + classifier + ".jar")
+    return BUILD / "libs" / ("cesium-1.8.9-" + VERSION + classifier + ".jar")
 
 
 def digest(path):
@@ -103,7 +103,7 @@ def build(cp, native, vulkan=False):
         if native:
             if platform.system() != "Linux" or platform.machine() != "x86_64":
                 raise SystemExit("Native builds require Linux x86_64. Use ./build.sh --java-only.")
-            lib = classes / "natives/linux-x86_64/libnativeterrain.so"
+            lib = classes / "natives/linux-x86_64/libcesium.so"
             lib.parent.mkdir(parents=True)
             subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O3",
                             "-fPIC", "-fvisibility=hidden", "-fno-exceptions", "-fno-rtti",
@@ -121,12 +121,37 @@ def build(cp, native, vulkan=False):
             if vulkan:
                 from vulkan import compile_backend, shader_compiler
                 shader_compiler(dependencies("vulkan.lock"), headers, classes)
-                compile_backend(ROOT, headers, JDK, lib.with_name("libterrainvk.so"))
+                compile_backend(ROOT, headers, JDK, lib.with_name("libcesiumvk.so"))
+            chain = windows_toolchain()
+            if chain:
+                from windows import build_terrain, build_vulkan
+                dlls = classes / "natives/windows-x86_64"
+                build_terrain(chain, ROOT, headers, JDK, dlls / "cesium.dll")
+                if vulkan:
+                    build_vulkan(chain, ROOT, headers, JDK, dlls / "cesiumvk.dll", dependencies("windows.lock"))
         shutil.copytree(ROOT / "resources", classes, dirs_exist_ok=True)
+        shutil.copy(ROOT / "LICENSE", classes / "LICENSE")
         manifest = ("Manifest-Version: 1.0\r\n"
                     "FMLCorePlugin: terrain.launch.TerrainPlugin\r\n"
                     "FMLCorePluginContainsFMLMod: true\r\n\r\n")
         return package(work, classes, output, manifest)
+
+
+WINDOWS = {"mode": "auto"}
+
+
+def windows_toolchain():
+    """The MinGW-w64 cross compiler, found once. Missing is fatal only with --windows."""
+    if "chain" not in WINDOWS:
+        from windows import toolchain
+        mode = WINDOWS["mode"]
+        WINDOWS["chain"] = None if mode == "off" else toolchain(mode == "required")
+        if WINDOWS["chain"] is None and mode == "required":
+            raise SystemExit("--windows needs x86_64-w64-mingw32-g++ (MINGW_CXX) or nix pkgsCross.")
+        if WINDOWS["chain"] is None and mode == "auto":
+            print("Warning: no MinGW-w64 toolchain, packaging Linux natives only. "
+                  "Use --windows to require Windows natives.", flush=True)
+    return WINDOWS["chain"]
 
 
 def package(work, classes, output, manifest):
@@ -151,6 +176,7 @@ def build_meter(cp, test):
         work = Path(temp)
         classes = work / "classes"
         compile_java((ROOT / "java/terrain/meter").glob("*.java"), cp, classes)
+        shutil.copy(ROOT / "LICENSE", classes / "LICENSE")
         package(work, classes, output, "Manifest-Version: 1.0\r\n\r\n")
         if test:
             tests = work / "tests"
@@ -172,7 +198,10 @@ def main():
     parser.add_argument("--audit", action="store_true", help="compare the Vulkan frame with simultaneous OpenGL output")
     parser.add_argument("--screenshots", action="store_true",
                         help="save matching, untimed 1080p views from separate stock or OptiFine and Vulkan clients")
-    parser.add_argument("--java-only", action="store_true", help="omit the Linux JNI library")
+    parser.add_argument("--java-only", action="store_true", help="omit the native libraries")
+    parser.add_argument("--windows", action="store_true",
+                        help="require the Windows x86-64 natives (otherwise added when MinGW-w64 is available)")
+    parser.add_argument("--no-windows", action="store_true", help="package only the Linux natives")
     parser.add_argument("--meter", action="store_true",
                         help="build the independent Java frame-time recorder, optionally test with --smoke")
     parser.add_argument("--test", action="store_true", help="test the packaged mod")
@@ -203,12 +232,14 @@ def main():
     parser.add_argument("--jar", type=Path, metavar="JAR",
                         help="with --stutter, test this already built renderer jar instead of the current sources")
     parser.add_argument("--control", action="store_true",
-                        help="with --stutter, run the client without Native Terrain")
+                        help="with --stutter, run the client without Cesium")
     parser.add_argument("--jvm-arg", action="append", default=[], metavar="ARG",
                         help="extra JVM argument for the isolated test client, repeatable")
     parser.add_argument("--resolution", metavar="WIDTHxHEIGHT", help="override resolution in a comparison run")
     parser.add_argument("--timings", action="store_true", help="enable optional Vulkan GPU timestamp queries in tests")
     parser.add_argument("--all-cores", action="store_true", help="let the test JVM use the host CPU count and GC defaults")
+    parser.add_argument("--default-flags", action="store_true",
+                        help="launch without -Dcesium.vulkan/-Dcesium.optifine to test zero-config defaults")
     parser.add_argument("--single-gl", action="store_true", help="disable Mesa GL threading in the Vulkan test client")
     parser.add_argument("--fixed-entities", action="store_true",
                         help="control mob spawning and add a 100-mob shot to comparison runs")
@@ -221,6 +252,9 @@ def main():
                         help="also load that M5 jar in the Vulkan comparison client for connected textures")
     parser.add_argument("--optifine-defaults", action="store_true", help="use default OptiFine performance options")
     args = parser.parse_args()
+    if args.windows and (args.no_windows or args.java_only):
+        parser.error("--windows adds natives and excludes --no-windows and --java-only")
+    WINDOWS["mode"] = "required" if args.windows else "off" if args.no_windows else "auto"
     if args.check_shaders:
         args.with_optifine = args.islands = args.screenshots = True
     if args.with_optifine:
@@ -355,8 +389,8 @@ def main():
             for mode in ("g1", "parallel", "keep", "small"):
                 collector = "-XX:+UseParallelGC" if mode == "parallel" else "-XX:+UseG1GC"
                 heap = "-Xmx256m" if mode == "small" else "-Xmx1536m"
-                subprocess.run([JAVA, "-Xms64m", heap, collector, "-Dnativeterrain.g1WorldLoads=true",
-                                "-Dnativeterrain.keepWorldGc=" + str(mode == "keep").lower(),
+                subprocess.run([JAVA, "-Xms64m", heap, collector, "-Dcesium.g1WorldLoads=true",
+                                "-Dcesium.keepWorldGc=" + str(mode == "keep").lower(),
                                 "-cp", classpath([tmp, test_cp]), "terrain.client.WorldMemoryTest", mode],
                                check=True, timeout=30)
             if args.vulkan:
@@ -369,13 +403,13 @@ def main():
                                     "-I" + str(ROOT / "native/vulkan"), ROOT / "tests/vulkan" / (case + ".cpp"),
                                     "-o", check], check=True)
                     subprocess.run([check], check=True)
-                subprocess.run([JAVA, "-Dnativeterrain.vulkan=true", "-cp", classpath([tmp, test_cp]),
+                subprocess.run([JAVA, "-Dcesium.vulkan=true", "-cp", classpath([tmp, test_cp]),
                                 "terrain.vulkan.HookTest"], check=True)
-                subprocess.run([JAVA, "-Dnativeterrain.vulkan=true", "-cp", classpath([tmp, test_cp]),
+                subprocess.run([JAVA, "-Dcesium.vulkan=true", "-cp", classpath([tmp, test_cp]),
                                 "terrain.vulkan.TileCacheTest"], check=True)
-                subprocess.run([JAVA, "-Dnativeterrain.vulkan=true", "-cp", classpath([tmp, test_cp]),
+                subprocess.run([JAVA, "-Dcesium.vulkan=true", "-cp", classpath([tmp, test_cp]),
                                 "terrain.vulkan.ShadowTest"], check=True)
-                subprocess.run([JAVA, "-Dnativeterrain.vulkan=true", "-cp", classpath([tmp, test_cp]),
+                subprocess.run([JAVA, "-Dcesium.vulkan=true", "-cp", classpath([tmp, test_cp]),
                                 "terrain.vulkan.CommandRingTest"], check=True)
                 compiler, flags = packages()
                 occlusion = Path(tmp) / "OcclusionTest"

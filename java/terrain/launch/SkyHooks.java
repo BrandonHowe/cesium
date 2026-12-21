@@ -44,7 +44,7 @@ final class SkyHooks implements Opcodes {
             save.name = lookup.name;
             method.instructions.insert(ready, hook("valid", "(Z" + KEY + ")Z"));
             method.instructions.insert(result, hook("remember", "(" + KEY + ")V"));
-            if (!Boolean.getBoolean("nativeterrain.noTemperature")) {
+            if (!Boolean.getBoolean("cesium.noTemperature")) {
                 for (AbstractInsnNode n : method.instructions.toArray()) {
                     if (n.getOpcode() != INVOKEVIRTUAL) continue;
                     MethodInsnNode call = (MethodInsnNode) n;

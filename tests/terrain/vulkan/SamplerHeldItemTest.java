@@ -18,12 +18,12 @@ import net.minecraft.item.Item;
 import net.minecraft.util.EnumFacing;
 
 /**
- * Runtime unit tests for Wave 5A optimizations:
+ * Runtime unit tests for sampler and held item optimizations:
  * - Vulkan.samplerChanged() no-op suppression avoids CommandRing flush, plate scan, and JNI resetSampler
  * - ItemMeshes.renderHeldItem expanded support for SimpleBakedModel and ItemLayerModel$BakedModel
  *   (including custom THIRD_PERSON transforms and first-miss warm-up)
  */
-public final class Wave5ATest {
+public final class SamplerHeldItemTest {
     private static Field vulkanOwner() throws Exception {
         Field f = Vulkan.class.getDeclaredField("owner");
         f.setAccessible(true);
@@ -186,8 +186,8 @@ public final class Wave5ATest {
         } finally {
             owner.set(null, previous);
         }
-        System.out.println("PASS Wave 5A runtime tests (samplerChanged no-op bypass, SimpleBakedModel & BakedModel held items)");
+        System.out.println("PASS sampler and held item tests (samplerChanged no-op bypass, SimpleBakedModel & BakedModel held items)");
     }
 
-    private Wave5ATest() {}
+    private SamplerHeldItemTest() {}
 }

@@ -124,9 +124,9 @@ final class VulkanHooks implements Opcodes {
                         || ENTITY_LIGHT.equals(((MethodInsnNode) n).owner))) return false;
             }
         }
-        boolean vertices = !Boolean.getBoolean("nativeterrain.noVertices");
+        boolean vertices = !Boolean.getBoolean("cesium.noVertices");
         if (vertices && VertexHooks.WRITER.equals(type.name)) return VertexHooks.patchWriter(type);
-        boolean flags = !Boolean.getBoolean("nativeterrain.noPlayerFlags");
+        boolean flags = !Boolean.getBoolean("cesium.noPlayerFlags");
         if (flags && "net/minecraft/client/entity/EntityOtherPlayerMP".equals(type.name))
             return stampVisuals(type);
         boolean visuals = flags && (type.name.startsWith("net/minecraft/client/renderer/entity/")
@@ -134,12 +134,12 @@ final class VulkanHooks implements Opcodes {
         boolean changed = false;
         boolean minecraft = "net/minecraft/client/Minecraft".equals(type.name);
         boolean armor = "net/minecraft/client/renderer/entity/layers/LayerArmorBase".equals(type.name);
-        boolean armorCache = !Boolean.getBoolean("nativeterrain.noArmorCache");
+        boolean armorCache = !Boolean.getBoolean("cesium.noArmorCache");
         boolean biped = armorCache && "net/minecraft/client/model/ModelBiped".equals(type.name);
         boolean living = "net/minecraft/client/renderer/entity/RendererLivingEntity".equals(type.name);
         boolean simpleTint = living && constantTint(type);
         boolean playerLight = "net/minecraft/client/renderer/entity/RenderManager".equals(type.name)
-                && !Boolean.getBoolean("nativeterrain.noPlayerLight");
+                && !Boolean.getBoolean("cesium.noPlayerLight");
         for (Object obj : type.methods) {
             MethodNode method = (MethodNode) obj;
             if ("net/minecraft/client/settings/GameSettings".equals(type.name)
@@ -170,10 +170,10 @@ final class VulkanHooks implements Opcodes {
             if (vertices) changed |= VertexHooks.fuse(type.name, method);
             if ("net/minecraft/client/renderer/texture/AbstractTexture".equals(type.name) &&
                     "func_174937_a".equals(method.name) && "(ZZ)V".equals(method.desc) &&
-                    !Boolean.getBoolean("nativeterrain.noFilters")) changed |= filterPair(method);
+                    !Boolean.getBoolean("cesium.noFilters")) changed |= filterPair(method);
             if ("net/minecraft/client/renderer/WorldVertexBufferUploader".equals(type.name) &&
                     "func_181679_a".equals(method.name) && ("(L" + VertexHooks.WRITER + ";)V").equals(method.desc)
-                    && !Boolean.getBoolean("nativeterrain.noUpload")) {
+                    && !Boolean.getBoolean("cesium.noUpload")) {
                 LabelNode normal = new LabelNode();
                 InsnList body = new InsnList();
                 body.add(new VarInsnNode(ALOAD, 1));
@@ -222,7 +222,7 @@ final class VulkanHooks implements Opcodes {
             }
             if (type.name.equals("net/minecraft/client/renderer/BlockModelRenderer")
                     && method.name.equals("func_178262_a") && method.desc.equals("(L" + MODEL + ";FFFF)V")
-                    && !Boolean.getBoolean("nativeterrain.noModelMeshes")) {
+                    && !Boolean.getBoolean("cesium.noModelMeshes")) {
                 modelMesh(method);
                 changed = true;
             }

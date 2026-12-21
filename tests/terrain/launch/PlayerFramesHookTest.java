@@ -19,7 +19,7 @@ import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.BasicVerifier;
 
 /** Bytecode tests for the RenderPlayer event, item frame holder and entity light hooks. */
-public final class Wave2CHookTest implements Opcodes {
+public final class PlayerFramesHookTest implements Opcodes {
     private static final String PLAYER = "net/minecraft/client/renderer/entity/RenderPlayer";
     private static final String FRAME = "net/minecraft/client/renderer/tileentity/RenderItemFrame";
     private static final String ITEM = "net/minecraft/entity/item/EntityItem";
@@ -206,7 +206,7 @@ public final class Wave2CHookTest implements Opcodes {
     }
 
     private static ClassNode game(String name) throws Exception {
-        try (InputStream in = Wave2CHookTest.class.getResourceAsStream("/" + name + ".class")) {
+        try (InputStream in = PlayerFramesHookTest.class.getResourceAsStream("/" + name + ".class")) {
             if (in == null) throw new AssertionError("Missing class resource " + name);
             ClassNode type = new ClassNode(ASM5);
             new ClassReader(in).accept(type, 0);
@@ -246,8 +246,8 @@ public final class Wave2CHookTest implements Opcodes {
         testPlayerEvents();
         testFrameShapes();
         testGameClasses();
-        System.out.println("PASS Wave 2C bytecode tests (player events, item frame holder, entity light)");
+        System.out.println("PASS player and item frame bytecode tests (player events, item frame holder, entity light)");
     }
 
-    private Wave2CHookTest() {}
+    private PlayerFramesHookTest() {}
 }

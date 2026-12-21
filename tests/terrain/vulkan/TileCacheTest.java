@@ -23,7 +23,7 @@ import org.objectweb.asm.tree.VarInsnNode;
 import terrain.launch.TerrainTransformer;
 
 /**
- * Unit tests for Wave 1B: TileHooks bytecode transforms (against real SRG
+ * Unit tests for TileHooks bytecode transforms (against real SRG
  * classes plus Forge/OptiFine-shaped variants), TextureManager epoch cache,
  * Tiles light/box helpers, Signs key/stability logic, and Skulls/Banner caches.
  */
@@ -74,7 +74,7 @@ public final class TileCacheTest implements Opcodes {
                         || "terrain/vulkan/Skulls".equals(call.owner)) {
                     String sig = call.owner + "." + call.name + call.desc;
                     if (!API.contains(sig)) {
-                        throw new AssertionError("Invalid Wave 1B hook target: " + sig + " in " + mapped);
+                        throw new AssertionError("Invalid TileHooks target: " + sig + " in " + mapped);
                     }
                 }
             }
@@ -440,6 +440,6 @@ public final class TileCacheTest implements Opcodes {
         testLightEpochsAndBoxCheck();
         testSignsLogic();
         testSkullsAndBanners();
-        System.out.println("PASS Wave 1B tile/sign/skull/texture cache and bytecode tests");
+        System.out.println("PASS tile/sign/skull/texture cache and bytecode tests");
     }
 }

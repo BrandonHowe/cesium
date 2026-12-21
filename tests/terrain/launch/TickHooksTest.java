@@ -19,7 +19,7 @@ import org.objectweb.asm.tree.analysis.BasicVerifier;
 import org.objectweb.asm.util.CheckClassAdapter;
 
 /**
- * Bytecode verification tests for Wave 6A TickHooks:
+ * Bytecode verification tests for TickHooks:
  * - Real 1.8.9 Forge classes (World, WorldClient, FontRenderer, WorldRenderer, EntityArmorStand)
  * - Idempotency, BasicVerifier, CheckClassAdapter frame verification
  * - OptiFine M5 quadSprites shape for WorldRenderer.func_181674_a
@@ -96,7 +96,7 @@ public final class TickHooksTest implements Opcodes {
         if (countCall(activeChunks, OPT, "reuseActiveChunks") != 1
                 || countCall(activeChunks, OPT, "recordActiveChunks") != 1)
             throw new AssertionError("Missing TickOpt active-chunk hooks in World.func_72903_x");
-        if (Boolean.getBoolean("nativeterrain.vulkan")
+        if (Boolean.getBoolean("cesium.vulkan")
                 && countCall(activeChunks, "terrain/vulkan/Vulkan", "clientRadius") != 1)
             throw new AssertionError("VisibilityHooks.centers broken in World.func_72903_x");
         MethodNode collisions = findMethod(worldNode, "func_72945_a",
@@ -260,8 +260,8 @@ public final class TickHooksTest implements Opcodes {
 
     private static void testKillSwitches() throws Exception {
         // 1. noActiveChunkCache (still allows World collision patch unless noFastCollision is also set)
-        System.setProperty("nativeterrain.noActiveChunkCache", "true");
-        System.setProperty("nativeterrain.noFastCollision", "true");
+        System.setProperty("cesium.noActiveChunkCache", "true");
+        System.setProperty("cesium.noFastCollision", "true");
         try {
             if (TickHooks.targets("net.minecraft.world.World")
                     || TickHooks.targets("net.minecraft.client.multiplayer.WorldClient"))
@@ -273,12 +273,12 @@ public final class TickHooksTest implements Opcodes {
             new ClassReader(readClass("net/minecraft/client/multiplayer/WorldClient")).accept(wc, 0);
             if (TickHooks.patch(wc)) throw new AssertionError("WorldClient patched despite noActiveChunkCache");
         } finally {
-            System.clearProperty("nativeterrain.noActiveChunkCache");
-            System.clearProperty("nativeterrain.noFastCollision");
+            System.clearProperty("cesium.noActiveChunkCache");
+            System.clearProperty("cesium.noFastCollision");
         }
 
         // 1b. noFastParticleTick
-        System.setProperty("nativeterrain.noFastParticleTick", "true");
+        System.setProperty("cesium.noFastParticleTick", "true");
         try {
             if (TickHooks.targets("net.minecraft.client.particle.EffectRenderer"))
                 throw new AssertionError("noFastParticleTick failed to disable target");
@@ -286,11 +286,11 @@ public final class TickHooksTest implements Opcodes {
             new ClassReader(readClass("net/minecraft/client/particle/EffectRenderer")).accept(fx, 0);
             if (TickHooks.patch(fx)) throw new AssertionError("EffectRenderer patched despite noFastParticleTick");
         } finally {
-            System.clearProperty("nativeterrain.noFastParticleTick");
+            System.clearProperty("cesium.noFastParticleTick");
         }
 
         // 2. noFontAllocFix
-        System.setProperty("nativeterrain.noFontAllocFix", "true");
+        System.setProperty("cesium.noFontAllocFix", "true");
         try {
             if (TickHooks.targets("net.minecraft.client.gui.FontRenderer"))
                 throw new AssertionError("noFontAllocFix failed to disable target");
@@ -298,11 +298,11 @@ public final class TickHooksTest implements Opcodes {
             new ClassReader(readClass("net/minecraft/client/gui/FontRenderer")).accept(font, 0);
             if (TickHooks.patch(font)) throw new AssertionError("FontRenderer patched despite noFontAllocFix");
         } finally {
-            System.clearProperty("nativeterrain.noFontAllocFix");
+            System.clearProperty("cesium.noFontAllocFix");
         }
 
         // 3. noFastQuadSort
-        System.setProperty("nativeterrain.noFastQuadSort", "true");
+        System.setProperty("cesium.noFastQuadSort", "true");
         try {
             if (TickHooks.targets("net.minecraft.client.renderer.WorldRenderer"))
                 throw new AssertionError("noFastQuadSort failed to disable target");
@@ -310,11 +310,11 @@ public final class TickHooksTest implements Opcodes {
             new ClassReader(readClass("net/minecraft/client/renderer/WorldRenderer")).accept(wr, 0);
             if (TickHooks.patch(wr)) throw new AssertionError("WorldRenderer patched despite noFastQuadSort");
         } finally {
-            System.clearProperty("nativeterrain.noFastQuadSort");
+            System.clearProperty("cesium.noFastQuadSort");
         }
 
         // 4. noStandTickFast
-        System.setProperty("nativeterrain.noStandTickFast", "true");
+        System.setProperty("cesium.noStandTickFast", "true");
         try {
             if (TickHooks.targets("net.minecraft.entity.item.EntityArmorStand"))
                 throw new AssertionError("noStandTickFast failed to disable target");
@@ -322,11 +322,11 @@ public final class TickHooksTest implements Opcodes {
             new ClassReader(readClass("net/minecraft/entity/item/EntityArmorStand")).accept(stand, 0);
             if (TickHooks.patch(stand)) throw new AssertionError("EntityArmorStand patched despite noStandTickFast");
         } finally {
-            System.clearProperty("nativeterrain.noStandTickFast");
+            System.clearProperty("cesium.noStandTickFast");
         }
 
         // 5. noFastParticleLight
-        System.setProperty("nativeterrain.noFastParticleLight", "true");
+        System.setProperty("cesium.noFastParticleLight", "true");
         try {
             if (TickHooks.targets("net.minecraft.client.particle.EntityFX"))
                 throw new AssertionError("noFastParticleLight failed to disable target");
@@ -334,11 +334,11 @@ public final class TickHooksTest implements Opcodes {
             new ClassReader(readClass("net/minecraft/client/particle/EntityFX")).accept(efx, 0);
             if (TickHooks.patch(efx)) throw new AssertionError("EntityFX patched despite noFastParticleLight");
         } finally {
-            System.clearProperty("nativeterrain.noFastParticleLight");
+            System.clearProperty("cesium.noFastParticleLight");
         }
 
         // 6. noChatTextCache
-        System.setProperty("nativeterrain.noChatTextCache", "true");
+        System.setProperty("cesium.noChatTextCache", "true");
         try {
             if (TickHooks.targets("net.minecraft.client.gui.GuiNewChat"))
                 throw new AssertionError("noChatTextCache failed to disable target");
@@ -346,11 +346,11 @@ public final class TickHooksTest implements Opcodes {
             new ClassReader(readClass("net/minecraft/client/gui/GuiNewChat")).accept(chat, 0);
             if (TickHooks.patch(chat)) throw new AssertionError("GuiNewChat patched despite noChatTextCache");
         } finally {
-            System.clearProperty("nativeterrain.noChatTextCache");
+            System.clearProperty("cesium.noChatTextCache");
         }
 
         // 7. noBossNameCache
-        System.setProperty("nativeterrain.noBossNameCache", "true");
+        System.setProperty("cesium.noBossNameCache", "true");
         try {
             if (TickHooks.targets("net.minecraft.entity.boss.BossStatus"))
                 throw new AssertionError("noBossNameCache failed to disable target");
@@ -358,11 +358,11 @@ public final class TickHooksTest implements Opcodes {
             new ClassReader(readClass("net/minecraft/entity/boss/BossStatus")).accept(boss, 0);
             if (TickHooks.patch(boss)) throw new AssertionError("BossStatus patched despite noBossNameCache");
         } finally {
-            System.clearProperty("nativeterrain.noBossNameCache");
+            System.clearProperty("cesium.noBossNameCache");
         }
 
         // 8. noFastScoreboard
-        System.setProperty("nativeterrain.noFastScoreboard", "true");
+        System.setProperty("cesium.noFastScoreboard", "true");
         try {
             if (TickHooks.targets("net.minecraft.client.gui.GuiIngame"))
                 throw new AssertionError("noFastScoreboard failed to disable target");
@@ -370,7 +370,7 @@ public final class TickHooksTest implements Opcodes {
             new ClassReader(readClass("net/minecraft/client/gui/GuiIngame")).accept(ingame, 0);
             if (TickHooks.patch(ingame)) throw new AssertionError("GuiIngame patched despite noFastScoreboard");
         } finally {
-            System.clearProperty("nativeterrain.noFastScoreboard");
+            System.clearProperty("cesium.noFastScoreboard");
         }
     }
 
@@ -383,6 +383,6 @@ public final class TickHooksTest implements Opcodes {
         } catch (Exception e) {
             throw new AssertionError(e);
         }
-        System.out.println("PASS Wave 6A/8B/9B-2 TickHooks (World, WorldClient, EffectRenderer, EntityFX, GuiNewChat, BossStatus, GuiIngame, FontRenderer, WorldRenderer, EntityArmorStand)");
+        System.out.println("PASS TickHooks (World, WorldClient, EffectRenderer, EntityFX, GuiNewChat, BossStatus, GuiIngame, FontRenderer, WorldRenderer, EntityArmorStand)");
     }
 }

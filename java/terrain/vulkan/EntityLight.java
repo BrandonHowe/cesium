@@ -32,10 +32,10 @@ import net.minecraft.world.WorldType;
  * the same two calls the same coordinates.
  */
 public final class EntityLight {
-    private static final boolean TINT = !Boolean.getBoolean("nativeterrain.noTintSkip");
-    private static final boolean EYE = !Boolean.getBoolean("nativeterrain.noEntityLight");
-    private static final boolean EYE_CACHE = !Boolean.getBoolean("nativeterrain.noEntityLightCache");
-    private static final boolean BLOCK_LOADED = !Boolean.getBoolean("nativeterrain.noEntityBlockPos");
+    private static final boolean TINT = !Boolean.getBoolean("cesium.noTintSkip");
+    private static final boolean EYE = !Boolean.getBoolean("cesium.noEntityLight");
+    private static final boolean EYE_CACHE = !Boolean.getBoolean("cesium.noEntityLightCache");
+    private static final boolean BLOCK_LOADED = !Boolean.getBoolean("cesium.noEntityBlockPos");
     private static final String MULTIPLIER = "func_77030_a", BRIGHTNESS = "func_70013_c", LIGHT = "func_70070_b";
     private static final int CACHE_SIZE = 1024;
     private static final int CACHE_MASK = CACHE_SIZE - 1;
@@ -313,7 +313,7 @@ public final class EntityLight {
 
     static void report() {
         if (tintSkipped + tintAudited + lightFast + lightAudited + blockLoadedFast + blockLoadedAudited != 0)
-            System.out.println("[Native Terrain] entity light tintSkipped=" + tintSkipped + " eyeFast=" + lightFast
+            System.out.println("[Cesium] entity light tintSkipped=" + tintSkipped + " eyeFast=" + lightFast
                     + (lightCacheHits != 0 ? " (cached=" + lightCacheHits + ")" : "")
                     + " blockLoaded=" + blockLoadedFast
                     + (tintAudited + lightAudited + blockLoadedAudited != 0

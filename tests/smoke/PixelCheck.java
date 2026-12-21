@@ -14,7 +14,7 @@ final class PixelCheck {
     private PixelCheck() {}
 
     private static ByteBuffer image(RenderWorldLastEvent event, boolean batched) {
-        NativeTerrain.enabled = batched;
+        Cesium.enabled = batched;
         Minecraft mc = Minecraft.func_71410_x();
         int width = mc.field_71443_c, height = mc.field_71440_d;
         ByteBuffer result = Geometry.direct(width * height * 4);
@@ -43,37 +43,37 @@ final class PixelCheck {
     }
 
     static void compare(RenderWorldLastEvent event) {
-        boolean original = NativeTerrain.enabled;
-        boolean indirect = NativeTerrain.indirect;
-        boolean quads = NativeTerrain.quads;
+        boolean original = Cesium.enabled;
+        boolean indirect = Cesium.indirect;
+        boolean quads = Cesium.quads;
         try {
             compareMode(event);
             if (Boolean.getBoolean("terrain.variants")) {
                 if (!org.lwjgl.opengl.GLContext.getCapabilities().OpenGL43)
                     throw new AssertionError("NT_TEST OpenGL 4.3 required for indirect comparison");
-                NativeTerrain.indirect = true;
-                NativeTerrain.quads = false;
+                Cesium.indirect = true;
+                Cesium.quads = false;
                 compareMode(event);
-                NativeTerrain.indirect = false;
-                NativeTerrain.quads = true;
+                Cesium.indirect = false;
+                Cesium.quads = true;
                 compareMode(event);
             }
         } finally {
-            NativeTerrain.enabled = original;
-            NativeTerrain.indirect = indirect;
-            NativeTerrain.quads = quads;
+            Cesium.enabled = original;
+            Cesium.indirect = indirect;
+            Cesium.quads = quads;
         }
     }
 
     private static void compareMode(RenderWorldLastEvent event) {
         int vb = GL11.glGetInteger(GL15.GL_ARRAY_BUFFER_BINDING);
         int eb = GL11.glGetInteger(GL15.GL_ELEMENT_ARRAY_BUFFER_BINDING);
-        int count = NativeTerrain.batched;
+        int count = Cesium.batched;
         ByteBuffer reference = image(event, false);
         ByteBuffer actual = image(event, true);
         if (vb != GL11.glGetInteger(GL15.GL_ARRAY_BUFFER_BINDING)
                 || eb != GL11.glGetInteger(GL15.GL_ELEMENT_ARRAY_BUFFER_BINDING)
-                || GL11.glGetError() != GL11.GL_NO_ERROR || NativeTerrain.batched <= count)
+                || GL11.glGetError() != GL11.GL_NO_ERROR || Cesium.batched <= count)
             throw new AssertionError("NT_TEST wrong GL state or no geometry");
         int drawn = 0, diff = 0, large = 0, missing = 0;
         for (int i = 0; i < reference.limit(); i += 4) {
@@ -88,7 +88,7 @@ final class PixelCheck {
         }
         System.out.println("NT_TEST pixels covered=" + drawn + " changed=" + diff
                 + " deltaOver3=" + large + " coverageMismatch=" + missing
-                + " backend=" + (NativeTerrain.indirect ? "indirect" : NativeTerrain.quads ? "quads" : "indexed"));
+                + " backend=" + (Cesium.indirect ? "indirect" : Cesium.quads ? "quads" : "indexed"));
         if (drawn < 10000 || large > drawn / 200 || missing > drawn / 1000)
             throw new AssertionError("NT_TEST significant shading or coverage mismatch");
     }

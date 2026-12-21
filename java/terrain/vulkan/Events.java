@@ -30,7 +30,7 @@ public final class Events {
     public static final int PLAYER_POST = 5;
     private static final int COUNT = 6;
     private static final int ALL_IDLE = (1 << 4) - 1;
-    private static final boolean PLAYERS = !Boolean.getBoolean("nativeterrain.noPlayerEventSkip");
+    private static final boolean PLAYERS = !Boolean.getBoolean("cesium.noPlayerEventSkip");
 
     private static final Event[] PROTOTYPES = new Event[COUNT];
     private static final int BUS;
@@ -44,7 +44,7 @@ public final class Events {
     static {
         int bus = -1;
         boolean ready = false;
-        if (!Boolean.getBoolean("nativeterrain.noEventSkip")) {
+        if (!Boolean.getBoolean("cesium.noEventSkip")) {
             try {
                 Field id = MinecraftForge.EVENT_BUS.getClass().getDeclaredField("busID");
                 id.setAccessible(true);
@@ -248,7 +248,7 @@ public final class Events {
 
     static void report() {
         if (skipped + posted + auditChecks + playerSkipped + playerPosted + playerSpecialsCalled != 0)
-            System.out.println("[Native Terrain] Forge events idle=" + skipped + " posted=" + posted
+            System.out.println("[Cesium] Forge events idle=" + skipped + " posted=" + posted
                     + " player idle=" + playerSkipped + " posted=" + playerPosted
                     + (playerSpecialsCalled != 0 ? " playerSpecials=" + playerSpecialsCalled : "")
                     + (auditChecks != 0 ? " audited=" + auditChecks : ""));

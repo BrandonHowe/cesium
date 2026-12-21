@@ -32,7 +32,7 @@ final class DirectCalls implements Opcodes {
     private static final String TARGET = "terrain/vulkan/ForgeCalls";
     private static final String ARGS = "[Ljava/lang/Object;)";
     private static final String OBJECT = "Ljava/lang/Object;";
-    private static final boolean UNPACK = !Boolean.getBoolean("nativeterrain.noUnpackedCalls");
+    private static final boolean UNPACK = !Boolean.getBoolean("cesium.noUnpackedCalls");
 
     private DirectCalls() {}
 

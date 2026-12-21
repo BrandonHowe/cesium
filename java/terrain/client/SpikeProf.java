@@ -77,8 +77,8 @@ public final class SpikeProf {
     private static final int HIST_SIZE = 4096;
 
     // Cross-thread control state (polled once per frame in frameStart).
-    private static volatile boolean requested = Boolean.getBoolean("nativeterrain.spikeLog");
-    private static volatile int requestedSeconds = Math.max(0, Integer.getInteger("nativeterrain.spikeSeconds", 0));
+    private static volatile boolean requested = Boolean.getBoolean("cesium.spikeLog");
+    private static volatile int requestedSeconds = Math.max(0, Integer.getInteger("cesium.spikeSeconds", 0));
     private static volatile long requestedEpoch = requested ? 1L : 0L;
     private static long activeEpoch;
 
@@ -582,15 +582,15 @@ public final class SpikeProf {
         requested = true;
         String dur = seconds == 0 ? "manual off" : seconds + "s auto-off";
         return new String[] {
-                "[NT Spikes] Recording ON (" + dur + ") -> " + logFile().getPath()
+                "[Cesium Spikes] Recording ON (" + dur + ") -> " + logFile().getPath()
         };
     }
 
-    /** Stops recording immediately (called from /ntspikes off on the Client thread). */
+    /** Stops recording immediately (called from /cesiumspikes off on the Client thread). */
     public static String[] stop() {
         if (!enabled && !requested) {
             return new String[] {
-                    "[NT Spikes] Profiler is OFF. Log: " + logFile().getPath()
+                    "[Cesium Spikes] Profiler is OFF. Log: " + logFile().getPath()
             };
         }
         requested = false;
@@ -598,7 +598,7 @@ public final class SpikeProf {
             return finishSession(false);
         }
         return new String[] {
-                "[NT Spikes] Recording cancelled before first frame."
+                "[Cesium Spikes] Recording cancelled before first frame."
         };
     }
 
@@ -610,13 +610,13 @@ public final class SpikeProf {
         String path = logFile().getPath();
         if (!enabled && !requested) {
             return new String[] {
-                    "[NT Spikes] Status: OFF | Log: " + path
+                    "[Cesium Spikes] Status: OFF | Log: " + path
             };
         }
         if (!enabled) {
             String dur = requestedSeconds == 0 ? "manual off" : requestedSeconds + "s";
             return new String[] {
-                    "[NT Spikes] Status: STARTING (" + dur + ") | Log: " + path
+                    "[Cesium Spikes] Status: STARTING (" + dur + ") | Log: " + path
             };
         }
         double elapsedSec = sessionElapsedNs * 1e-9;
@@ -628,7 +628,7 @@ public final class SpikeProf {
             remaining = String.format(Locale.ROOT, "%.1fs left", rem);
         }
         return new String[] {
-                String.format(Locale.ROOT, "[NT Spikes] Status: ON (%.1fs elapsed, %s, %d frames) | Log: %s",
+                String.format(Locale.ROOT, "[Cesium Spikes] Status: ON (%.1fs elapsed, %s, %d frames) | Log: %s",
                         elapsedSec, remaining, totalFrames, path)
         };
     }
@@ -644,7 +644,7 @@ public final class SpikeProf {
             }
         }
         if (dir == null) dir = new File("logs");
-        return new File(dir, "nt-spikes.log");
+        return new File(dir, "cesium-spikes.log");
     }
 
     // ---- Internal recording logic ----
@@ -740,7 +740,7 @@ public final class SpikeProf {
         if (!shutdownHookRegistered) {
             shutdownHookRegistered = true;
             try {
-                Runtime.getRuntime().addShutdownHook(new Thread("NT-SpikeLog-Shutdown") {
+                Runtime.getRuntime().addShutdownHook(new Thread("Cesium-SpikeLog-Shutdown") {
                     @Override public void run() {
                         if (enabled) finishSession(false);
                         awaitFlush();
@@ -776,7 +776,7 @@ public final class SpikeProf {
         pendingLog.setLength(0);
         pendingSeconds = 0;
         String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date());
-        pendingLog.append("=== Native Terrain Spike Session ")
+        pendingLog.append("=== Cesium Spike Session ")
                 .append(stamp)
                 .append(" (duration=")
                 .append(seconds == 0 ? "manual" : seconds + "s")
@@ -1406,7 +1406,7 @@ public final class SpikeProf {
         String path = logFile().getPath();
         if (totalFrames <= 0L) {
             return new String[] {
-                    "[NT Spikes] Stopped (0 frames recorded). Log: " + path
+                    "[Cesium Spikes] Stopped (0 frames recorded). Log: " + path
             };
         }
         double elapsedSec = sessionElapsedNs * 1e-9;
@@ -1419,7 +1419,7 @@ public final class SpikeProf {
 
         String[] lines = new String[2 + topCount];
         StringBuilder sb = new StringBuilder(160);
-        sb.append("[NT Spikes] Summary (").append(totalFrames).append("f, ");
+        sb.append("[Cesium Spikes] Summary (").append(totalFrames).append("f, ");
         appendSec1(sb, elapsedSec);
         sb.append("s): avg ").append(Math.round(avgFps)).append("fps | p50 ");
         appendMs2(sb, p50Ns);
@@ -1450,7 +1450,7 @@ public final class SpikeProf {
                     topPktTopCls[i], topPktTopNs[i], topPktTopCnt[i]);
             lines[1 + i] = sb.toString();
         }
-        lines[1 + topCount] = "[NT Spikes] Full log: " + path;
+        lines[1 + topCount] = "[Cesium Spikes] Full log: " + path;
         return lines;
     }
 
@@ -1630,7 +1630,7 @@ public final class SpikeProf {
                     @Override public void run() {
                         writerLoop();
                     }
-                }, "NT-SpikeLog-Writer");
+                }, "Cesium-SpikeLog-Writer");
                 t.setDaemon(true);
                 t.start();
             }
@@ -1659,7 +1659,7 @@ public final class SpikeProf {
                     out.write(chunk);
                 }
             } catch (IOException e) {
-                System.err.println("[Native Terrain] Failed to write spike log: " + e.getMessage());
+                System.err.println("[Cesium] Failed to write spike log: " + e.getMessage());
             } finally {
                 synchronized (LOG_LOCK) {
                     inFlightWrites--;

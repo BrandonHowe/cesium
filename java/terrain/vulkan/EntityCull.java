@@ -74,8 +74,8 @@ public final class EntityCull {
     static final byte VIS_WALL_OCCLUDED = 1;
     static final byte VIS_VISIBLE = 2;
 
-    private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noEntityCull");
-    private static final boolean SECTION_FAST = !Boolean.getBoolean("nativeterrain.noEntitySectionFast");
+    private static final boolean DISABLED = Boolean.getBoolean("cesium.noEntityCull");
+    private static final boolean SECTION_FAST = !Boolean.getBoolean("cesium.noEntitySectionFast");
     private static final int INITIAL_CAP = 1024;
 
     static final int SEC_OUTSIDE = -1;
@@ -1380,7 +1380,7 @@ public final class EntityCull {
 
     static void report() {
         if (tested + sectionInsideSkipped != 0) {
-            System.out.println("[Native Terrain] entity cull tested=" + tested
+            System.out.println("[Cesium] entity cull tested=" + tested
                     + " frustum=" + frustumCulled + " wall=" + wallCulled
                     + " (entities=" + entityTested + "/" + entityFrustum + "/" + entityWall
                     + " tiles=" + tileTested + "/" + tileFrustum + "/" + tileWall

@@ -37,8 +37,9 @@ public final class OptiFineSupport {
         }
     }
 
+    /** On by default with Vulkan; -Dcesium.optifine=false keeps OptiFine on its own OpenGL path. */
     public static boolean requested() {
-        return Boolean.getBoolean("nativeterrain.vulkan") && Boolean.getBoolean("nativeterrain.optifine");
+        return Boolean.getBoolean("cesium.vulkan") && !"false".equals(System.getProperty("cesium.optifine"));
     }
 
     static boolean compatible() {
@@ -56,7 +57,7 @@ public final class OptiFineSupport {
             if ((Boolean) config.getMethod("isMultiTexture").invoke(null))
                 return "OptiFine antialiasing or anisotropic filtering uses OpenGL";
             boolean ctm = (Boolean) config.getMethod("isConnectedTextures").invoke(null);
-            System.out.println("[Native Terrain] OptiFine M5 compatibility, connected textures=" + ctm);
+            System.out.println("[Cesium] OptiFine M5 compatibility, connected textures=" + ctm);
             return null;
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
             return "Cannot verify OptiFine settings, keeping OpenGL. " + e;

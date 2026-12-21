@@ -33,7 +33,7 @@ import net.minecraft.util.ResourceLocation;
  *   eviction behavior.
  */
 public final class Skulls {
-    private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noSkullCache");
+    private static final boolean DISABLED = Boolean.getBoolean("cesium.noSkullCache");
     private static final int LIMIT = 512;
 
     // Resolve authlib-typed Minecraft methods via MethodHandles because authlib
@@ -343,15 +343,15 @@ public final class Skulls {
 
     static void report() {
         if (skullHits + skullMisses != 0) {
-            System.out.println("[Native Terrain] skull texture cache hits=" + skullHits
+            System.out.println("[Cesium] skull texture cache hits=" + skullHits
                     + " misses=" + skullMisses + " audit=" + skullAuditChecks);
         }
         if (profileHits + profileMisses != 0) {
-            System.out.println("[Native Terrain] skull NBT profile cache hits=" + profileHits
+            System.out.println("[Cesium] skull NBT profile cache hits=" + profileHits
                     + " misses=" + profileMisses + " audit=" + profileAuditChecks);
         }
         if (bannerHits + bannerMisses != 0) {
-            System.out.println("[Native Terrain] banner lookup cache hits=" + bannerHits
+            System.out.println("[Cesium] banner lookup cache hits=" + bannerHits
                     + " misses=" + bannerMisses + " audit=" + bannerAuditChecks);
         }
         skullHits = skullMisses = skullAuditChecks = 0;

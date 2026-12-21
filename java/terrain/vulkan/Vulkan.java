@@ -48,18 +48,18 @@ import terrain.client.SpikeProf;
  * The audit flag deliberately submits the reference GL draws as well.
  */
 public final class Vulkan {
-    private static final boolean AUDIT = Boolean.getBoolean("nativeterrain.audit");
+    private static final boolean AUDIT = Boolean.getBoolean("cesium.audit");
     private static boolean armed, attempted;
     private static volatile Thread owner;
     private static long window;
-    private static LinuxWindow display;
+    private static NativeWindow display;
     private static int frames, dirty = -1;
-    private static final boolean CACHE = !Boolean.getBoolean("nativeterrain.noStateCache");
-    private static final boolean DIRECT_TEX_INIT = !Boolean.getBoolean("nativeterrain.noDirectTexInit");
-    private static final boolean FLUSH_BEFORE_CULL = Boolean.getBoolean("nativeterrain.flushBeforeCull");
+    private static final boolean CACHE = !Boolean.getBoolean("cesium.noStateCache");
+    private static final boolean DIRECT_TEX_INIT = !Boolean.getBoolean("cesium.noDirectTexInit");
+    private static final boolean FLUSH_BEFORE_CULL = Boolean.getBoolean("cesium.flushBeforeCull");
     // These bits correspond to the inexpensive per-model updates in state.cpp.
     // All other changes invalidate the complete snapshot.
-    private static final boolean HINTS = !Boolean.getBoolean("nativeterrain.noStateHints");
+    private static final boolean HINTS = !Boolean.getBoolean("cesium.noStateHints");
     // Values written by this thread since the preceding draw. Invalidated
     // on a full state change and never carried over to a later model.
     private static int bound, light, white;
@@ -197,13 +197,14 @@ public final class Vulkan {
     private Vulkan() {}
 
     public static void arm() { armed = true; }
+    public static boolean armed() { return armed; }
 
     public static boolean active() { return owner != null && owner == Thread.currentThread(); }
     public static boolean audit() { return active() && AUDIT; }
     public static boolean direct() { return active() && !AUDIT; }
     static int frameCount() { return frames; }
-    private static final boolean TIMING = Boolean.getBoolean("nativeterrain.timings");
-    private static final boolean NO_FBO = Boolean.getBoolean("nativeterrain.noFramebuffers");
+    private static final boolean TIMING = Boolean.getBoolean("cesium.timings");
+    private static final boolean NO_FBO = Boolean.getBoolean("cesium.noFramebuffers");
     private static int primary, boundTarget;
     private static boolean presenting, referenceDraw, optimizedDraw, layers;
     private static int terrainMiB = 384;
@@ -221,7 +222,7 @@ public final class Vulkan {
         Minecraft mc = Minecraft.func_71410_x();
         mc.func_147108_a(new net.minecraftforge.fml.client.config.GuiMessageDialog(mc.field_71462_r,
                 "OptiFine quality settings", new net.minecraft.util.ChatComponentText(
-                        "Restart without -Dnativeterrain.vulkan=true to use OptiFine antialiasing "
+                        "Restart with -Dcesium.vulkan=false to use OptiFine antialiasing "
                         + "or anisotropic filtering."), "gui.done"));
         return true;
     }
@@ -273,25 +274,25 @@ public final class Vulkan {
         }
         attempted = true;
         if (!NativeBridge.loadVulkan()) {
-            System.err.println("[Native Terrain] Vulkan library unavailable. Keeping OpenGL.");
+            System.err.println("[Cesium] Vulkan library unavailable. Keeping OpenGL.");
             Shadow.stop();
             return;
         }
         try {
-            display = new LinuxWindow();
+            display = NativeWindow.current();
             window = display.handle();
             long connection = display.display();
-            if (connection == 0 || window == 0) throw new IllegalStateException("Missing X11 window");
+            if (connection == 0 || window == 0) throw new IllegalStateException("Missing native window");
             synchronizedDisplay = Minecraft.func_71410_x().field_71474_y.field_74352_v;
             GL11.glFinish();
             String device = open(connection, window, synchronizedDisplay,
-                    !Boolean.getBoolean("nativeterrain.serial"), TIMING, !Boolean.getBoolean("nativeterrain.offscreen"),
-                    Boolean.parseBoolean(System.getProperty("nativeterrain.compact", "true")),
-                    Boolean.parseBoolean(System.getProperty("nativeterrain.asyncSubmit", "true")),
-                    Boolean.parseBoolean(System.getProperty("nativeterrain.hostDraws", "true")),
-                    !Boolean.getBoolean("nativeterrain.noStreamTuning"),
-                    !Boolean.getBoolean("nativeterrain.noMaterials"), !Boolean.getBoolean("nativeterrain.noOcclusion"));
-            layers = !Boolean.getBoolean("nativeterrain.perPage") && supportsLayers();
+                    !Boolean.getBoolean("cesium.serial"), TIMING, !Boolean.getBoolean("cesium.offscreen"),
+                    Boolean.parseBoolean(System.getProperty("cesium.compact", "true")),
+                    Boolean.parseBoolean(System.getProperty("cesium.asyncSubmit", "true")),
+                    Boolean.parseBoolean(System.getProperty("cesium.hostDraws", "true")),
+                    !Boolean.getBoolean("cesium.noStreamTuning"),
+                    !Boolean.getBoolean("cesium.noMaterials"), !Boolean.getBoolean("cesium.noOcclusion"));
+            layers = !Boolean.getBoolean("cesium.perPage") && supportsLayers();
             if (!AUDIT) terrainMiB = defaultTerrainMiB();
             owner = Thread.currentThread();
             activeProgram = 0;
@@ -302,9 +303,9 @@ public final class Vulkan {
                 CommandRing.start();
             }
             Events.beginFrame();
-            System.out.println("[Native Terrain] Vulkan active " + device + (AUDIT ? " (audit)" : ""));
+            System.out.println("[Cesium] Vulkan active " + device + (AUDIT ? " (audit)" : ""));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
-            System.err.println("[Native Terrain] Vulkan startup failed, keeping OpenGL. " + e);
+            System.err.println("[Cesium] Vulkan startup failed, keeping OpenGL. " + e);
             if (owner == null) Shadow.stop();
         }
     }
@@ -333,7 +334,7 @@ public final class Vulkan {
             display.poll();
             CommandRing.flush(CommandRing.FLUSH_FRAME);
             present(Keyboard.isCreated() && Keyboard.getNumKeyboardEvents() > 0);
-            if (++frames == 1) System.out.println("[Native Terrain] Vulkan presented first frame");
+            if (++frames == 1) System.out.println("[Cesium] Vulkan presented first frame");
         } catch (ReflectiveOperationException e) {
             throw new IllegalStateException("Cannot follow LWJGL display changes", e);
         }
@@ -341,15 +342,15 @@ public final class Vulkan {
 
     public static void destroy() {
         if (AUDIT && duplicateChecks != 0)
-            System.out.println("[Native Terrain] duplicate region checks=" + duplicateChecks);
-        if (AUDIT && lightChecks != 0) System.out.println("[Native Terrain] player light checks=" + lightChecks);
+            System.out.println("[Cesium] duplicate region checks=" + duplicateChecks);
+        if (AUDIT && lightChecks != 0) System.out.println("[Cesium] player light checks=" + lightChecks);
         if (AUDIT && worldLightChecks != 0)
-            System.out.println("[Native Terrain] world light checks=" + worldLightChecks + " neighbor="
+            System.out.println("[Cesium] world light checks=" + worldLightChecks + " neighbor="
                     + neighborLightChecks);
         if (AUDIT && plainUploads + litUploads != 0)
-            System.out.println("[Native Terrain] direct quad uploads=" + plainUploads + " lit=" + litUploads);
+            System.out.println("[Cesium] direct quad uploads=" + plainUploads + " lit=" + litUploads);
         if (AUDIT && watcherAuditChecks != 0)
-            System.out.println("[Native Terrain] watcher mirror checks=" + watcherAuditChecks);
+            System.out.println("[Cesium] watcher mirror checks=" + watcherAuditChecks);
         if (TRACE_CACHES || AUDIT) {
             ForgeCalls.report();
             Events.report();
@@ -364,7 +365,7 @@ public final class Vulkan {
         Shadow.report();
         if (active()) {
             if (TRACE_CACHES || AUDIT) {
-                System.out.println("[Native Terrain] textures directInit=" + directTexInits()
+                System.out.println("[Cesium] textures directInit=" + directTexInits()
                         + " glReadbacks=" + glTexReadbacks());
                 if (display != null) display.report();
             }
@@ -377,13 +378,13 @@ public final class Vulkan {
             Shadow.stop();
             owner = null;
             close();
-            System.out.println("[Native Terrain] Vulkan closed after " + frames + " frames");
+            System.out.println("[Cesium] Vulkan closed after " + frames + " frames");
         }
         Display.destroy();
     }
 
-    private static final boolean LATE_SKY = !Boolean.getBoolean("nativeterrain.earlySky");
-    private static final boolean KEEP_TERRAIN = !Boolean.getBoolean("nativeterrain.noTerrainReuse");
+    private static final boolean LATE_SKY = !Boolean.getBoolean("cesium.earlySky");
+    private static final boolean KEEP_TERRAIN = !Boolean.getBoolean("cesium.noTerrainReuse");
     public static void beginSky() {
         if (!LATE_SKY || !active()) return;
         CommandRing.flush(CommandRing.FLUSH_FRAME);
@@ -568,8 +569,8 @@ public final class Vulkan {
     // Other worlds and threads, unloaded or out-of-range positions and
     // custom chunks keep the original neighbor query. OptiFine adds its
     // dynamic lights in a subclass, after this returns.
-    private static final boolean WORLD_LIGHT = !Boolean.getBoolean("nativeterrain.noLightPath");
-    private static final boolean NEIGHBOR_LIGHT = !Boolean.getBoolean("nativeterrain.noNeighborLight");
+    private static final boolean WORLD_LIGHT = !Boolean.getBoolean("cesium.noLightPath");
+    private static final boolean NEIGHBOR_LIGHT = !Boolean.getBoolean("cesium.noNeighborLight");
     private static final BlockPos.MutableBlockPos beside = new BlockPos.MutableBlockPos();
     private static long worldLightChecks, neighborLightChecks;
 
@@ -611,7 +612,7 @@ public final class Vulkan {
         return sky << 20 | block << 4;
     }
 
-    private static final boolean POSE = !Boolean.getBoolean("nativeterrain.noPoses");
+    private static final boolean POSE = !Boolean.getBoolean("cesium.noPoses");
     private static int referencePart, auditPoses;
 
     // A leaf consumes its local transform before returning to its parent.
@@ -650,7 +651,7 @@ public final class Vulkan {
 
     public static void endItem() { if (active()) ItemMeshes.finish(); }
 
-    static final boolean TRACE_CACHES = Boolean.getBoolean("nativeterrain.traceCaches");
+    static final boolean TRACE_CACHES = Boolean.getBoolean("cesium.traceCaches");
     private static boolean gameList;
 
     public static boolean beginModel(IBakedModel model, float brightness, float red, float green, float blue) {

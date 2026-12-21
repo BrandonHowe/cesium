@@ -33,7 +33,7 @@ import org.objectweb.asm.tree.MethodNode;
 import terrain.launch.TerrainTransformer;
 
 /**
- * Runtime and bytecode unit tests for Wave 6B optimizations:
+ * Runtime and bytecode unit tests for label and item mesh optimizations:
  * - Labels multi-atlas Unicode caching (up to 16 texture switches), 192-char
  *   max length, non-overlapping list ID ranges, and texture deletion invalidation
  * - ItemMeshes static Forge wrapper unwrapping (IFlexibleBakedModel$Wrapper,
@@ -42,7 +42,7 @@ import terrain.launch.TerrainTransformer;
  * - TileHooks bytecode transforms on LayerCustomHead, TileEntityItemStackRenderer,
  *   and TextureManager.deleteTexture
  */
-public final class Wave6BTest {
+public final class LabelItemMeshTest {
     private static Field vulkanOwner() throws Exception {
         Field f = Vulkan.class.getDeclaredField("owner");
         f.setAccessible(true);
@@ -321,7 +321,7 @@ public final class Wave6BTest {
     }
 
     private static byte[] readClass(String internalName) throws Exception {
-        try (InputStream in = Wave6BTest.class.getResourceAsStream("/" + internalName + ".class")) {
+        try (InputStream in = LabelItemMeshTest.class.getResourceAsStream("/" + internalName + ".class")) {
             if (in == null) throw new AssertionError("Missing class resource " + internalName);
             ClassReader r = new ClassReader(in);
             ClassWriter w = new ClassWriter(0);
@@ -404,8 +404,8 @@ public final class Wave6BTest {
         } finally {
             owner.set(null, previous);
         }
-        System.out.println("PASS Wave 6B runtime & hook tests (Labels 16-atlas/192-char/tex-delete, ItemMeshes Forge wrappers & LayerCustomHead, TileEntityItemStackRenderer skull cache)");
+        System.out.println("PASS label and item mesh tests (Labels 16-atlas/192-char/tex-delete, ItemMeshes Forge wrappers & LayerCustomHead, TileEntityItemStackRenderer skull cache)");
     }
 
-    private Wave6BTest() {}
+    private LabelItemMeshTest() {}
 }

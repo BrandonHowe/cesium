@@ -1,11 +1,7 @@
 package terrain.vulkan;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.IntBuffer;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -16,6 +12,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.opengl.GL20;
+import terrain.client.NativeBridge;
 
 /**
  * Adapt the GLSL 1.20 interface used by Minecraft's screen effects at runtime.
@@ -39,16 +36,9 @@ final class PostEffects {
 
     private static void initialize() {
         if (ready) return;
-        try (InputStream in = PostEffects.class.getResourceAsStream("/natives/linux-x86_64/libshaderc.so")) {
-            if (in == null) throw new IllegalStateException("Missing shader compiler");
-            Path library = Files.createTempFile("native-terrain-shaderc-", ".so");
-            try {
-                Files.copy(in, library, StandardCopyOption.REPLACE_EXISTING);
-                Vulkan.compiler(library.toAbsolutePath().toString());
-                ready = true;
-            } finally {
-                Files.deleteIfExists(library);
-            }
+        try {
+            if (!NativeBridge.open("shaderc", Vulkan::compiler)) throw new IllegalStateException("Missing shader compiler");
+            ready = true;
         } catch (IOException e) {
             throw new IllegalStateException("Cannot load shader compiler", e);
         }

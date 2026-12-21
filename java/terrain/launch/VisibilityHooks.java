@@ -150,7 +150,7 @@ final class VisibilityHooks implements Opcodes {
                 "(Ljava/util/Queue;" + LIST + VIEW + POS + "I" + CAMERA + "IZ)Z", false));
         method.instructions.insertBefore(loop, code);
         method.instructions.remove(loop);
-        if (recycle && !Boolean.getBoolean("nativeterrain.noPositionCache")) {
+        if (recycle && !Boolean.getBoolean("cesium.noPositionCache")) {
             for (AbstractInsnNode n : method.instructions.toArray()) {
                 if (n.getOpcode() != INVOKEVIRTUAL) continue;
                 MethodInsnNode move = (MethodInsnNode) n;
@@ -160,8 +160,8 @@ final class VisibilityHooks implements Opcodes {
                             "(" + VIEW + "DD)V", false));
             }
         }
-        if (recycle && !Boolean.getBoolean("nativeterrain.freshLists")) storage(method);
-        if (recycle && !Boolean.getBoolean("nativeterrain.noRebuildCache")) updates(method);
+        if (recycle && !Boolean.getBoolean("cesium.freshLists")) storage(method);
+        if (recycle && !Boolean.getBoolean("cesium.noRebuildCache")) updates(method);
         method.instructions.insert(new MethodInsnNode(INVOKESTATIC, SEARCH, "begin", "()V", false));
         for (AbstractInsnNode n : method.instructions.toArray())
             if (n.getOpcode() == RETURN)
@@ -274,7 +274,7 @@ final class VisibilityHooks implements Opcodes {
             mark = m;
         }
         if (mark == null) return;
-        if (!Boolean.getBoolean("nativeterrain.noRebuildCache")) trackUpdates(type);
+        if (!Boolean.getBoolean("cesium.noRebuildCache")) trackUpdates(type);
         type.interfaces.add(api);
         type.fields.add(new FieldNode(ACC_PRIVATE | ACC_SYNTHETIC, "nt$stamps", "[I", null, null));
         type.fields.add(new FieldNode(ACC_PRIVATE | ACC_SYNTHETIC, "nt$slot", "I", null, null));

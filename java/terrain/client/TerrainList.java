@@ -26,11 +26,11 @@ public final class TerrainList extends VboRenderList {
     private final ArrayList<RenderChunk> reference = new ArrayList<>();
     private final ArrayList<RenderChunk> fallback = new ArrayList<>();
     private double cameraX, cameraY, cameraZ;
-    private static final boolean EYE = !Boolean.getBoolean("nativeterrain.coarseEye");
+    private static final boolean EYE = !Boolean.getBoolean("cesium.coarseEye");
     private final FloatBuffer view = Geometry.direct(16 * Float.BYTES).asFloatBuffer();
     private final FloatBuffer lens = Geometry.direct(16 * Float.BYTES).asFloatBuffer();
     private final double[] eye = new double[3];
-    private static final boolean BULK = !Boolean.getBoolean("nativeterrain.noBulk");
+    private static final boolean BULK = !Boolean.getBoolean("cesium.noBulk");
     private List<?> staged;
     private NativeWalk traversal;
     private IntBuffer referenceRanges;
@@ -39,7 +39,7 @@ public final class TerrainList extends VboRenderList {
 
     boolean accept(List<?> sections, NativeWalk order) {
         if (!BULK || !Vulkan.active() || !field_178007_b || !field_178009_a.isEmpty()
-                || !NativeTerrain.enabled || !NativeTerrain.available || staged != null) return false;
+                || !Cesium.enabled || !Cesium.available || staged != null) return false;
         staged = sections;
         traversal = order;
         ++accepted;
@@ -52,7 +52,7 @@ public final class TerrainList extends VboRenderList {
     private final IntBuffer lengths = Geometry.direct(Geometry.MAX_BATCH * 4).asIntBuffer();
 
     public TerrainList() {
-        NativeTerrain.listInstalled = true;
+        Cesium.listInstalled = true;
     }
 
     @Override public void func_178004_a(double x, double y, double z) { // initialize
@@ -71,7 +71,7 @@ public final class TerrainList extends VboRenderList {
         // Keep the audit image independent of our page layout, reordering and
         // face culling. Replay Forge's original section list in GL and render
         // the optimized list on Vulkan. The production path never replays.
-        if (Vulkan.audit() && field_178007_b && NativeTerrain.enabled && NativeTerrain.available) {
+        if (Vulkan.audit() && field_178007_b && Cesium.enabled && Cesium.available) {
             List<RenderChunk> original = field_178009_a;
             if (staged == null) reference.addAll(original);
             else for (int i = 0; i < staged.size(); ++i) {
@@ -94,16 +94,16 @@ public final class TerrainList extends VboRenderList {
                 Vulkan.optimized(false);
             }
         } else render(layer);
-        NativeTerrain.submitNanos += System.nanoTime() - before;
+        Cesium.submitNanos += System.nanoTime() - before;
         Vulkan.stage(layer == EnumWorldBlockLayer.TRANSLUCENT ? 6 : 2 + layer.ordinal());
     }
 
     private void render(EnumWorldBlockLayer layer) {
-        boolean active = field_178007_b && NativeTerrain.enabled && NativeTerrain.available;
-        if (active && layer == EnumWorldBlockLayer.TRANSLUCENT && NativeTerrain.ordered
+        boolean active = field_178007_b && Cesium.enabled && Cesium.available;
+        if (active && layer == EnumWorldBlockLayer.TRANSLUCENT && Cesium.ordered
                 && drawOrdered(layer)) return;
         if (!active || layer == EnumWorldBlockLayer.TRANSLUCENT) {
-            NativeTerrain.vanilla += field_178009_a.size();
+            Cesium.vanilla += field_178009_a.size();
             super.func_178001_a(layer);
             return;
         }
@@ -111,7 +111,7 @@ public final class TerrainList extends VboRenderList {
         List<RenderChunk> visible = field_178009_a;
         int count = staged == null ? visible.size() : staged.size();
         boolean firstPerson = Minecraft.func_71410_x().field_71474_y.field_74320_O == 0;
-        boolean cull = NativeTerrain.cull && count > 0
+        boolean cull = Cesium.cull && count > 0
                 && Shadow.glIsEnabled(GL11.GL_CULL_FACE)
                 && Shadow.glGetInteger(GL11.GL_CULL_FACE_MODE) == GL11.GL_BACK
                 && Shadow.glGetInteger(GL11.GL_FRONT_FACE) == GL11.GL_CCW;
@@ -135,10 +135,10 @@ public final class TerrainList extends VboRenderList {
                 IntBuffer target = NativeWalk.VERIFY ? referenceRanges : layerData;
                 if (traversal.gather(target, layer.ordinal(), count, x, y, z, guard, cameraX, cameraY, cameraZ)) {
                     if (!NativeWalk.VERIFY) {
-                        NativeTerrain.meshQuads += layerData.get(layerData.capacity()-3);
-                        NativeTerrain.skippedQuads += layerData.get(layerData.capacity()-2);
-                        NativeTerrain.groups += layerData.get(layerData.capacity()-1);
-                        NativeTerrain.batched += count;
+                        Cesium.meshQuads += layerData.get(layerData.capacity()-3);
+                        Cesium.skippedQuads += layerData.get(layerData.capacity()-2);
+                        Cesium.groups += layerData.get(layerData.capacity()-1);
+                        Cesium.batched += count;
                         sendLayer();
                         return;
                     }
@@ -153,7 +153,7 @@ public final class TerrainList extends VboRenderList {
                     if (tb.queue(batches, cull, x, y, z, guard)) continue;
                     if (tb.currentPage() != null && !batches.isEmpty()) {
                         drawBatches();
-                        NativeTerrain.groups += batches.size();
+                        Cesium.groups += batches.size();
                         for (int b = 0; b < batches.size(); b++) batches.get(b).count = 0;
                         batches.clear();
                         if (tb.queue(batches, cull, x, y, z, guard)) continue;
@@ -162,9 +162,9 @@ public final class TerrainList extends VboRenderList {
                 fallback.add(section);
             }
             if (!batches.isEmpty()) drawBatches();
-            NativeTerrain.batched += count - fallback.size();
-            NativeTerrain.vanilla += fallback.size();
-            NativeTerrain.groups += batches.size();
+            Cesium.batched += count - fallback.size();
+            Cesium.vanilla += fallback.size();
+            Cesium.groups += batches.size();
             if (!fallback.isEmpty()) {
                 drawFallbacks(layer);
             } else if (batches.isEmpty()) {
@@ -244,7 +244,7 @@ public final class TerrainList extends VboRenderList {
                         TerrainBuffer buffer = ordered.get(i++);
                         starts.put(buffer.first * 4);
                         lengths.put(buffer.quads * 4);
-                        NativeTerrain.meshQuads += buffer.quads;
+                        Cesium.meshQuads += buffer.quads;
                     } while (i < ordered.size() && starts.hasRemaining()
                             && ordered.get(i).currentPage() == page);
                     GlStateManager.func_179094_E();
@@ -254,9 +254,9 @@ public final class TerrainList extends VboRenderList {
                     } finally {
                         GlStateManager.func_179121_F();
                     }
-                    NativeTerrain.groups++;
+                    Cesium.groups++;
                 }
-                NativeTerrain.batched += visible.size();
+                Cesium.batched += visible.size();
                 visible.clear();
                 return true;
             } finally {
@@ -281,7 +281,7 @@ public final class TerrainList extends VboRenderList {
                 if (page == null) {
                     if (layers && layerData.position() != 0) Vulkan.layer(layerData, true);
                     drawFallbackSection(section, vbo);
-                    NativeTerrain.vanilla++;
+                    Cesium.vanilla++;
                     i++;
                     continue;
                 }
@@ -290,8 +290,8 @@ public final class TerrainList extends VboRenderList {
                     page.ranges[2 * count] = terrain.first;
                     page.ranges[2 * count + 1] = terrain.quads;
                     count++;
-                    NativeTerrain.meshQuads += terrain.quads;
-                    NativeTerrain.batched++;
+                    Cesium.meshQuads += terrain.quads;
+                    Cesium.batched++;
                     i++;
                     if (i >= visible.size() || count >= Geometry.MAX_BATCH) break;
                     VertexBuffer nextVbo = visible.get(i).func_178565_b(ordinal);
@@ -299,7 +299,7 @@ public final class TerrainList extends VboRenderList {
                 } while (terrain != null && terrain.currentPage() == page);
                 if (layers) {
                     queuePage(page, count, true);
-                    NativeTerrain.groups++;
+                    Cesium.groups++;
                     continue;
                 }
                 GlStateManager.func_179094_E();
@@ -309,7 +309,7 @@ public final class TerrainList extends VboRenderList {
                 } finally {
                     GlStateManager.func_179121_F();
                 }
-                NativeTerrain.groups++;
+                Cesium.groups++;
             }
             if (layers && layerData.position() != 0) Vulkan.layer(layerData, true);
             visible.clear();
@@ -370,8 +370,8 @@ public final class TerrainList extends VboRenderList {
             sendLayer();
             return;
         }
-        boolean elements = !Vulkan.direct() && !NativeTerrain.quads;
-        boolean indirect = elements && NativeTerrain.indirect
+        boolean elements = !Vulkan.direct() && !Cesium.quads;
+        boolean indirect = elements && Cesium.indirect
                 && GL11.glGetInteger(GL40.GL_DRAW_INDIRECT_BUFFER_BINDING) == 0;
         int saved = 0;
         if (elements) {
@@ -388,7 +388,7 @@ public final class TerrainList extends VboRenderList {
                         Vulkan.draw(page.id, page.ranges, page.count);
                         continue;
                     }
-                    if (NativeTerrain.quads) {
+                    if (Cesium.quads) {
                         starts.clear();
                         lengths.clear();
                         for (int j = 0; j < page.count * 2; j += 2) {
@@ -403,7 +403,7 @@ public final class TerrainList extends VboRenderList {
                         commands.flip();
                         GL43.glMultiDrawElementsIndirect(GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_SHORT,
                                 commands, page.count, 0);
-                    } else if (NativeTerrain.multiDraw) {
+                    } else if (Cesium.multiDraw) {
                         NativeBridge.draw(page.ranges, page.count, page.bytes / Geometry.QUAD_BYTES);
                     } else {
                         for (int j = 0; j < page.count * 2; j += 2) {

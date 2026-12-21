@@ -48,7 +48,7 @@ import net.minecraft.world.chunk.IChunkProvider;
 import terrain.vulkan.Vulkan;
 
 /**
- * Runtime helpers for Wave 6A + Wave 8B tick, font, particle, collision, and quad-sort optimizations:
+ * Runtime helpers for tick, font, particle, collision, and quad-sort optimizations:
  * 1. Client-side active-chunk set reuse (deduplicated unique player chunks) + O(10) resumable
  *    WorldClient.updateBlocks iterator.
  * 2. Zero-allocation formatting code lookup for FontRenderer.renderStringAtPos.

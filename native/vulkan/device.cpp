@@ -105,34 +105,33 @@ void Renderer::destroy(Image img) {
     vkFreeMemory(device, img.memory, nullptr);
 }
 
-void Renderer::createSurface(Display *display, Window window) {
-    require(display && window, "No LWJGL X11 window");
-    VkXlibSurfaceCreateInfoKHR spec{VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR};
-    spec.dpy = display;
-    spec.window = window;
-    VK(vkCreateXlibSurfaceKHR(instance, &spec, nullptr, &surface));
+void Renderer::createSurface(uint64_t display, uint64_t window) {
+    surface = platform::createSurface(instance, display, window);
 }
 
-std::string Renderer::init(Display *display, Window window, bool synchronized, bool swap, bool compact, bool hostMulti, bool materials, bool cull) {
+std::string Renderer::init(uint64_t display, uint64_t window, bool synchronized, bool swap, bool compact, bool hostMulti, bool materials, bool cull) {
     wantDirect = swap;
     vsync = synchronized;
+    platform::loadGL();
+    platform::loadVulkan();
     auto *extensionsGL = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
     fogDistance = extensionsGL && std::strstr(extensionsGL, "GL_NV_fog_distance");
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "Native Terrain";
+    app.pApplicationName = "Cesium";
     app.apiVersion = VK_API_VERSION_1_3;
-    const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_XLIB_SURFACE_EXTENSION_NAME};
+    const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, platform::surfaceExtension};
     VkInstanceCreateInfo create{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     create.pApplicationInfo = &app;
     const char *validation = "VK_LAYER_KHRONOS_validation";
-    if (std::getenv("NT_VK_VALIDATION")) {
+    if (std::getenv("CESIUM_VK_VALIDATION")) {
         create.enabledLayerCount = 1;
         create.ppEnabledLayerNames = &validation;
-        std::fprintf(stderr, "[TerrainVK] Khronos validation requested\n");
+        std::fprintf(stderr, "[CesiumVK] Khronos validation requested\n");
     }
     create.enabledExtensionCount = 2;
     create.ppEnabledExtensionNames = extensions;
     VK(vkCreateInstance(&create, nullptr, &instance));
+    platform::loadInstance(instance);
     createSurface(display, window);
     uint32_t n = 0;
     VK(vkEnumeratePhysicalDevices(instance, &n, nullptr));
@@ -170,7 +169,7 @@ std::string Renderer::init(Display *display, Window window, bool synchronized, b
             }
         }
     }
-    require(physical, "No Vulkan 1.3 GPU with X11 presentation and dynamic rendering");
+    require(physical, "No Vulkan 1.3 GPU with window presentation and dynamic rendering");
     vkGetPhysicalDeviceMemoryProperties(physical, &memory);
 
     // Query Vulkan 1.1 / 1.2 / 1.3 features via Vulkan11/12/13 structs (never mix
@@ -283,15 +282,16 @@ std::string Renderer::init(Display *display, Window window, bool synchronized, b
     spec.ppEnabledExtensionNames = deviceExtensions;
     spec.pEnabledFeatures = &features;
     VK(vkCreateDevice(physical, &spec, nullptr, &device));
+    platform::loadDevice(device);
     vkGetDeviceQueue(device, family, 0, &queue);
     if (useHostMulti) {
         multiCommand = reinterpret_cast<PFN_vkCmdDrawMultiIndexedEXT>(
                 vkGetDeviceProcAddr(device, "vkCmdDrawMultiIndexedEXT"));
         if (multiCommand)
-            std::fprintf(stderr, "[TerrainVK] VK_EXT_multi_draw enabled (maxMultiDrawCount=%u)\n", maxMultiDrawCount);
+            std::fprintf(stderr, "[CesiumVK] VK_EXT_multi_draw enabled (maxMultiDrawCount=%u)\n", maxMultiDrawCount);
     }
     if (entityReady) {
-        std::fprintf(stderr, "[TerrainVK] bindless entity pipeline enabled (materials=%u variable=%d runtime=%d)\n",
+        std::fprintf(stderr, "[CesiumVK] bindless entity pipeline enabled (materials=%u variable=%d runtime=%d)\n",
                      materialCapacity, int(variableMaterialCount), int(runtimeMaterialArray));
     }
     if (compact) {
@@ -301,7 +301,7 @@ std::string Renderer::init(Display *display, Window window, bool synchronized, b
     createPipelines();
     initMeshPool();
     clipTerrain = cull && multiCommand;
-    if (clipTerrain) std::fprintf(stderr, "[TerrainVK] terrain clipping enabled\n");
+    if (clipTerrain) std::fprintf(stderr, "[CesiumVK] terrain clipping enabled\n");
     for (auto &f : frames) {
         createFrame(f);
         f.multi.resize(131072);
@@ -427,7 +427,7 @@ void Renderer::dropSwapchain() {
     swapchain = VK_NULL_HANDLE;
 }
 
-void Renderer::reconfigure(Display *display, Window window, bool synchronized) {
+void Renderer::reconfigure(uint64_t display, uint64_t window, bool synchronized) {
     if (frame) flush(false);
     finishSubmit();
     VK(vkDeviceWaitIdle(device));
@@ -442,9 +442,12 @@ void Renderer::reconfigure(Display *display, Window window, bool synchronized) {
 void Renderer::rebuild() {
     finishSubmit();
     VK(vkDeviceWaitIdle(device));
-    dropSwapchain();
     VkSurfaceCapabilitiesKHR caps{};
     VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physical, surface, &caps));
+    // A minimized Win32 window has no area. Keep the old swapchain, whose
+    // out-of-date images fall back to offscreen frames, and retry next frame.
+    if (swapchain && (!caps.currentExtent.width || !caps.currentExtent.height)) return;
+    dropSwapchain();
     uint32_t count = 0;
     VK(vkGetPhysicalDeviceSurfaceFormatsKHR(physical, surface, &count, nullptr));
     std::vector<VkSurfaceFormatKHR> formats(count);
@@ -503,13 +506,13 @@ void Renderer::rebuild() {
         f.depth = image(extent.width, extent.height, 1, DEPTH,
                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     }
-    std::fprintf(stderr, "[TerrainVK] %ux%u swapchain images=%u present=%d indirect=%d direct=%d\n",
+    std::fprintf(stderr, "[CesiumVK] %ux%u swapchain images=%u present=%d indirect=%d direct=%d\n",
                  extent.width, extent.height, count, int(mode), int(multiDraw), int(directSwap));
     resize = false;
 }
 
 void Renderer::cleanup() {
-    std::fprintf(stderr, "[TerrainVK] stationary hits=%llu writes=%llu misses=%llu\n",
+    std::fprintf(stderr, "[CesiumVK] stationary hits=%llu writes=%llu misses=%llu\n",
         (unsigned long long)still.reads, (unsigned long long)still.writes, (unsigned long long)still.misses);
     recorder.stop();
     if (device) {
@@ -526,11 +529,11 @@ void Renderer::cleanup() {
             destroy(f.stream);
             destroy(f.alternate);
         }
-        if (skyLayers) std::fprintf(stderr, "[TerrainVK] deferred sky layers=%llu\n", (unsigned long long)skyLayers);
-        if (switches) std::fprintf(stderr, "[TerrainVK] cached streams frames=%llu switches=%llu\n",
+        if (skyLayers) std::fprintf(stderr, "[CesiumVK] deferred sky layers=%llu\n", (unsigned long long)skyLayers);
+        if (switches) std::fprintf(stderr, "[CesiumVK] cached streams frames=%llu switches=%llu\n",
                 (unsigned long long)hostFrames, (unsigned long long)switches);
         if (terrainSlabs.slabAllocs() || fallbackUploads || glBufferReadbacks)
-            std::fprintf(stderr, "[TerrainVK] terrain slabs peak=%u (%.1f MiB) allocs=%llu frees=%llu"
+            std::fprintf(stderr, "[CesiumVK] terrain slabs peak=%u (%.1f MiB) allocs=%llu frees=%llu"
                          " fallback uploads=%llu draws=%llu peakSlabs=%u (%.1f MiB) glReadbacks=%llu\n",
                          terrainSlabs.peakSlabs(), double(terrainSlabs.peakBytes()) / 1048576.0,
                          (unsigned long long)terrainSlabs.slabAllocs(),
@@ -548,22 +551,23 @@ void Renderer::cleanup() {
         }
         for (auto &p : textures) destroy(p.second.image);
         destroy(indices);
-        if (sweep.builds || sweep.panels) std::fprintf(stderr, "[TerrainVK] occlusion builds=%llu panels=%llu tested=%llu skipped=%llu total=%llu runs=%llu\n", (unsigned long long)sweep.builds, (unsigned long long)sweep.panels,
+        if (sweep.builds || sweep.panels) std::fprintf(stderr, "[CesiumVK] occlusion builds=%llu panels=%llu tested=%llu skipped=%llu total=%llu runs=%llu\n", (unsigned long long)sweep.builds, (unsigned long long)sweep.panels,
                 (unsigned long long)sweep.checked,(unsigned long long)sweep.rejected,(unsigned long long)sweep.quads,(unsigned long long)sweep.splits);
         if (shadowReads || shadowAuditChecks)
-            std::fprintf(stderr, "[TerrainVK] shadow state reads=%llu auditChecks=%llu\n",
+            std::fprintf(stderr, "[CesiumVK] shadow state reads=%llu auditChecks=%llu\n",
                          (unsigned long long)shadowReads, (unsigned long long)shadowAuditChecks);
         if (ringFlushes)
-            std::fprintf(stderr, "[TerrainVK] ring flushes=%llu commands=%llu avgCmdsPerFlush=%.1f poseOffloads=%llu\n",
+            std::fprintf(stderr, "[CesiumVK] ring flushes=%llu commands=%llu avgCmdsPerFlush=%.1f poseOffloads=%llu\n",
                          (unsigned long long)ringFlushes, (unsigned long long)ringCommands,
                          double(ringCommands) / double(ringFlushes), (unsigned long long)ringPoseOffloads);
         if (colorHints || lightHints || textureHints)
-            std::fprintf(stderr, "[TerrainVK] model state checks=%lu/%lu/%lu\n", colorHints, lightHints, textureHints);
-        if (filterChecks) std::fprintf(stderr, "[TerrainVK] sampler checks=%llu\n", (unsigned long long)filterChecks);
-        if (labelBuilds) std::fprintf(stderr, "[TerrainVK] label hits=%llu builds=%llu releases=%llu\n",
+            std::fprintf(stderr, "[CesiumVK] model state checks=%llu/%llu/%llu\n", (unsigned long long)colorHints,
+                         (unsigned long long)lightHints, (unsigned long long)textureHints);
+        if (filterChecks) std::fprintf(stderr, "[CesiumVK] sampler checks=%llu\n", (unsigned long long)filterChecks);
+        if (labelBuilds) std::fprintf(stderr, "[CesiumVK] label hits=%llu builds=%llu releases=%llu\n",
                 (unsigned long long) labelHits, (unsigned long long) labelBuilds, (unsigned long long) labelReleases);
         if (entityReady)
-            std::fprintf(stderr, "[TerrainVK] entity instances=%llu multiDraws=%llu descBinds=%llu materials=%u/%u meshPool=%zuKiB allocs=%llu frees=%llu resizes=%llu\n",
+            std::fprintf(stderr, "[CesiumVK] entity instances=%llu multiDraws=%llu descBinds=%llu materials=%u/%u meshPool=%zuKiB allocs=%llu frees=%llu resizes=%llu\n",
                          (unsigned long long)entityInstances, (unsigned long long)entityMultiDraws,
                          (unsigned long long)entityDescBinds, materialHighWater, materialCapacity,
                          size_t(meshPool.buffer.bytes >> 10), (unsigned long long)meshPool.allocs,
@@ -588,7 +592,7 @@ void Renderer::cleanup() {
         vkDestroyShaderModule(device, clearVertex, nullptr);
         vkDestroyShaderModule(device, clearFragment, nullptr);
         vkDestroyDevice(device, nullptr);
-        std::fprintf(stderr, "[TerrainVK] frames=%llu draw calls=%llu state reads=%llu pipelines=%zu\n",
+        std::fprintf(stderr, "[CesiumVK] frames=%llu draw calls=%llu state reads=%llu pipelines=%zu\n",
                      (unsigned long long) submitted, (unsigned long long) draws, (unsigned long long) stateReads, pipelines.size());
     }
     if (instance) {

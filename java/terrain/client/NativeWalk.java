@@ -20,8 +20,8 @@ import net.minecraft.util.EnumFacing;
 final class NativeWalk {
     private static final int NODE = 40;
     private static final EnumFacing[] FACES = EnumFacing.values();
-    static final boolean VERIFY = Boolean.getBoolean("nativeterrain.verifyWalk")
-            || Boolean.getBoolean("nativeterrain.audit");
+    static final boolean VERIFY = Boolean.getBoolean("cesium.verifyWalk")
+            || Boolean.getBoolean("cesium.audit");
     private final ByteBuffer grid, camera = Geometry.direct(27 * 8);
     private final ByteBuffer order;
     private final IntBuffer orderInts;
@@ -45,8 +45,8 @@ final class NativeWalk {
     private boolean rebuild = true, supported = true, masksChanged;
     private int count, rejected, checked, traversals;
     // Only the render thread publishes snapshots. The worker queue never updates the grid itself.
-    private static final boolean PREFIX = !Boolean.getBoolean("nativeterrain.noPrefix");
-    private static final boolean M5_CACHE = !Boolean.getBoolean("nativeterrain.noM5Cache");
+    private static final boolean PREFIX = !Boolean.getBoolean("cesium.noPrefix");
+    private static final boolean M5_CACHE = !Boolean.getBoolean("cesium.noM5Cache");
     private static long nextRevision;
     private long revision, graphVersion = 1;
     private final long[] m5CameraBits = new long[27];
@@ -76,7 +76,7 @@ final class NativeWalk {
         layers = new byte[chunks.length];
         colNonEmpty = new byte[width * width];
         this.stamps = stamps;
-        tables = terrain.vulkan.Vulkan.layers() && !Boolean.getBoolean("nativeterrain.noGather")
+        tables = terrain.vulkan.Vulkan.layers() && !Boolean.getBoolean("cesium.noGather")
                 ? new LayerTable(chunks) : null;
         for (int i = 0; i < adjacent.length; ++i)
             grid.putInt((i / 6) * NODE + (i % 6) * 4, adjacent[i]);
@@ -640,7 +640,7 @@ final class NativeWalk {
     }
 
     void report() {
-        if (VERIFY || Boolean.getBoolean("nativeterrain.traceWalk"))
-            System.out.println("[Native Terrain] native walks=" + traversals + " verified=" + checked);
+        if (VERIFY || Boolean.getBoolean("cesium.traceWalk"))
+            System.out.println("[Cesium] native walks=" + traversals + " verified=" + checked);
     }
 }

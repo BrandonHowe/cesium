@@ -21,7 +21,7 @@ import net.minecraftforge.fml.common.eventhandler.Event;
  * holder is in use keeps the original allocation.
  */
 public final class Frames {
-    private static final boolean ENABLED = !Boolean.getBoolean("nativeterrain.noFrameHolder");
+    private static final boolean ENABLED = !Boolean.getBoolean("cesium.noFrameHolder");
     private static final Event[] PROBES = new Event[3];
     private static final int BUS;
     private static final boolean READY;
@@ -112,7 +112,7 @@ public final class Frames {
 
     static void report() {
         if (reused + built + auditChecks != 0)
-            System.out.println("[Native Terrain] item frame holders reused=" + reused + " built=" + built
+            System.out.println("[Cesium] item frame holders reused=" + reused + " built=" + built
                     + (auditChecks != 0 ? " audited=" + auditChecks : ""));
         reused = built = auditChecks = 0;
     }

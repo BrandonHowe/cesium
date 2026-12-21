@@ -481,7 +481,7 @@ public final class ModTest {
         require(requests(bytes, "func_71398_f", system, "gc") == 2 && requests(bytes, "func_71405_e", system, "gc") == 1
                 && requests(bytes, "func_99999_d", system, "gc") == 1, "recovery or shutdown request changed");
         require(requests(bytes, "func_71398_f", hook, "worldChanged") == 0, "recovery routed through the check");
-        System.setProperty("nativeterrain.g1WorldLoads", "true");
+        System.setProperty("cesium.g1WorldLoads", "true");
         try {
             ClassNode parsed = new ClassNode(Opcodes.ASM5);
             new ClassReader(new TerrainTransformer().transform(name, name, original)).accept(parsed, 0);
@@ -507,15 +507,15 @@ public final class ModTest {
             }
             require(loads == 1 && launches == 1, "G1 hooks");
         } finally {
-            System.clearProperty("nativeterrain.g1WorldLoads");
+            System.clearProperty("cesium.g1WorldLoads");
         }
-        System.setProperty("nativeterrain.keepWorldGc", "true");
+        System.setProperty("cesium.keepWorldGc", "true");
         try {
             byte[] kept = new TerrainTransformer().transform(name, name, original);
             require(requests(kept, "func_71353_a", system, "gc") == 1
                     && requests(kept, "func_71353_a", hook, "worldChanged") == 0, "opt-out still routed the request");
         } finally {
-            System.clearProperty("nativeterrain.keepWorldGc");
+            System.clearProperty("cesium.keepWorldGc");
         }
     }
 
@@ -537,6 +537,7 @@ public final class ModTest {
         if (nativeBuild) GatherTest.run();
         TickOptTest.run();
         SpikeProfTest.run();
+        NativeBridgeTest.run();
         transform("net.minecraftforge.client.ForgeHooksClient", -1);
         transform("chunk.RenderChunk", 1);
         transform("RenderGlobal", 2);

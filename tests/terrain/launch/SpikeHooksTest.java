@@ -24,10 +24,10 @@ import org.objectweb.asm.tree.analysis.SimpleVerifier;
 import org.objectweb.asm.util.CheckClassAdapter;
 
 /**
- * Bytecode verification tests for Wave 7C SpikeHooks:
+ * Bytecode verification tests for SpikeHooks:
  * - Real Forge 1.8.9 SRG classes (Minecraft, RenderGlobal, GuiIngameForge)
  * - Idempotency, BasicVerifier, and CheckClassAdapter frame verification
- * - Kill-switch (-Dnativeterrain.noSpikeHooks=true)
+ * - Kill-switch (-Dcesium.noSpikeHooks=true)
  * - Multi-exit / OptiFine-style RenderGlobal method shapes
  */
 public final class SpikeHooksTest implements Opcodes {
@@ -396,7 +396,7 @@ public final class SpikeHooksTest implements Opcodes {
     }
 
     private static void testKillSwitch() throws Exception {
-        System.setProperty("nativeterrain.noSpikeHooks", "true");
+        System.setProperty("cesium.noSpikeHooks", "true");
         try {
             String[] internals = {
                     "net/minecraft/client/Minecraft",
@@ -426,7 +426,7 @@ public final class SpikeHooksTest implements Opcodes {
                     throw new AssertionError("TerrainTransformer emitted SpikeProf calls despite noSpikeHooks: " + mapped);
             }
         } finally {
-            System.clearProperty("nativeterrain.noSpikeHooks");
+            System.clearProperty("cesium.noSpikeHooks");
         }
     }
 
@@ -438,6 +438,6 @@ public final class SpikeHooksTest implements Opcodes {
         } catch (Exception e) {
             throw new AssertionError(e);
         }
-        System.out.println("PASS Wave 7C SpikeHooks (Minecraft, RenderGlobal, GuiIngameForge, kill-switch)");
+        System.out.println("PASS SpikeHooks (Minecraft, RenderGlobal, GuiIngameForge, kill-switch)");
     }
 }

@@ -21,8 +21,8 @@ import org.lwjgl.opengl.Display;
  * {@code ConfigureNotify}, {@code FocusIn}, window handle changes, and fullscreen
  * transitions.
  */
-final class LinuxWindow {
-    static final boolean CACHE = !Boolean.getBoolean("nativeterrain.noWindowCache");
+final class LinuxWindow implements NativeWindow {
+    static final boolean CACHE = !Boolean.getBoolean("cesium.noWindowCache");
 
     private static final int BUTTON_PRESS = 4;
     private static final int BUTTON_RELEASE = 5;
@@ -173,7 +173,7 @@ final class LinuxWindow {
                 initFastPump(x11);
                 fastPump = true;
             } catch (ReflectiveOperationException e) {
-                System.err.println("[Native Terrain] X11 mouse geometry cache unavailable, using stock LWJGL poll: " + e);
+                System.err.println("[Cesium] X11 mouse geometry cache unavailable, using stock LWJGL poll: " + e);
             }
         }
     }
@@ -291,12 +291,12 @@ final class LinuxWindow {
         return field;
     }
 
-    long display() throws ReflectiveOperationException { return (Long) display.invoke(null); }
-    long handle() throws ReflectiveOperationException { return (Long) window.invoke(null); }
+    @Override public long display() throws ReflectiveOperationException { return (Long) display.invoke(null); }
+    @Override public long handle() throws ReflectiveOperationException { return (Long) window.invoke(null); }
 
-    void report() {
+    @Override public void report() {
         if (geometry != null) {
-            System.out.println("[Native Terrain] window cache motion=" + geometry.motionEvents
+            System.out.println("[Cesium] window cache motion=" + geometry.motionEvents
                     + " warps=" + geometry.warpEvents
                     + " winHits=" + geometry.windowHits + " winQueries=" + geometry.windowQueries
                     + " rootHits=" + geometry.rootHits + " rootQueries=" + geometry.rootQueries);
@@ -457,7 +457,7 @@ final class LinuxWindow {
         }
     }
 
-    void poll() throws ReflectiveOperationException {
+    @Override public void poll() throws ReflectiveOperationException {
         boolean fullscreen = Display.isFullscreen();
         if (fastPump && Display.getParent() == null) {
             fastProcessMessages(fullscreen);

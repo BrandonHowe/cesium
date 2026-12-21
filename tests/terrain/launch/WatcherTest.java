@@ -263,7 +263,7 @@ public final class WatcherTest implements Opcodes {
         testWatcherMirror();
         testPlainForgeLivingEvents();
         testForgeArmorResourceHook();
-        System.out.println("PASS Wave 1A bytecode & DataWatcher mirror tests");
+        System.out.println("PASS entity bytecode & DataWatcher mirror tests");
     }
 
     private WatcherTest() {}

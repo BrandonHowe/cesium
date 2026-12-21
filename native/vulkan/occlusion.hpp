@@ -7,7 +7,7 @@
 #include <cstring>
 #include <vector>
 #include <emmintrin.h>
-#include <vulkan/vulkan.h>
+#include "vk.hpp"
 
 namespace terrain::occlusion {
 

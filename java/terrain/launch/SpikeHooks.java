@@ -12,7 +12,7 @@ import org.objectweb.asm.tree.MethodNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 /**
- * Coarse per-frame phase and sub-phase hooks for the toggleable {@code /ntspikes} profiler.
+ * Coarse per-frame phase and sub-phase hooks for the toggleable {@code /cesiumspikes} profiler.
  *
  * <p>Transforms only vanilla/Forge classes ({@code Minecraft}, {@code RenderGlobal},
  * {@code GuiIngameForge}, {@code RenderManager}, {@code TileEntityRendererDispatcher},
@@ -21,7 +21,7 @@ import org.objectweb.asm.tree.VarInsnNode;
  * calls so stack map frames remain untouched and {@link org.objectweb.asm.ClassWriter#COMPUTE_MAXS}
  * produces verifier-clean bytecode on both plain Forge 1.8.9 and OptiFine M5.
  *
- * <p>Kill-switch: {@code -Dnativeterrain.noSpikeHooks=true}.
+ * <p>Kill-switch: {@code -Dcesium.noSpikeHooks=true}.
  */
 final class SpikeHooks implements Opcodes {
     static final String TARGET = "terrain/client/SpikeProf";
@@ -66,7 +66,7 @@ final class SpikeHooks implements Opcodes {
     private SpikeHooks() {}
 
     static boolean disabled() {
-        return Boolean.getBoolean("nativeterrain.noSpikeHooks");
+        return Boolean.getBoolean("cesium.noSpikeHooks");
     }
 
     static boolean targets(String mappedName) {

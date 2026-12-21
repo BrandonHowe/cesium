@@ -146,13 +146,13 @@ final class Stutter {
 
     void begin(Minecraft mc, Control control, Lobby lobby, double x, double y, double z) {
         // Read existing counters without linking the harness to a particular
-        // Native Terrain build. A control run has no terrain cache.
+        // Cesium build. A control run has no terrain cache.
         if ("modded".equals(client)) {
             try {
                 Class<?> cache = Class.forName("terrain.client.RegionCache");
                 terrainBytes = cache.getDeclaredField("allocated");
                 terrainBytes.setAccessible(true);
-                fallbacks = Class.forName("terrain.client.NativeTerrain").getDeclaredField("vanilla");
+                fallbacks = Class.forName("terrain.client.Cesium").getDeclaredField("vanilla");
                 System.out.println("NT_TEST terrain budget_mib="
                         + (((Number) cache.getDeclaredMethod("budget").invoke(null)).longValue() >> 20));
             } catch (ReflectiveOperationException | SecurityException unavailable) {

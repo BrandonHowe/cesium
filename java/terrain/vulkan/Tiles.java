@@ -33,10 +33,10 @@ import org.lwjgl.opengl.GL11;
  *   fields injected onto ResourceLocation.
  */
 public final class Tiles {
-    private static final boolean NO_LIGHT_DEDUPE = Boolean.getBoolean("nativeterrain.noTileLightDedupe");
-    private static final boolean NO_LIGHT_CACHE = Boolean.getBoolean("nativeterrain.noTileLightCache");
-    private static final boolean NO_BOX_CACHE = Boolean.getBoolean("nativeterrain.noTileBoxCache");
-    private static final boolean NO_TEX_LOOKUP = Boolean.getBoolean("nativeterrain.noTexLookupCache");
+    private static final boolean NO_LIGHT_DEDUPE = Boolean.getBoolean("cesium.noTileLightDedupe");
+    private static final boolean NO_LIGHT_CACHE = Boolean.getBoolean("cesium.noTileLightCache");
+    private static final boolean NO_BOX_CACHE = Boolean.getBoolean("cesium.noTileBoxCache");
+    private static final boolean NO_TEX_LOOKUP = Boolean.getBoolean("cesium.noTexLookupCache");
 
     /** Injected onto net.minecraft.tileentity.TileEntity by TileHooks. */
     public interface TileCache {
@@ -446,19 +446,19 @@ public final class Tiles {
 
     static void report() {
         if (lightDedupeHits + lightDedupeMisses != 0) {
-            System.out.println("[Native Terrain] tile light dedupe hits=" + lightDedupeHits
+            System.out.println("[Cesium] tile light dedupe hits=" + lightDedupeHits
                     + " misses=" + lightDedupeMisses + " audit=" + lightDedupeAuditChecks);
         }
         if (tileLightHits + tileLightMisses != 0) {
-            System.out.println("[Native Terrain] tile light cache hits=" + tileLightHits
+            System.out.println("[Cesium] tile light cache hits=" + tileLightHits
                     + " misses=" + tileLightMisses + " audit=" + tileLightAuditChecks);
         }
         if (tileBoxHits + tileBoxMisses != 0) {
-            System.out.println("[Native Terrain] tile box cache hits=" + tileBoxHits
+            System.out.println("[Cesium] tile box cache hits=" + tileBoxHits
                     + " misses=" + tileBoxMisses + " audit=" + tileBoxAuditChecks);
         }
         if (texLookupHits + texLookupMisses != 0) {
-            System.out.println("[Native Terrain] texture lookup cache hits=" + texLookupHits
+            System.out.println("[Cesium] texture lookup cache hits=" + texLookupHits
                     + " misses=" + texLookupMisses + " audit=" + texLookupAuditChecks);
         }
         lightDedupeHits = lightDedupeMisses = lightDedupeAuditChecks = 0;

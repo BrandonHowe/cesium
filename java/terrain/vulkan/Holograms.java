@@ -36,8 +36,8 @@ public final class Holograms {
         boolean terrain$renderOutlines();
     }
 
-    private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noHolograms");
-    private static final boolean MULTI_FAST = !Boolean.getBoolean("nativeterrain.noHologramMulti");
+    private static final boolean DISABLED = Boolean.getBoolean("cesium.noHolograms");
+    private static final boolean MULTI_FAST = !Boolean.getBoolean("cesium.noHologramMulti");
     private static final String ARMOR_LAYER = "net.minecraft.client.renderer.entity.ArmorStandRenderer$1";
     private static final Field LAYERS_FIELD = findField(RendererLivingEntity.class, "field_177097_h");
     private static final Field OUTLINES_FIELD = findField(RenderManager.class, "field_178639_r");
@@ -522,7 +522,7 @@ public final class Holograms {
 
     static void report() {
         if (drawn + drawnMulti + drawnDirect + skippedNameless + skippedRange + auditDrawn + auditSkipped + frustumFast != 0)
-            System.out.println("[Native Terrain] holograms drawn=" + drawn
+            System.out.println("[Cesium] holograms drawn=" + drawn
                     + (drawnMulti + drawnDirect != 0 ? " (multi=" + drawnMulti + " direct=" + drawnDirect + ")" : "")
                     + " nameless=" + skippedNameless + " outOfRange=" + skippedRange
                     + " frustum=" + frustumFast

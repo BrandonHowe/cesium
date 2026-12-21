@@ -98,7 +98,7 @@ public final class ForgeCalls {
         CALL_VOID = callVoid;
         CALL_STRING = callString;
         POST = post;
-        boolean directAllowed = !Boolean.getBoolean("nativeterrain.noDirectCalls");
+        boolean directAllowed = !Boolean.getBoolean("cesium.noDirectCalls");
         boolean enabled = resolved != null && directAllowed;
         DIRECT_EVENTS = directAllowed;
         if (directAllowed) {
@@ -597,7 +597,7 @@ public final class ForgeCalls {
 
     static void report() {
         if (direct + original + skipped + posted != 0)
-            System.out.println("[Native Terrain] direct Forge calls=" + direct + " reflective=" + original
+            System.out.println("[Cesium] direct Forge calls=" + direct + " reflective=" + original
                     + " idle events=" + skipped + " posted=" + posted
                     + (directEvents != 0 ? " (direct=" + directEvents + ")" : ""));
         direct = original = skipped = posted = directEvents = 0;

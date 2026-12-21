@@ -20,7 +20,7 @@ import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 /**
- * Bytecode hooks for Wave 1A entity optimizations:
+ * Bytecode hooks for entity optimizations:
  * - Per-frame Events latch at EntityRenderer.func_181560_a
  * - Plain-Forge RenderLivingEvent skip in RendererLivingEntity
  * - Hologram armor stand fast-path in RenderManager.func_147939_a
@@ -64,17 +64,17 @@ final class EntityHooks implements Opcodes {
     private static final String WORLD_CLIENT = "net/minecraft/client/multiplayer/WorldClient";
     private static final String LAYER_DESC = "(Lnet/minecraft/entity/EntityLivingBase;FFFFFFF)V";
 
-    private static final boolean NO_HOLOGRAMS = Boolean.getBoolean("nativeterrain.noHolograms");
-    private static final boolean NO_EVENTS = Boolean.getBoolean("nativeterrain.noEventSkip");
-    private static final boolean NO_PLAYER_EVENTS = Boolean.getBoolean("nativeterrain.noPlayerEventSkip");
-    private static final boolean NO_FRAME_HOLDER = Boolean.getBoolean("nativeterrain.noFrameHolder");
-    private static final boolean NO_ARMOR_FAST = Boolean.getBoolean("nativeterrain.noArmorFast")
-            || Boolean.getBoolean("nativeterrain.noArmorCache");
-    private static final boolean NO_HELD_FAST = Boolean.getBoolean("nativeterrain.noHeldItemFast")
-            || Boolean.getBoolean("nativeterrain.noItems");
-    private static final boolean NO_LAYER_SKIP = Boolean.getBoolean("nativeterrain.noLayerSkip");
-    private static final boolean NO_BELOW_NAME = Boolean.getBoolean("nativeterrain.noBelowNameCache");
-    private static final boolean NO_ENTITY_BLOCK_POS = Boolean.getBoolean("nativeterrain.noEntityBlockPos");
+    private static final boolean NO_HOLOGRAMS = Boolean.getBoolean("cesium.noHolograms");
+    private static final boolean NO_EVENTS = Boolean.getBoolean("cesium.noEventSkip");
+    private static final boolean NO_PLAYER_EVENTS = Boolean.getBoolean("cesium.noPlayerEventSkip");
+    private static final boolean NO_FRAME_HOLDER = Boolean.getBoolean("cesium.noFrameHolder");
+    private static final boolean NO_ARMOR_FAST = Boolean.getBoolean("cesium.noArmorFast")
+            || Boolean.getBoolean("cesium.noArmorCache");
+    private static final boolean NO_HELD_FAST = Boolean.getBoolean("cesium.noHeldItemFast")
+            || Boolean.getBoolean("cesium.noItems");
+    private static final boolean NO_LAYER_SKIP = Boolean.getBoolean("cesium.noLayerSkip");
+    private static final boolean NO_BELOW_NAME = Boolean.getBoolean("cesium.noBelowNameCache");
+    private static final boolean NO_ENTITY_BLOCK_POS = Boolean.getBoolean("cesium.noEntityBlockPos");
 
     private EntityHooks() {}
 

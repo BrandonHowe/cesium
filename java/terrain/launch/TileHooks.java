@@ -20,7 +20,7 @@ import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 /**
- * Bytecode hooks for Wave 1B block-entity dispatcher caches, fast
+ * Bytecode hooks for block-entity dispatcher caches, fast
  * ResourceLocation texture lookups, sign text/mesh caching, and skull/banner
  * lookup caches. Each optimization is individually flag-gated and idempotent.
  */
@@ -103,17 +103,17 @@ final class TileHooks implements Opcodes {
 
     static boolean patch(ClassNode type) {
         if (alreadyPatched(type)) return false;
-        boolean noLightDedupe = Boolean.getBoolean("nativeterrain.noTileLightDedupe");
-        boolean noLightCache = Boolean.getBoolean("nativeterrain.noTileLightCache");
-        boolean noBoxCache = Boolean.getBoolean("nativeterrain.noTileBoxCache");
-        boolean noTexLookup = Boolean.getBoolean("nativeterrain.noTexLookupCache");
-        boolean noSignCache = Boolean.getBoolean("nativeterrain.noSignCache");
-        boolean noSkullCache = Boolean.getBoolean("nativeterrain.noSkullCache");
-        boolean noLabels = Boolean.getBoolean("nativeterrain.noLabels");
-        boolean noCustomHeadFast = Boolean.getBoolean("nativeterrain.noCustomHeadFast")
-                || Boolean.getBoolean("nativeterrain.noItems");
-        boolean noUnloadedColCache = Boolean.getBoolean("nativeterrain.noUnloadedColCache");
-        boolean noEndPortalBatch = Boolean.getBoolean("nativeterrain.noEndPortalBatch");
+        boolean noLightDedupe = Boolean.getBoolean("cesium.noTileLightDedupe");
+        boolean noLightCache = Boolean.getBoolean("cesium.noTileLightCache");
+        boolean noBoxCache = Boolean.getBoolean("cesium.noTileBoxCache");
+        boolean noTexLookup = Boolean.getBoolean("cesium.noTexLookupCache");
+        boolean noSignCache = Boolean.getBoolean("cesium.noSignCache");
+        boolean noSkullCache = Boolean.getBoolean("cesium.noSkullCache");
+        boolean noLabels = Boolean.getBoolean("cesium.noLabels");
+        boolean noCustomHeadFast = Boolean.getBoolean("cesium.noCustomHeadFast")
+                || Boolean.getBoolean("cesium.noItems");
+        boolean noUnloadedColCache = Boolean.getBoolean("cesium.noUnloadedColCache");
+        boolean noEndPortalBatch = Boolean.getBoolean("cesium.noEndPortalBatch");
 
         switch (type.name) {
             case TILE_ENTITY:

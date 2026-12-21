@@ -33,17 +33,17 @@ import net.minecraft.world.chunk.IChunkProvider;
 public final class M5Queue extends ArrayDeque<Object> {
     private static final long serialVersionUID = 1L;
     private static final EnumFacing[] FACES = EnumFacing.values();
-    private static final boolean VERIFY_ALL = Boolean.getBoolean("nativeterrain.verifyWalk");
-    private static final boolean NO_BULK = Boolean.getBoolean("nativeterrain.noM5Bulk");
-    private static final boolean UNLOADED_COL_CACHE = !Boolean.getBoolean("nativeterrain.noUnloadedColCache");
-    private static final boolean LOADED_COL_CACHE = !Boolean.getBoolean("nativeterrain.noLoadedColCache")
+    private static final boolean VERIFY_ALL = Boolean.getBoolean("cesium.verifyWalk");
+    private static final boolean NO_BULK = Boolean.getBoolean("cesium.noM5Bulk");
+    private static final boolean UNLOADED_COL_CACHE = !Boolean.getBoolean("cesium.noUnloadedColCache");
+    private static final boolean LOADED_COL_CACHE = !Boolean.getBoolean("cesium.noLoadedColCache")
             && UNLOADED_COL_CACHE;
-    private static final boolean NO_LOADED_BOUNDS = Boolean.getBoolean("nativeterrain.noLoadedBounds")
+    private static final boolean NO_LOADED_BOUNDS = Boolean.getBoolean("cesium.noLoadedBounds")
             || !UNLOADED_COL_CACHE;
-    private static final boolean NO_REPOSITION = Boolean.getBoolean("nativeterrain.noM5Reposition")
-            || Boolean.getBoolean("nativeterrain.noPositionCache");
-    private static final boolean NO_REBUILD_SKIP = Boolean.getBoolean("nativeterrain.noM5RebuildSkip")
-            || Boolean.getBoolean("nativeterrain.noRebuildCache");
+    private static final boolean NO_REPOSITION = Boolean.getBoolean("cesium.noM5Reposition")
+            || Boolean.getBoolean("cesium.noPositionCache");
+    private static final boolean NO_REBUILD_SKIP = Boolean.getBoolean("cesium.noM5RebuildSkip")
+            || Boolean.getBoolean("cesium.noRebuildCache");
     private static final MethodHandle CHUNK_ENTITIES = resolveChunkEntities();
     private static final MethodHandle VIEW_WORLD = resolveViewWorld();
     private static final MethodHandle VIEW_COUNT_X = resolveViewInt("field_178165_d", "countChunksX");

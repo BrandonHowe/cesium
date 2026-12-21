@@ -42,7 +42,7 @@ import net.minecraft.world.World;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.IChunkProvider;
 
-/** Unit tests for Wave 6A TickOpt runtime helpers. */
+/** Unit tests for TickOpt runtime helpers. */
 public final class TickOptTest {
     private static final String FORMAT_CODES = "0123456789abcdefklmnor";
     private static final Object UNSAFE;
@@ -789,6 +789,6 @@ public final class TickOptTest {
         } catch (Exception e) {
             throw new AssertionError(e);
         }
-        System.out.println("PASS Wave 6A/8B/9B-2 TickOpt (active-chunk cache + resumable iterator, particle compaction, fast entity collisions, format lookup, stable primitive quad sort, armor stand fast-path, particle light, chat cache, boss name cache, scoreboard helpers)");
+        System.out.println("PASS TickOpt (active-chunk cache + resumable iterator, particle compaction, fast entity collisions, format lookup, stable primitive quad sort, armor stand fast-path, particle light, chat cache, boss name cache, scoreboard helpers)");
     }
 }

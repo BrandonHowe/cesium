@@ -1,11 +1,10 @@
 #include "backend.hpp"
 #include <shaderc/shaderc.h>
-#include <dlfcn.h>
 
 namespace terrain {
 namespace {
 template<typename T> T symbol(void *library, const char *name) {
-    auto ptr = reinterpret_cast<T>(dlsym(library, name));
+    auto ptr = reinterpret_cast<T>(platform::symbol(library, name));
     require(ptr, "Incomplete shaderc library");
     return ptr;
 }
@@ -13,8 +12,7 @@ template<typename T> T symbol(void *library, const char *name) {
 
 void Renderer::compiler(const char *path) {
     if (compilerLibrary) return;
-    compilerLibrary = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!compilerLibrary) throw std::runtime_error(std::string("Cannot load shaderc: ") + dlerror());
+    compilerLibrary = platform::openLibrary(path);
 }
 
 void Renderer::compile(GLuint id, const char *v, const char *f, const GLint *locations, const GLint *samplers) {
@@ -60,7 +58,7 @@ void Renderer::compile(GLuint id, const char *v, const char *f, const GLint *loc
         throw;
     }
     compiler_release(compiler);
-    std::fprintf(stderr, "[TerrainVK] compiled screen effect %u\n", id);
+    std::fprintf(stderr, "[CesiumVK] compiled screen effect %u\n", id);
 }
 
 void Renderer::releaseProgram(GLuint id) {
@@ -87,7 +85,7 @@ void Renderer::closeCompiler() {
         vkDestroyShaderModule(device, entry.second.fragment, nullptr);
     }
     programs.clear();
-    if (compilerLibrary) dlclose(compilerLibrary);
+    if (compilerLibrary) platform::closeLibrary(compilerLibrary);
     compilerLibrary = nullptr;
 }
 } // namespace terrain

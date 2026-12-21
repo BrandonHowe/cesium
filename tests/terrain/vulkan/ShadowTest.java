@@ -1603,7 +1603,7 @@ public final class ShadowTest implements Opcodes {
     }
 
     public static void main(String[] args) throws Exception {
-        if (!Boolean.getBoolean("nativeterrain.vulkan")) throw new AssertionError("Run with -Dnativeterrain.vulkan=true");
+        if (!Boolean.getBoolean("cesium.vulkan")) throw new AssertionError("Run with -Dcesium.vulkan=true");
         layout();
         texGen();
         matrixMath();

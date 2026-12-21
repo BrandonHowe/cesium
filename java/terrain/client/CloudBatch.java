@@ -13,7 +13,7 @@ import terrain.vulkan.Vulkan;
  * texel only translates that mesh. The game still applies blend and fog.
  */
 public final class CloudBatch {
-    private static final boolean disabled = Boolean.getBoolean("nativeterrain.noCloudCache");
+    private static final boolean disabled = Boolean.getBoolean("cesium.noCloudCache");
     private static int list, tiles;
     private static boolean building, valid;
     private static float u, v, x, y, z, r, g, b;
@@ -24,7 +24,7 @@ public final class CloudBatch {
     public static boolean reuse(float height, float red, float green, float blue,
                                 float texU, float texV, float offsetX, float offsetZ) {
         building = false;
-        if (disabled || !NativeTerrain.active()) return false;
+        if (disabled || !Cesium.active()) return false;
         if (valid && texU == u && texV == v && height == y && r == red && g == green && b == blue) {
             hits++;
             GlStateManager.func_179094_E();

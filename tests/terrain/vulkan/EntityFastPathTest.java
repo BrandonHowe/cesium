@@ -32,14 +32,14 @@ import net.minecraft.world.chunk.Chunk;
 import terrain.client.SectionEntry;
 
 /**
- * Runtime unit tests for Wave 3A fast paths:
+ * Runtime unit tests for entity fast paths:
  * - EntityCull section-inside & section-outside frustum classification,
  *   named-entity JNI bypass, wall-occlusion preservation, and outside fast-drop
  * - Armor.hasNoArmor on empty, skull-only, and armored stands
  * - Players.belowNameLabel caching & identity stability
  * - EntityLight.entityBlockLoaded zero-allocation rounding
  */
-public final class Wave3ATest {
+public final class EntityFastPathTest {
     private static Field vulkanOwner() throws Exception {
         Field f = Vulkan.class.getDeclaredField("owner");
         f.setAccessible(true);
@@ -320,8 +320,8 @@ public final class Wave3ATest {
         } finally {
             owner.set(null, previous);
         }
-        System.out.println("PASS Wave 3A runtime tests (EntityCull sections, Armor empty-skip, Players below-name, EntityLight blockLoaded)");
+        System.out.println("PASS entity fast path tests (EntityCull sections, Armor empty-skip, Players below-name, EntityLight blockLoaded)");
     }
 
-    private Wave3ATest() {}
+    private EntityFastPathTest() {}
 }

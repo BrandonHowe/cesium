@@ -8,16 +8,16 @@ import net.minecraft.util.BlockPos;
 import net.minecraft.util.ChatComponentText;
 
 /**
- * Client-side {@code /ntspikes} command for toggling the zero-overhead
+ * Client-side {@code /cesiumspikes} command for toggling the zero-overhead
  * 1-second worst-frame spike profiler at runtime.
  */
 public final class SpikeCommand extends CommandBase {
     @Override public String func_71517_b() {
-        return "ntspikes";
+        return "cesiumspikes";
     }
 
     @Override public String func_71518_a(ICommandSender sender) {
-        return "/ntspikes [toggle|on [seconds]|off|status]";
+        return "/cesiumspikes [toggle|on [seconds]|off|status]";
     }
 
     @Override public int func_82362_a() {
@@ -54,12 +54,12 @@ public final class SpikeCommand extends CommandBase {
                     seconds = Integer.parseInt(args[1]);
                 } catch (NumberFormatException e) {
                     return new String[] {
-                            "[NT Spikes] Invalid duration '" + args[1] + "'. Usage: /ntspikes on [seconds]"
+                            "[Cesium Spikes] Invalid duration '" + args[1] + "'. Usage: /cesiumspikes on [seconds]"
                     };
                 }
                 if (seconds < 0) {
                     return new String[] {
-                            "[NT Spikes] Duration must be >= 0 (0 = manual off)."
+                            "[Cesium Spikes] Duration must be >= 0 (0 = manual off)."
                     };
                 }
             }
@@ -72,7 +72,7 @@ public final class SpikeCommand extends CommandBase {
             return SpikeProf.status();
         }
         return new String[] {
-                "[NT Spikes] Usage: /ntspikes [toggle|on [seconds]|off|status]"
+                "[Cesium Spikes] Usage: /cesiumspikes [toggle|on [seconds]|off|status]"
         };
     }
 }

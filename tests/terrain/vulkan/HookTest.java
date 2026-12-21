@@ -154,16 +154,17 @@ public final class HookTest {
         CenterTest.run();
         terrain.launch.DirectTest.run();
         terrain.launch.WatcherTest.run();
-        Wave1ATest.run();
+        EntityRenderTest.run();
         EntityCullTest.run();
-        terrain.launch.Wave2CHookTest.run();
-        Wave2CTest.run();
-        terrain.launch.Wave3AHookTest.run();
-        Wave3ATest.run();
-        Wave5ATest.run();
+        terrain.launch.PlayerFramesHookTest.run();
+        PlayerFramesTest.run();
+        terrain.launch.EntityLayerHookTest.run();
+        EntityFastPathTest.run();
+        SamplerHeldItemTest.run();
         terrain.launch.TickHooksTest.run();
-        Wave6BTest.run();
-        Wave7BTest.run();
+        LabelItemMeshTest.run();
+        LinuxWindowTest.run();
+        WindowsWindowTest.run();
         EndPortalsTest.run();
         // A stock entity only formats its own name. A player and a villager
         // build theirs from a team or a profession and keep the game's path.

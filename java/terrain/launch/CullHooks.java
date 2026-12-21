@@ -26,7 +26,7 @@ final class CullHooks implements Opcodes {
     private static final String VISIBILITY = "terrain/client/Visibility";
     private static final String TARGET = "terrain/vulkan/EntityCull";
     private static final String RENDER_ENTITIES_DESC = "(" + ENTITY + CAMERA + "F)V";
-    private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noEntityCull");
+    private static final boolean DISABLED = Boolean.getBoolean("cesium.noEntityCull");
 
     private CullHooks() {}
 

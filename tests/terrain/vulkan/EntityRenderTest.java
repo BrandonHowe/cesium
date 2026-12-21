@@ -21,8 +21,8 @@ import net.minecraftforge.fml.common.eventhandler.EventPriority;
 import net.minecraftforge.fml.common.eventhandler.IEventListener;
 import net.minecraftforge.fml.common.eventhandler.ListenerList;
 
-/** Unit tests for Wave 1A runtime helpers: Labels, Events, Holograms, Armor. */
-public final class Wave1ATest {
+/** Unit tests for entity rendering helpers: Labels, Events, Holograms, Armor. */
+public final class EntityRenderTest {
     private static final class DummyArmor extends ItemArmor {
         DummyArmor() { super(ArmorMaterial.DIAMOND, 3, 0); }
     }
@@ -373,8 +373,8 @@ public final class Wave1ATest {
         testHolograms();
         testNamesAndEntityLight();
         testArmor();
-        System.out.println("PASS Wave 1A/9B-2 runtime tests (Labels, Events, Holograms, Names, EntityLight, Armor)");
+        System.out.println("PASS entity rendering tests (Labels, Events, Holograms, Names, EntityLight, Armor)");
     }
 
-    private Wave1ATest() {}
+    private EntityRenderTest() {}
 }

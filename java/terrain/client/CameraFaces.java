@@ -16,15 +16,15 @@ public final class CameraFaces {
     private static final EnumSet<EnumFacing> result = EnumSet.noneOf(EnumFacing.class);
     private static WorldClient cachedWorld;
     private static BlockPos eye;
-    static boolean enabled = !Boolean.getBoolean("nativeterrain.noCameraCache");
-    private static final boolean VERIFY = Boolean.getBoolean("nativeterrain.audit");
+    static boolean enabled = !Boolean.getBoolean("cesium.noCameraCache");
+    private static final boolean VERIFY = Boolean.getBoolean("cesium.audit");
     private static boolean verifyMove;
     static int hits, misses, moves;
 
     private CameraFaces() {}
 
     private static boolean supported(WorldClient world) {
-        return enabled && NativeTerrain.active() && world.func_175624_G() != WorldType.field_180272_g;
+        return enabled && Cesium.active() && world.func_175624_G() != WorldType.field_180272_g;
     }
 
     private static ExtendedBlockStorage[] sections(WorldClient world, BlockPos pos) {
@@ -84,7 +84,7 @@ public final class CameraFaces {
         if (VERIFY && verifyMove) {
             verifyMove = false;
             if (!result.equals(faces)) throw new AssertionError("Changed camera visibility across an open path");
-            if (moves == 1) System.out.println("[Native Terrain] moving eye visibility verified");
+            if (moves == 1) System.out.println("[Cesium] moving eye visibility verified");
         }
         if (!supported(world)) return faces;
         int index = pos.func_177956_o() >> 4;

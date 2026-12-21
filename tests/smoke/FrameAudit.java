@@ -22,9 +22,9 @@ import org.lwjgl.input.Keyboard;
 
 /** Test-only readback from the native render target, with no compile-time dependency on the renderer. */
 final class FrameAudit {
-    static final boolean VULKAN = Boolean.getBoolean("nativeterrain.vulkan")
+    static final boolean VULKAN = Boolean.getBoolean("cesium.vulkan")
             && !Boolean.getBoolean("terrain.expectFallback");
-    static final boolean DUAL = VULKAN && Boolean.getBoolean("nativeterrain.audit");
+    static final boolean DUAL = VULKAN && Boolean.getBoolean("cesium.audit");
 
     private static final StringBuilder effectErrors = new StringBuilder();
     private FrameAudit() {}

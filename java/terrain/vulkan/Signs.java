@@ -16,7 +16,7 @@ import net.minecraft.util.IChatComponent;
  * retained Vulkan glyph geometry for each unique 4-line sign.
  */
 public final class Signs {
-    private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noSignCache");
+    private static final boolean DISABLED = Boolean.getBoolean("cesium.noSignCache");
     // ItemMeshes count down from -1, Labels start at -1048576, ModelMeshes count down from -2097152.
     private static final int FIRST = -3145728, LIMIT = 512, ATLASES = 12;
     private static final int MAX_TRACKED_TEXTURES = 32;
@@ -354,7 +354,7 @@ public final class Signs {
 
     static void report() {
         if (textHits + textMisses + meshHits + meshMisses != 0) {
-            System.out.println("[Native Terrain] sign text hits=" + textHits + " misses=" + textMisses
+            System.out.println("[Cesium] sign text hits=" + textHits + " misses=" + textMisses
                     + " blank=" + blankSkips + " audit=" + textAuditChecks
                     + " meshes=" + meshMisses + " reused=" + meshHits);
         }

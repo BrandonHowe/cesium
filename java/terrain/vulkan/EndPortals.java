@@ -35,10 +35,10 @@ import net.minecraftforge.client.MinecraftForgeClient;
  * emitting one batched quad draw per layer collapses {@code 16 * N} draws down
  * to {@code 16 * K} draws (typically {@code K = 1}) with pixel-exact output.
  *
- * <p>Kill-switch: {@code -Dnativeterrain.noEndPortalBatch=true}.
+ * <p>Kill-switch: {@code -Dcesium.noEndPortalBatch=true}.
  */
 public final class EndPortals {
-    static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noEndPortalBatch");
+    static final boolean DISABLED = Boolean.getBoolean("cesium.noEndPortalBatch");
 
     private static final ResourceLocation END_SKY_TEXTURE =
             new ResourceLocation("textures/environment/end_sky.png");
@@ -296,7 +296,7 @@ public final class EndPortals {
 
     static void report() {
         if (batchedPortals != 0) {
-            System.out.println("[Native Terrain] end portals batched=" + batchedPortals
+            System.out.println("[Cesium] end portals batched=" + batchedPortals
                     + " groups=" + batchedGroups + " draws=" + batchedDraws);
         }
         batchedPortals = batchedGroups = batchedDraws = 0;

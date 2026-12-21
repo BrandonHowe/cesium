@@ -488,12 +488,12 @@ public final class OptiFineHooksTest implements Opcodes {
             throw new AssertionError("DynamicLightsMap CheckClassAdapter failed:\n" + sw);
 
         // Kill-switch check
-        System.setProperty("nativeterrain.noDynamicLightsDebox", "true");
+        System.setProperty("cesium.noDynamicLightsDebox", "true");
         try {
             if (OptiFineHooks.targets("net.optifine.DynamicLightsMap"))
                 throw new AssertionError("noDynamicLightsDebox failed to disable target");
         } finally {
-            System.clearProperty("nativeterrain.noDynamicLightsDebox");
+            System.clearProperty("cesium.noDynamicLightsDebox");
         }
     }
 

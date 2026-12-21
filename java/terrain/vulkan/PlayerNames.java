@@ -18,7 +18,7 @@ import net.minecraft.scoreboard.Team;
  * Never cache an entity, world, team or chat component.
  */
 final class PlayerNames {
-    private static final boolean ENABLED = !Boolean.getBoolean("nativeterrain.noNameCache");
+    private static final boolean ENABLED = !Boolean.getBoolean("cesium.noNameCache");
     private static final PlayerNames[] slots = new PlayerNames[1024];
     // These accessors exist on Forge's patched EntityPlayer, not the compile-time SRG jar.
     private static final MethodHandle DISPLAY = accessor("getDisplayNameString", String.class);
@@ -92,7 +92,7 @@ final class PlayerNames {
 
     static void clear() {
         if (Vulkan.audit() && hits != 0)
-            System.out.println("[Native Terrain] verified formatted names=" + hits + " dynamic=" + bypasses);
+            System.out.println("[Cesium] verified formatted names=" + hits + " dynamic=" + bypasses);
         Arrays.fill(slots, null);
         hits = bypasses = 0;
     }

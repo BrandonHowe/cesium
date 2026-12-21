@@ -43,7 +43,7 @@ final class OptiFineHooks implements Opcodes {
         return "net.optifine.reflect.ReflectorForge".equals(mappedName)
                 || "net.optifine.util.ChunkUtils".equals(mappedName)
                 || ("net.optifine.DynamicLightsMap".equals(mappedName)
-                        && !Boolean.getBoolean("nativeterrain.noDynamicLightsDebox"));
+                        && !Boolean.getBoolean("cesium.noDynamicLightsDebox"));
     }
 
     static boolean patch(ClassNode type) {

@@ -27,14 +27,14 @@ public final class SectionSearch {
     private static final int[] exits = new int[64];
     private static final int[] offsetX = new int[6], offsetZ = new int[6];
     private static volatile SectionSearch current;
-    private static final boolean NATIVE = !Boolean.getBoolean("nativeterrain.javaWalk");
+    private static final boolean NATIVE = !Boolean.getBoolean("cesium.javaWalk");
     private final NativeWalk nativeWalk;
     private int lastFrame = Integer.MIN_VALUE;
     private M5Queue m5;
     private int centerX, centerZ;
     private boolean positioned;
     private static boolean verifiedPosition;
-    static boolean enabled = !Boolean.getBoolean("nativeterrain.noSearch");
+    static boolean enabled = !Boolean.getBoolean("cesium.noSearch");
     static int searches;
     private static long started;
 
@@ -103,7 +103,7 @@ public final class SectionSearch {
                 }
             }
         }
-        nativeWalk = NATIVE && NativeTerrain.nativeCopy && terrain.vulkan.Vulkan.active()
+        nativeWalk = NATIVE && Cesium.nativeCopy && terrain.vulkan.Vulkan.active()
                 ? new NativeWalk(width, grid, adjacent) : null;
     }
 
@@ -124,7 +124,7 @@ public final class SectionSearch {
         SectionSearch search = current;
         if (search == null || search.nativeWalk == null || search.nativeWalk.stamps == null
                 || view.getClass() != ViewFrustum.class || view.field_178164_f != search.grid
-                || !NativeTerrain.active() || !(Math.abs(x) <= 30000000 && Math.abs(z) <= 30000000)) {
+                || !Cesium.active() || !(Math.abs(x) <= 30000000 && Math.abs(z) <= 30000000)) {
             view.func_178163_a(x, z);
             return;
         }
@@ -136,7 +136,7 @@ public final class SectionSearch {
             if (!search.positioned) throw new AssertionError("Unexpected section movement");
             if (!verifiedPosition) {
                 verifiedPosition = true;
-                System.out.println("[Native Terrain] view grid alignment verified");
+                System.out.println("[Cesium] view grid alignment verified");
             }
         }
         search.centerX = cx;
@@ -180,7 +180,7 @@ public final class SectionSearch {
             }
             if (!verifiedUpdates) {
                 verifiedUpdates = true;
-                System.out.println("[Native Terrain] clean section scan verified");
+                System.out.println("[Cesium] clean section scan verified");
             }
         }
         return Collections.emptyList();
@@ -260,7 +260,7 @@ public final class SectionSearch {
     }
 
     public static void begin() { started = System.nanoTime(); }
-    public static void end() { NativeTerrain.setupNanos += System.nanoTime() - started; }
+    public static void end() { Cesium.setupNanos += System.nanoTime() - started; }
 
     static void clear() {
         if (current != null && current.nativeWalk != null) current.nativeWalk.report();
@@ -275,10 +275,10 @@ public final class SectionSearch {
     // A prior result is reusable only while it is still the exact list we
     // published. Drop every identity-based cache before touching its entries.
     static long recycled;
-    private static final boolean LAZY = !Boolean.getBoolean("nativeterrain.eagerSections");
+    private static final boolean LAZY = !Boolean.getBoolean("cesium.eagerSections");
 
     public static List<Object> storage(List<Object> previous) {
-        if (enabled && NativeTerrain.active()) {
+        if (enabled && Cesium.active()) {
             if (previous != null && (previous.getClass() == ArrayList.class || previous instanceof Sections)) {
                 SectionSearch search = lookup(previous);
                 if (search != null) {
@@ -361,7 +361,7 @@ public final class SectionSearch {
     private Sections attached;
 
     static M5Queue m5(ViewFrustum view, int distance, int frame) {
-        if (!enabled || !NATIVE || !NativeTerrain.active() || !terrain.vulkan.Vulkan.active()
+        if (!enabled || !NATIVE || !Cesium.active() || !terrain.vulkan.Vulkan.active()
                 || view.getClass() != ViewFrustum.class || distance < 1 || distance > 32) return null;
         int width = distance * 2 + 1;
         RenderChunk[] grid = view.field_178164_f;
@@ -380,7 +380,7 @@ public final class SectionSearch {
     public static boolean drained(Queue<?> roots, List<Object> output, ViewFrustum view, BlockPos origin,
                                   int distance, ICamera camera, int frame, boolean smart) {
         if (roots.isEmpty()) return true;
-        if (!enabled || !NativeTerrain.active() || !output.isEmpty()
+        if (!enabled || !Cesium.active() || !output.isEmpty()
                 || view.getClass() != ViewFrustum.class || distance < 1 || distance > 32) return false;
         int width = distance * 2 + 1;
         RenderChunk[] grid = view.field_178164_f;

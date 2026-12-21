@@ -5,8 +5,8 @@ import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.IntBuffer;
 
-/** Unit tests for Wave 7B: LinuxWindow X11 geometry cache and LWJGL/Vulkan bridge contracts. */
-public final class Wave7BTest {
+/** Unit tests for LinuxWindow X11 geometry cache and LWJGL/Vulkan bridge contracts. */
+public final class LinuxWindowTest {
     private static void testWindowGeometryCache() throws Throwable {
         final int[] winW = {1920};
         final int[] winH = {1080};
@@ -100,7 +100,7 @@ public final class Wave7BTest {
     }
 
     private static void testLwjglReflectionContract() throws ReflectiveOperationException {
-        ClassLoader cl = Wave7BTest.class.getClassLoader();
+        ClassLoader cl = LinuxWindowTest.class.getClassLoader();
         Class<?> display = Class.forName("org.lwjgl.opengl.Display", false, cl);
         Class<?> x11 = Class.forName("org.lwjgl.opengl.LinuxDisplay", false, cl);
         Class<?> event = Class.forName("org.lwjgl.opengl.LinuxEvent", false, cl);
@@ -185,8 +185,8 @@ public final class Wave7BTest {
             if (t instanceof Error) throw (Error) t;
             throw new RuntimeException(t);
         }
-        System.out.println("PASS Wave7BTest");
+        System.out.println("PASS LinuxWindowTest");
     }
 
-    private Wave7BTest() {}
+    private LinuxWindowTest() {}
 }

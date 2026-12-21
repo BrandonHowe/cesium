@@ -18,7 +18,7 @@ import org.objectweb.asm.tree.MethodNode;
 import terrain.launch.TerrainTransformer;
 
 /**
- * Unit tests for Wave 9B-1 EndPortals batching, Y-grouping, lightmap tracking,
+ * Unit tests for EndPortals batching, Y-grouping, lightmap tracking,
  * guards, and Forge/OptiFine M5 bytecode hooks.
  */
 public final class EndPortalsTest implements Opcodes {

@@ -330,7 +330,7 @@ void Renderer::stateFromShadow(Uniform &u, Pipeline &p, DynamicState &d, VkDescr
                     u.flags[3] |= (eye ? 17 : 1) << i;
                 }
             } else {
-                // Fallback when -Dnativeterrain.noShadowTexGen=true.
+                // Fallback when -Dcesium.noShadowTexGen=true.
                 GLint saved = integer(GL_ACTIVE_TEXTURE);
                 if (saved != GL_TEXTURE0) glActiveTexture(GL_TEXTURE0);
                 for (int i = 0; i < 4; ++i) {

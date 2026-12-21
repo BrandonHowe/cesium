@@ -13,7 +13,7 @@ import net.minecraft.entity.EntityLivingBase;
  * original path. The name itself is read from the entity on every call.
  */
 final class Names {
-    private static final boolean ENABLED = !Boolean.getBoolean("nativeterrain.noNameCache");
+    private static final boolean ENABLED = !Boolean.getBoolean("cesium.noNameCache");
     private static final ClassValue<Boolean> STOCK = new ClassValue<Boolean>() {
         @Override protected Boolean computeValue(Class<?> type) { return stock(type); }
     };
@@ -94,7 +94,7 @@ final class Names {
 
     static void clear() {
         if (Vulkan.audit() && hits != 0)
-            System.out.println("[Native Terrain] verified entity names=" + hits + " dynamic=" + bypasses);
+            System.out.println("[Cesium] verified entity names=" + hits + " dynamic=" + bypasses);
         Arrays.fill(slots, null);
         hits = bypasses = 0;
     }

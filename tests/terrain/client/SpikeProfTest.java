@@ -20,12 +20,12 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * Unit tests for Wave 7C SpikeProf and SpikeCommand:
+ * Unit tests for SpikeProf and SpikeCommand:
  * - Zero overhead & lazy allocation when disabled
- * - Command parsing (/ntspikes toggle|on [sec]|off|status)
+ * - Command parsing (/cesiumspikes toggle|on [sec]|off|status)
  * - Phase attribution, otherNs clamping, histogram percentiles, Top-5 worst frames
  * - OptiFine M5 238-frame fpsMin sliding window vs 1-second worst frame
- * - Auto-shutoff timer and asynchronous nt-spikes.log file flush
+ * - Auto-shutoff timer and asynchronous cesium-spikes.log file flush
  * - Real hook entry/exit flow & reentrancy safety
  */
 public final class SpikeProfTest {
@@ -124,9 +124,9 @@ public final class SpikeProfTest {
         // Toggle OFF -> stops immediately.
         String offMsg = join(SpikeCommand.execute(new String[] {"toggle"}));
         require(!SpikeProf.enabled && !SpikeProf.isActive(), "toggle off failed");
-        require(offMsg.contains("nt-spikes.log"), "toggle off missing log path: " + offMsg);
+        require(offMsg.contains("cesium-spikes.log"), "toggle off missing log path: " + offMsg);
 
-        // Manual mode (/ntspikes on 0)
+        // Manual mode (/cesiumspikes on 0)
         String manualMsg = join(SpikeCommand.execute(new String[] {"on", "0"}));
         require(manualMsg.contains("manual off"), "manual mode message wrong: " + manualMsg);
         SpikeProf.frameStart();
@@ -210,9 +210,9 @@ public final class SpikeProfTest {
 
         // Verify async log file written cleanly to disk.
         SpikeProf.awaitFlush();
-        require(logFile.isFile(), "nt-spikes.log was not created");
+        require(logFile.isFile(), "cesium-spikes.log was not created");
         String log = new String(Files.readAllBytes(logFile.toPath()), StandardCharsets.UTF_8);
-        require(log.contains("=== Native Terrain Spike Session"), "missing session header");
+        require(log.contains("=== Cesium Spike Session"), "missing session header");
         // Second 1 had 12.50ms (80 fps) at frame 0, then 260 frames @ 3.80ms (avg=261 fps),
         // so min1s=80fps while OptiFine's 238-frame ofMin clamps at avgFps (261fps)!
         require(log.contains("[  1s]") && log.contains("min1s=80fps") && log.contains("ofMin=261fps"),
@@ -519,7 +519,7 @@ public final class SpikeProfTest {
         try {
             testZeroOverheadWhenOff();
             testFormattingAndHistogram();
-            tempDir = Files.createTempDirectory("nt-spikes-test").toFile();
+            tempDir = Files.createTempDirectory("cesium-spikes-test").toFile();
             testCommandValidationAndToggle(tempDir);
             testRecordingAttributionAndAutoShutoff(tempDir);
             testRealHooksAndReentrancy(tempDir);
@@ -541,6 +541,6 @@ public final class SpikeProfTest {
                 tempDir.delete();
             }
         }
-        System.out.println("PASS Wave 7C SpikeProf & /ntspikes command");
+        System.out.println("PASS SpikeProf & /cesiumspikes command");
     }
 }

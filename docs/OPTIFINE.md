@@ -1,0 +1,9 @@
+# OptiFine M5 compatibility
+
+The experimental compatibility mode uses **your local OptiFine 1.8.9 HD U M5 jar** alongside the Vulkan jar. Install both jars in the same instance. Compatibility mode turns on automatically when Cesium detects M5. Add `-Dcesium.optifine=false` to leave OptiFine on its own OpenGL renderer.
+
+Keep Use VBOs on. Start with antialiasing, anisotropic filtering and shader packs off. Turn on Connected Textures in OptiFine. Look for both `OptiFine M5 compatibility, connected textures=true` and `Vulkan active` in the log. OptiFine selects connected textures, renders its sky and decides which sections to use for terrain, entities and block entities. Cesium accelerates the search and draws those lists. Vulkan uses section-relative vertices, so the renderer bypasses OptiFine region buffers without changing the saved Render Regions option. Fast Render can stay on. Turn it off to use Minecraft's built-in framebuffer effects.
+
+The player model optimization respects M5's display-list resets. Parts that M5 scales, retextures or animates use M5's own model transforms. The tests cover those branches and custom connected tiles. They cannot establish compatibility with every resource pack or other mod.
+
+**OptiFine shader packs require OpenGL.** If M5 loads a shader pack at startup, Cesium leaves rendering to OptiFine. To change packs, restart with `-Dcesium.vulkan=false` and open the normal shader menu. The shader menu explains this if opened during a Vulkan session. Antialiasing and anisotropic filtering also require the M5 OpenGL path. The mod leaves their settings untouched and explains how to switch renderers if you select them during a Vulkan session. The OpenGL fallback does not provide Vulkan acceleration. This mode has been tested with default connected glass, a custom resource pack with a horizontal tile rule, and a simple custom shader fallback. Other M5 features and third-party shader packs may behave differently.

@@ -18,7 +18,7 @@ import org.lwjgl.opengl.GL11;
 
 /** A second mod loaded only by the private, offline test client. */
 @Mod(modid = "terrainsmoke", name = "Terrain test harness", version = "1",
-     dependencies = "required-after:nativeterrain", clientSideOnly = true)
+     dependencies = "required-after:cesium", clientSideOnly = true)
 public final class Smoke {
     private int step, frames, switchedAt, menuFrames, effectFrames;
     private boolean launched, placed, verified, shot;
@@ -27,7 +27,7 @@ public final class Smoke {
     private int scene;
     private final boolean ground = Boolean.getBoolean("terrain.ground");
     private final boolean hills = Boolean.getBoolean("terrain.hills");
-    private final boolean combined = Boolean.getBoolean("nativeterrain.optifine");
+    private final boolean combined = terrain.launch.OptiFineSupport.installed() && terrain.launch.OptiFineSupport.requested();
 
     @SubscribeEvent public void compare(RenderWorldLastEvent event) {
         if (step == 2 && !verified) {
@@ -38,16 +38,16 @@ public final class Smoke {
         }
         if (hills) {
             if (!placed) return;
-            if (comparisons < 2 && frames >= 600 + 520 * comparisons && NativeTerrain.batched >= (ground ? 30 : 160)) {
+            if (comparisons < 2 && frames >= 600 + 520 * comparisons && Cesium.batched >= (ground ? 30 : 160)) {
                 PixelCheck.compare(event);
                 comparisons++;
             }
             return;
         }
-        if (comparisons == 0 && frames >= 24 && NativeTerrain.batched >= 12) {
+        if (comparisons == 0 && frames >= 24 && Cesium.batched >= 12) {
             PixelCheck.compare(event);
             comparisons++;
-        } else if (comparisons == 1 && frames >= 56 && NativeTerrain.batched >= 12) {
+        } else if (comparisons == 1 && frames >= 56 && Cesium.batched >= 12) {
             PixelCheck.compare(event);
             comparisons++;
         }
@@ -84,7 +84,7 @@ public final class Smoke {
             benchmark = new Benchmark(scene);
         }
         System.out.println("NT_TEST menu vbo=" + OpenGlHelper.func_176075_f()
-                + " list=" + NativeTerrain.listInstalled + " multi=" + NativeTerrain.multiDraw);
+                + " list=" + Cesium.listInstalled + " multi=" + Cesium.multiDraw);
         if (combined) OptiFineTest.settings(mc);
         else {
             try {
@@ -93,8 +93,8 @@ public final class Smoke {
             } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
         }
         require(OpenGlHelper.func_176075_f(), "VBOs off");
-        require(NativeTerrain.available && NativeTerrain.listInstalled, "Renderer missing");
-        require(NativeTerrain.multiDraw != Boolean.getBoolean("nativeterrain.javaOnly"), "Unexpected backend");
+        require(Cesium.available && (Cesium.listInstalled || Boolean.getBoolean("terrain.defaultFlags")), "Renderer missing");
+        require(Cesium.multiDraw != Boolean.getBoolean("cesium.javaOnly"), "Unexpected backend");
         mc.func_71371_a("TemporaryTerrain", "TemporaryTerrain",
                 new WorldSettings(4567123L, WorldSettings.GameType.CREATIVE, false, false, hills ? WorldType.field_77137_b : WorldType.field_77138_c));
     }
@@ -145,25 +145,25 @@ public final class Smoke {
             return;
         }
         if (frames % (hills ? 150 : 30) == 1)
-            System.out.println("NT_TEST frame=" + frames + " batched=" + NativeTerrain.batched
-                    + " groups=" + NativeTerrain.groups + " regular=" + NativeTerrain.vanilla
+            System.out.println("NT_TEST frame=" + frames + " batched=" + Cesium.batched
+                    + " groups=" + Cesium.groups + " regular=" + Cesium.vanilla
                     + " bytes=" + RegionCache.bytes());
         require(frames < (hills ? 4400 : 500), "No world rendering progress");
         require(GL11.glGetError() == GL11.GL_NO_ERROR, "GL error");
-        if (step == 0 && NativeTerrain.batched >= 12 && frames > 65 && comparisons == 2) {
-            require(NativeTerrain.groups < NativeTerrain.batched, "No grouping");
+        if (step == 0 && Cesium.batched >= 12 && frames > 65 && comparisons == 2) {
+            require(Cesium.groups < Cesium.batched, "No grouping");
             if (combined && !hills) OptiFineTest.checkTiles(mc);
             System.out.println("NT_TEST switching off");
             toggle();
-            require(!NativeTerrain.enabled, "F9 did not turn off");
+            require(!Cesium.enabled, "F9 did not turn off");
             step++;
-        } else if (step == 1 && NativeTerrain.vanilla >= 4) {
-            require(NativeTerrain.batched == 0, "Vanilla switch ignored");
+        } else if (step == 1 && Cesium.vanilla >= 4) {
+            require(Cesium.batched == 0, "Vanilla switch ignored");
             toggle();
-            require(NativeTerrain.enabled, "F9 did not turn on");
+            require(Cesium.enabled, "F9 did not turn on");
             mc.field_71474_y.field_74330_P = true;
             step++;
-        } else if (step == 2 && NativeTerrain.batched >= 4 && verified) {
+        } else if (step == 2 && Cesium.batched >= 4 && verified) {
             if (!hills) {
                 CameraTest.check(mc);
                 mc.field_71474_y.field_178881_t = false;
@@ -173,7 +173,7 @@ public final class Smoke {
             switchedAt = frames;
             step = hills ? 4 : 3;
         } else if (step == 3 && frames >= switchedAt + 6) {
-            require(!OpenGlHelper.func_176075_f() && NativeTerrain.batched == 0, "VBO off ignored");
+            require(!OpenGlHelper.func_176075_f() && Cesium.batched == 0, "VBO off ignored");
             FrameAudit.check("display-lists");
             require(RegionCache.bytes() == 0 && SectionSearch.searches == 0 && Visibility.fullCount == 0,
                     "VBO off left a stale world or GPU cache");
@@ -182,13 +182,13 @@ public final class Smoke {
             require(OpenGlHelper.func_176075_f(), "VBO switch failed");
             System.out.println("NT_TEST VBO off/on passed");
             step++;
-        } else if (step == 4 && NativeTerrain.batched >= 4) {
+        } else if (step == 4 && Cesium.batched >= 4) {
             if (FrameAudit.VULKAN && !hills && effectFrames == 0) {
                 Effects.check(mc, ++effectFrames);
                 return;
             }
             require(!FrameAudit.VULKAN || hills || shot, "F2 test skipped");
-            System.out.println("NT_TEST visible=" + NativeTerrain.batched + " groups=" + NativeTerrain.groups);
+            System.out.println("NT_TEST visible=" + Cesium.batched + " groups=" + Cesium.groups);
             mc.func_71403_a(null);
             require(RegionCache.bytes() == 0, "World unload leaked cache");
             System.out.println("NT_TEST PASS");

@@ -45,7 +45,7 @@ public final class Control {
     private static final boolean HUB = Boolean.getBoolean("terrain.hub");
     private static final boolean STUTTER = Stutter.ENABLED;
     private static final boolean SCREENSHOTS = Boolean.getBoolean("terrain.screenshots");
-    private static final boolean COMBINED = Boolean.getBoolean("nativeterrain.optifine");
+    private static final boolean COMBINED = Boolean.getBoolean("cesium.optifine");
     private static final int WIDTH = Integer.getInteger("terrain.width", 1280);
     private static final int HEIGHT = Integer.getInteger("terrain.height", 720);
     private static final int DISTANCE = Integer.getInteger("terrain.distance", 12);
@@ -88,7 +88,7 @@ public final class Control {
         System.out.println("NT_TEST renderer=" + renderer);
         String gl = renderer.toLowerCase(Locale.ROOT);
         require(gl.contains("zink") && !gl.contains("llvmpipe") && !gl.contains("lavapipe"), "No GPU");
-        require("modded".equals(client) == Loader.isModLoaded("nativeterrain"), "Unexpected mod list");
+        require("modded".equals(client) == Loader.isModLoaded("cesium"), "Unexpected mod list");
         require((COMBINED || client.startsWith("optifine-")) == (getClass().getClassLoader()
                 .getResource("optifine/OptiFineForgeTweaker.class") != null), "Unexpected OptiFine presence");
         MinecraftForge.EVENT_BUS.register(this);
@@ -264,7 +264,7 @@ public final class Control {
                 + " depthBits=" + GL11.glGetInteger(GL11.GL_DEPTH_BITS));
         if ("modded".equals(client)) {
             try {
-                Class<?> renderer = Class.forName("terrain.client.NativeTerrain");
+                Class<?> renderer = Class.forName("terrain.client.Cesium");
                 int batched = renderer.getDeclaredField("batched").getInt(null);
                 if (COMBINED && Boolean.getBoolean("terrain.expectFallback")) {
                     require(!FrameAudit.VULKAN && batched == 0 && !renderer.getDeclaredField("available").getBoolean(null),
@@ -282,7 +282,7 @@ public final class Control {
 
     private void terrainCounters() {
         try {
-            Class<?> renderer = Class.forName("terrain.client.NativeTerrain");
+            Class<?> renderer = Class.forName("terrain.client.Cesium");
             Class<?> cache = Class.forName("terrain.client.RegionCache");
             Class<?> sky = Class.forName("terrain.client.SkyBlend");
             long recycled = Class.forName("terrain.client.SectionSearch").getDeclaredField("recycled").getLong(null);
@@ -298,27 +298,27 @@ public final class Control {
             if (FrameAudit.VULKAN && !HUB && scene == 1 && COMBINED) {
                 require(renderer.getDeclaredField("batched").getInt(null) > 0, "Missing M5 terrain batches");
                 if (LOBBY) require(occupancy > 0, "Missing M5 entity notifications");
-                if (!Boolean.getBoolean("nativeterrain.noM5Walk") && !Boolean.getBoolean("nativeterrain.noSearch")
-                        && !Boolean.getBoolean("nativeterrain.noFrustum") && !Boolean.getBoolean("nativeterrain.javaWalk")) {
+                if (!Boolean.getBoolean("cesium.noM5Walk") && !Boolean.getBoolean("cesium.noSearch")
+                        && !Boolean.getBoolean("cesium.noFrustum") && !Boolean.getBoolean("cesium.javaWalk")) {
                     require(walks > 0, "Missing native M5 visibility queue");
                     if (FrameAudit.DUAL) {
                         require(verified > 0, "M5 comparison did not exercise the original queue");
-                        if (!Boolean.getBoolean("nativeterrain.verifyWalk"))
+                        if (!Boolean.getBoolean("cesium.verifyWalk"))
                             require(Class.forName("terrain.client.M5Queue").getDeclaredField("applied").getInt(null) > 0,
                                     "M5 image audit missed the native queue");
                     }
-                    if (FrameAudit.DUAL && !Boolean.getBoolean("nativeterrain.noVisibility")
-                            && !Boolean.getBoolean("nativeterrain.noBulk"))
+                    if (FrameAudit.DUAL && !Boolean.getBoolean("cesium.noVisibility")
+                            && !Boolean.getBoolean("cesium.noBulk"))
                         require(bulk > 0, "Missing M5 terrain layer handoff");
                 }
             }
-            if (FrameAudit.VULKAN && !HUB && scene == 1 && !COMBINED && !Boolean.getBoolean("nativeterrain.noSearch")
-                    && !Boolean.getBoolean("nativeterrain.noVisibility") && !Boolean.getBoolean("nativeterrain.disable")) {
-                if (!Boolean.getBoolean("nativeterrain.javaWalk") && !Boolean.getBoolean("nativeterrain.noFrustum"))
+            if (FrameAudit.VULKAN && !HUB && scene == 1 && !COMBINED && !Boolean.getBoolean("cesium.noSearch")
+                    && !Boolean.getBoolean("cesium.noVisibility") && !Boolean.getBoolean("cesium.disable")) {
+                if (!Boolean.getBoolean("cesium.javaWalk") && !Boolean.getBoolean("cesium.noFrustum"))
                     require(walks > 0 && (!FrameAudit.DUAL || verified > 0), "No native section walks");
-                if (!Boolean.getBoolean("nativeterrain.freshLists")) require(recycled > 0, "No section list reuse");
+                if (!Boolean.getBoolean("cesium.freshLists")) require(recycled > 0, "No section list reuse");
                 if (LOBBY) require(occupancy > 0, "No entity index notifications");
-                if (!Boolean.getBoolean("nativeterrain.noBulk")) require(bulk > 0, "No bulk layer draws");
+                if (!Boolean.getBoolean("cesium.noBulk")) require(bulk > 0, "No bulk layer draws");
             }
             System.out.println("NT_TEST terrain path=" + SCENES[scene] + " phase=" + frame
                     + " sky=" + sky.getDeclaredField("hits").getInt(null) + "/"
@@ -422,7 +422,7 @@ public final class Control {
         System.out.printf(Locale.ROOT,
                 "NT_TEST median_us %s path=%s world=%.2f overlay=%.2f between=%.2f client_cpu=%.2f%n",
                 client, SCENES[scene], median(world), median(hud), median(other), median(clientCpu));
-        if ("modded".equals(client) && Boolean.getBoolean("nativeterrain.timings")) {
+        if ("modded".equals(client) && Boolean.getBoolean("cesium.timings")) {
             try {
                 Object info = Class.forName("terrain.vulkan.Vulkan").getMethod("timings").invoke(null);
                 System.out.println("NT_TEST GPU path=" + SCENES[scene] + " " + info);

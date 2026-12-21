@@ -16,7 +16,7 @@ import org.objectweb.asm.tree.analysis.Analyzer;
 import org.objectweb.asm.tree.analysis.BasicVerifier;
 
 /**
- * Bytecode tests for Wave 3A hooks:
+ * Bytecode tests for entity layer hooks:
  * - LayerArmorBase -> Armor.renderLayer (placed before Vulkan.beginArmorLayer)
  * - LayerHeldItem -> ItemMeshes.renderHeldItem
  * - RendererLivingEntity -> Players$Brightness + Players.renderLayers
@@ -25,11 +25,11 @@ import org.objectweb.asm.tree.analysis.BasicVerifier;
  * - DirectCalls -> OptiFine M5 RenderItem ForgeItem_getModel (with getter unboxing)
  *   and ForgeHooksClient_handleCameraTransforms (local + TransformType enum constant)
  */
-public final class Wave3AHookTest implements Opcodes {
+public final class EntityLayerHookTest implements Opcodes {
     private static final TerrainTransformer TRANSFORMER = new TerrainTransformer();
 
     private static byte[] readClass(String internalName) throws Exception {
-        try (InputStream in = Wave3AHookTest.class.getResourceAsStream("/" + internalName + ".class")) {
+        try (InputStream in = EntityLayerHookTest.class.getResourceAsStream("/" + internalName + ".class")) {
             if (in == null) throw new AssertionError("Missing class resource " + internalName);
             ClassReader r = new ClassReader(in);
             ClassWriter w = new ClassWriter(0);
@@ -240,8 +240,8 @@ public final class Wave3AHookTest implements Opcodes {
     public static void run() throws Exception {
         testRealGameClasses();
         testOptiFineRenderItemDirectCalls();
-        System.out.println("PASS Wave 3A bytecode tests (armor/held/layers/below-name/BlockPos/RenderItem direct calls)");
+        System.out.println("PASS entity layer bytecode tests (armor/held/layers/below-name/BlockPos/RenderItem direct calls)");
     }
 
-    private Wave3AHookTest() {}
+    private EntityLayerHookTest() {}
 }

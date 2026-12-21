@@ -42,10 +42,10 @@ import net.minecraftforge.client.ForgeHooksClient;
  * texture names, and each stack has four places to live instead of one.
  */
 public final class Armor {
-    private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noArmorCache");
-    private static final boolean FAST_LAYER = !Boolean.getBoolean("nativeterrain.noArmorFast");
+    private static final boolean DISABLED = Boolean.getBoolean("cesium.noArmorCache");
+    private static final boolean FAST_LAYER = !Boolean.getBoolean("cesium.noArmorFast");
     // The earlier one-entry-per-slot table, kept for comparison runs.
-    private static final boolean DIRECT_MAPPED = Boolean.getBoolean("nativeterrain.directArmorCache");
+    private static final boolean DIRECT_MAPPED = Boolean.getBoolean("cesium.directArmorCache");
     private static final int WAYS = DIRECT_MAPPED ? 1 : 4;
     private static final Entry[] CACHE = new Entry[8192];
     private static final Textures[] TEXTURES = new Textures[256];
@@ -797,7 +797,7 @@ public final class Armor {
 
     static void report() {
         if (resourceHits + resourceMisses + colorHits + colorMisses + angleSkips + emptySkips + fastLayers != 0)
-            System.out.println("[Native Terrain] armor cache hits=" + resourceHits + " misses=" + resourceMisses
+            System.out.println("[Cesium] armor cache hits=" + resourceHits + " misses=" + resourceMisses
                     + " dyeHits=" + colorHits + " dyeMisses=" + colorMisses + " angleSkips=" + angleSkips
                     + " fastLayers=" + fastLayers + " fastSlots=" + fastSlots + " emptySkips=" + emptySkips
                     + (angleAudit + fastAudited != 0 ? " audited=" + angleAudit + "/" + fastAudited : ""));

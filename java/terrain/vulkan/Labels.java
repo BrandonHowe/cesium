@@ -20,9 +20,9 @@ public final class Labels {
     private static final int NEGATIVE_LIMIT = 512;
     static final int FIRST = -1048576, ATLASES = 16, STRIDE = ATLASES * 2;
     private static final int MAX_TRACKED_TEXTURES = 128;
-    private static final boolean DISABLED = Boolean.getBoolean("nativeterrain.noLabels");
-    private static final boolean TRACE = Boolean.getBoolean("nativeterrain.traceLabels");
-    private static final boolean COMBINE = !Boolean.getBoolean("nativeterrain.separateLabels");
+    private static final boolean DISABLED = Boolean.getBoolean("cesium.noLabels");
+    private static final boolean TRACE = Boolean.getBoolean("cesium.traceLabels");
+    private static final boolean COMBINE = !Boolean.getBoolean("cesium.separateLabels");
     private static final boolean[] FORMAT_OK = new boolean[128];
     static final Label UNCACHEABLE = new Label();
 
@@ -363,7 +363,7 @@ public final class Labels {
     static void clear() {
         if (nextSlot > 0 && Vulkan.active()) Vulkan.releaseLabels(FIRST, nextSlot * STRIDE);
         if (TRACE && (hits > 0 || combined > 0))
-            System.out.println("[TerrainVK] label meshes=" + misses + " reused=" + hits + " combined=" + combined);
+            System.out.println("[CesiumVK] label meshes=" + misses + " reused=" + hits + " combined=" + combined);
         for (Label label : cache.values()) {
             if (label != UNCACHEABLE) label.valid = false;
         }

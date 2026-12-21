@@ -39,7 +39,7 @@ public final class TerrainBuffer extends VertexBuffer {
         table.store(slot, currentPage(), first, quads, visible, initialMask, directions);
     }
 
-    private static final boolean PLANES = !Boolean.getBoolean("nativeterrain.coarseFaces");
+    private static final boolean PLANES = !Boolean.getBoolean("cesium.coarseFaces");
     private int initialMask;
 
     int[] directions(int mask) {
@@ -52,7 +52,7 @@ public final class TerrainBuffer extends VertexBuffer {
         super(format);
         this.format = format;
         this.owner = owner;
-        NativeTerrain.buffersInstalled = true;
+        Cesium.buffersInstalled = true;
     }
 
     @Override public void func_181722_a(ByteBuffer data) { // bufferData
@@ -65,7 +65,7 @@ public final class TerrainBuffer extends VertexBuffer {
                 && format.func_181720_d(2) == 16 && format.func_181720_d(3) == 24;
         if (!blockFormat) return;
         boolean stored = false;
-        if (NativeTerrain.available && Geometry.supported(data) && (!ordered || NativeTerrain.ordered)) {
+        if (Cesium.available && Geometry.supported(data) && (!ordered || Cesium.ordered)) {
             stored = RegionCache.upload(this, owner.func_178568_j(), data, ordered,
                     owner.func_178565_b(EnumWorldBlockLayer.SOLID.ordinal()) == this);
         }
@@ -112,17 +112,17 @@ public final class TerrainBuffer extends VertexBuffer {
                     int offset = page.count * 2;
                     int end = trim ? Geometry.selectPlanes(directions, first, x, y, z, guard, page.ranges, offset)
                             : Geometry.select(directions, first, mask, page.ranges, offset);
-                    NativeTerrain.meshQuads += quads;
-                    NativeTerrain.skippedQuads += quads;
-                    for (int i = offset + 1; i < end; i += 2) NativeTerrain.skippedQuads -= page.ranges[i];
+                    Cesium.meshQuads += quads;
+                    Cesium.skippedQuads += quads;
+                    for (int i = offset + 1; i < end; i += 2) Cesium.skippedQuads -= page.ranges[i];
                     if (end != offset && page.count == 0) batches.add(page);
                     page.count = end / 2;
                     return true;
                 }
             } else if ((mask & required) == required) draw = visible;
         }
-        NativeTerrain.meshQuads += quads;
-        NativeTerrain.skippedQuads += quads - draw;
+        Cesium.meshQuads += quads;
+        Cesium.skippedQuads += quads - draw;
         if (draw == 0) return true;
         if (page.count == 0) batches.add(page);
         int i = 2 * page.count++;

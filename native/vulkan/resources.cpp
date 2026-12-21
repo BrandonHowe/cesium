@@ -41,7 +41,7 @@ void Renderer::initMeshPool() {
         meshPool.freeBlocks.emplace(0u, meshPool.capacity);
     } catch (const DeviceMemoryError &) {
         meshPool.growthFailed = true;
-        std::fprintf(stderr, "[TerrainVK] initial MeshPool allocation failed\n");
+        std::fprintf(stderr, "[CesiumVK] initial MeshPool allocation failed\n");
     }
 }
 
@@ -93,7 +93,7 @@ MeshSlice Renderer::allocMeshSlice(uint32_t vertexCount) {
                 false);
     } catch (const DeviceMemoryError &) {
         meshPool.growthFailed = true;
-        std::fprintf(stderr, "[TerrainVK] MeshPool growth failed at %u vertices\n", newCap);
+        std::fprintf(stderr, "[CesiumVK] MeshPool growth failed at %u vertices\n", newCap);
         return {};
     }
 
@@ -483,7 +483,7 @@ bool Renderer::placePage(int id, uint32_t capacity, uint64_t budget) {
                 } catch (const DeviceMemoryError &) {
                     // Existing slabs stay valid; hole reuse continues and freeing any
                     // slab clears growthFailed inside terrainSlabs.
-                    std::fprintf(stderr, "[TerrainVK] terrain slab allocation failed (%u MiB), keeping existing slabs\n",
+                    std::fprintf(stderr, "[CesiumVK] terrain slab allocation failed (%u MiB), keeping existing slabs\n",
                                  slabBytes >> 20);
                     return false;
                 }
@@ -587,7 +587,7 @@ bool Renderer::uploadFallback(int id, const void *src, int bytes) {
                     out = buffer(slabBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, true);
                     return true;
                 } catch (const DeviceMemoryError &) {
-                    std::fprintf(stderr, "[TerrainVK] fallback slab allocation failed (%u MiB)\n",
+                    std::fprintf(stderr, "[CesiumVK] fallback slab allocation failed (%u MiB)\n",
                                  slabBytes >> 20);
                     return false;
                 }

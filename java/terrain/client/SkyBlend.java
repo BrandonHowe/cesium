@@ -30,7 +30,7 @@ public final class SkyBlend {
 
     public static float temperature(BiomeGenBase biome, BlockPos pos) {
         int y = pos.func_177956_o();
-        if (y <= 64 || !NativeTerrain.enabled) return biome.func_180626_a(pos);
+        if (y <= 64 || !Cesium.enabled) return biome.func_180626_a(pos);
         int x = pos.func_177958_n(), z = pos.func_177952_p();
         int i = (x & 63) * 64 + (z & 63);
         long key = ((long) x << 32) | (z & 0xffffffffL);
@@ -44,7 +44,7 @@ public final class SkyBlend {
         } else if (NativeWalk.VERIFY) {
             if (Float.floatToRawIntBits(cache.value[i]) != Float.floatToRawIntBits(biome.func_180626_a(pos)))
                 throw new AssertionError("Sky temperature changed at " + pos);
-            if (++cache.verified == 16384) System.out.println("[Native Terrain] sky temperatures verified");
+            if (++cache.verified == 16384) System.out.println("[Cesium] sky temperatures verified");
         }
         return cache.value[i];
     }
@@ -53,7 +53,7 @@ public final class SkyBlend {
 
     // Forge has compared X and Z before this hook. Temperature varies with Y.
     public static boolean valid(boolean initialized, World source, BlockPos pos) {
-        if (!initialized || world != source || !NativeTerrain.enabled
+        if (!initialized || world != source || !Cesium.enabled
                 || y != pos.func_177956_o() || tick != source.func_82737_E()) return false;
         GameSettings settings = Minecraft.func_71410_x().field_71474_y;
         if (settings.field_151451_c != distance || settings.field_74347_j != fancy) return false;

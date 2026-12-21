@@ -28,7 +28,7 @@ import terrain.vulkan.Vulkan;
 final class OptiFineTest {
     // Use a private copy of the model. Do not change the shared reset counter.
     static void model() {
-        if (!Vulkan.audit() || Boolean.getBoolean("nativeterrain.noPoses")) return;
+        if (!Vulkan.audit() || Boolean.getBoolean("cesium.noPoses")) return;
         ModelRenderer head = new ModelBiped().field_78116_c;
         try {
             Field stamp = ModelRenderer.class.getDeclaredField("countResetDisplayList");

@@ -209,7 +209,7 @@ final class Lobby {
             Field hits = cache.getDeclaredField("hits"), bypasses = cache.getDeclaredField("bypasses");
             hits.setAccessible(true);
             bypasses.setAccessible(true);
-            boolean enabled = !Boolean.getBoolean("nativeterrain.noNameCache");
+            boolean enabled = !Boolean.getBoolean("cesium.noNameCache");
             if (enabled && hits.getLong(null) == 0) throw new AssertionError("No cached player names in game");
             long before = hits.getLong(null), skipped = bypasses.getLong(null);
             String name = player.func_70005_c_();
@@ -257,7 +257,7 @@ final class Lobby {
                     if (translated) w.func_178969_c(100.25, -1.0, 0.625);
                     w.func_181668_a(7, layout);
                 }
-                if (!Boolean.getBoolean("nativeterrain.noVertices")
+                if (!Boolean.getBoolean("cesium.noVertices")
                         && (boolean) fast.getClass().getMethod("terrain$plain").invoke(fast) == translated)
                     throw new AssertionError("Vertex translation guard");
                 for (int i = 0; i < 256; ++i) {

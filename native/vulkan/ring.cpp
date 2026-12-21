@@ -539,7 +539,7 @@ void Renderer::ringDrawMesh(const Mesh &mesh, bool hasPose, float x, float y, fl
         }
     }
 
-    // Batch-opening path: offload pose math + WC SSBO write on TerrainVK-Rec too!
+    // Batch-opening path: offload pose math + WC SSBO write on CesiumVK-Rec too!
     if (entityReady && !program && !skyPass() && mesh.slice.valid()
             && mesh.mode == GL_QUADS && vCount >= 4 && vCount <= 65536
             && asyncPose && recorder.threaded()) {

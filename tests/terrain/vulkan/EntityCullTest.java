@@ -473,7 +473,7 @@ public final class EntityCullTest implements Opcodes {
         return w;
     }
 
-    private static void testWave6CFastPaths() throws Exception {
+    private static void testSectionChunkFastPaths() throws Exception {
         ClippingHelper helper = new ClippingHelper();
         helper.field_78554_d[0] = 0.01f;
         helper.field_78554_d[5] = 0.01f;
@@ -588,9 +588,9 @@ public final class EntityCullTest implements Opcodes {
     public static void run() throws Exception {
         testBytecodeHooks();
         testEntityAndTileCulling();
-        testWave6CFastPaths();
-        Wave7ATest.run();
-        System.out.println("PASS EntityCullTest (Forge+M5 hooks, nameplate protection, entity/tile bulk culling, Wave 6C fast paths)");
+        testSectionChunkFastPaths();
+        ChunkCacheEventsTest.run();
+        System.out.println("PASS EntityCullTest (Forge+M5 hooks, nameplate protection, entity/tile bulk culling, section chunk fast paths)");
     }
 
     public static void main(String[] args) throws Exception {

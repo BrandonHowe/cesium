@@ -69,7 +69,7 @@ final class Sprites {
 
     static void clear() {
         if (Vulkan.TRACE_CACHES && reports != 0)
-            System.out.println("[Native Terrain] animated sprite reports=" + reports);
+            System.out.println("[Cesium] animated sprite reports=" + reports);
         reports = 0;
     }
 

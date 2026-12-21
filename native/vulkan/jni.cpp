@@ -41,6 +41,8 @@ struct StringView {
 }
 
 #define JAVA(name) Java_terrain_vulkan_Vulkan_##name
+// Windows declares jint as long, also 32 bits. JNI copies arrays bytewise.
+static_assert(sizeof(jint) == sizeof(int32_t), "32-bit jint");
 
 JNIEXPORT jstring JNICALL JAVA(open)(JNIEnv *env, jclass, jlong display, jlong window, jboolean vsync,
                                    jboolean threaded, jboolean timing, jboolean swap, jboolean compact,
@@ -49,7 +51,7 @@ JNIEXPORT jstring JNICALL JAVA(open)(JNIEnv *env, jclass, jlong display, jlong w
     call(env, [&] {
         require(!instance, "Vulkan already initialized");
         auto renderer = std::make_unique<Renderer>();
-        auto name = renderer->init(reinterpret_cast<Display *>(display), Window(window), vsync, swap, compact, hostMulti, materials, cull);
+        auto name = renderer->init(uint64_t(display), uint64_t(window), vsync, swap, compact, hostMulti, materials, cull);
         if (timing) renderer->enableTiming();
         if (tune) renderer->tuneStreams();
         if (threaded) renderer->startRecorder(submit);
@@ -81,7 +83,7 @@ JNIEXPORT void JNICALL JAVA(submitRing)(JNIEnv *env, jclass, jint bytes) {
     });
 }
 JNIEXPORT void JNICALL JAVA(reconfigure)(JNIEnv *env, jclass, jlong display, jlong window, jboolean vsync) {
-    call(env, [&] { gpu().reconfigure(reinterpret_cast<Display *>(display), Window(window), vsync); });
+    call(env, [&] { gpu().reconfigure(uint64_t(display), uint64_t(window), vsync); });
 }
 JNIEXPORT void JNICALL JAVA(close)(JNIEnv *env, jclass) {
     call(env, [] { gpu(); instance.reset(); });
@@ -123,8 +125,8 @@ JNIEXPORT void JNICALL JAVA(compile)(JNIEnv *env, jclass, jint id, jstring verte
         require(uniforms && samplers && env->GetArrayLength(uniforms) == 26 && env->GetArrayLength(samplers) == 2,
                 "Invalid program interface");
         GLint u[26], s[2];
-        env->GetIntArrayRegion(uniforms, 0, 26, u);
-        env->GetIntArrayRegion(samplers, 0, 2, s);
+        env->GetIntArrayRegion(uniforms, 0, 26, reinterpret_cast<jint *>(u));
+        env->GetIntArrayRegion(samplers, 0, 2, reinterpret_cast<jint *>(s));
         StringView v(env, vertex), f(env, fragment);
         gpu().compile(id, v.value, f.value, u, s);
     });
@@ -292,8 +294,8 @@ JNIEXPORT void JNICALL JAVA(drawPage)(JNIEnv *env, jclass, jint id, jintArray da
         require(data && count > 0 && count <= 1024 && env->GetArrayLength(data) >= count * 2,
                 "Invalid Vulkan draw commands");
         gpu().changes(mask);
-        std::array<jint, 2048> ranges;
-        env->GetIntArrayRegion(data, 0, count * 2, ranges.data());
+        std::array<int32_t, 2048> ranges;
+        env->GetIntArrayRegion(data, 0, count * 2, reinterpret_cast<jint *>(ranges.data()));
         if (!env->ExceptionCheck()) gpu().terrain(id, ranges.data(), count);
     });
 }

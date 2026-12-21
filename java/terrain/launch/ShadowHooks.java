@@ -20,8 +20,8 @@ import org.objectweb.asm.tree.MethodNode;
  * shadow is refreshed afterwards where that is needed.
  */
 public final class ShadowHooks implements Opcodes {
-    static final boolean ENABLED = Boolean.getBoolean("nativeterrain.vulkan")
-            && !Boolean.getBoolean("nativeterrain.noShadowState");
+    static final boolean ENABLED = Boolean.getBoolean("cesium.vulkan")
+            && !Boolean.getBoolean("cesium.noShadowState");
     private static final String SHADOW = "terrain/vulkan/Shadow", MATRICES = "terrain/vulkan/Matrices";
     private static final String VULKAN = "terrain/vulkan/Vulkan";
     private static final String GL = "org/lwjgl/opengl/", GLU = "org/lwjgl/util/glu/";
@@ -57,7 +57,7 @@ public final class ShadowHooks implements Opcodes {
                 "glGetInteger(ILjava/nio/IntBuffer;)V", "glGetInteger(I)I", "glNewList(II)V", "glEndList()V",
                 "glCallList(I)V"})
             MIRROR.put(call, SHADOW);
-        if (!Boolean.getBoolean("nativeterrain.noShadowTexGen")) {
+        if (!Boolean.getBoolean("cesium.noShadowTexGen")) {
             MIRROR.put("glTexGeni(III)V", SHADOW);
             MIRROR.put("glTexGen(IILjava/nio/FloatBuffer;)V", SHADOW);
         }
@@ -185,7 +185,7 @@ public final class ShadowHooks implements Opcodes {
             return out.toByteArray();
         } catch (RuntimeException e) {
             // A class this cannot parse keeps working on OpenGL alone.
-            System.err.println("[Native Terrain] shadow state skipped " + name + " " + e);
+            System.err.println("[Cesium] shadow state skipped " + name + " " + e);
             return bytes;
         }
     }

@@ -20,13 +20,13 @@ import org.objectweb.asm.tree.TypeInsnNode;
 import org.objectweb.asm.tree.VarInsnNode;
 
 /**
- * Bytecode hooks for Wave 6A + Wave 8B:
- * - World.func_72903_x + WorldClient.func_147456_g active-chunk cache & resumable iterator (-Dnativeterrain.noActiveChunkCache=true)
- * - World.func_72945_a zero-alloc entity collision scan (-Dnativeterrain.noFastCollision=true)
- * - EffectRenderer.func_178925_a O(N) in-place particle compaction (-Dnativeterrain.noFastParticleTick=true)
- * - FontRenderer.func_78255_a zero-alloc § format code lookup (-Dnativeterrain.noFontAllocFix=true)
- * - WorldRenderer.func_181674_a zero-box stable primitive sort (-Dnativeterrain.noFastQuadSort=true)
- * - EntityArmorStand.func_70071_h_ stationary client stand fast-path (-Dnativeterrain.noStandTickFast=true)
+ * Bytecode hooks for tick, particle, chat, font and quad-sort optimizations:
+ * - World.func_72903_x + WorldClient.func_147456_g active-chunk cache & resumable iterator (-Dcesium.noActiveChunkCache=true)
+ * - World.func_72945_a zero-alloc entity collision scan (-Dcesium.noFastCollision=true)
+ * - EffectRenderer.func_178925_a O(N) in-place particle compaction (-Dcesium.noFastParticleTick=true)
+ * - FontRenderer.func_78255_a zero-alloc § format code lookup (-Dcesium.noFontAllocFix=true)
+ * - WorldRenderer.func_181674_a zero-box stable primitive sort (-Dcesium.noFastQuadSort=true)
+ * - EntityArmorStand.func_70071_h_ stationary client stand fast-path (-Dcesium.noStandTickFast=true)
  */
 final class TickHooks implements Opcodes {
     private static final String OPT = "terrain/client/TickOpt";
@@ -54,65 +54,65 @@ final class TickHooks implements Opcodes {
 
     static boolean targets(String mappedName) {
         if ("net.minecraft.world.World".equals(mappedName))
-            return !Boolean.getBoolean("nativeterrain.noActiveChunkCache")
-                    || !Boolean.getBoolean("nativeterrain.noFastCollision");
+            return !Boolean.getBoolean("cesium.noActiveChunkCache")
+                    || !Boolean.getBoolean("cesium.noFastCollision");
         if ("net.minecraft.client.multiplayer.WorldClient".equals(mappedName))
-            return !Boolean.getBoolean("nativeterrain.noActiveChunkCache");
+            return !Boolean.getBoolean("cesium.noActiveChunkCache");
         if ("net.minecraft.client.particle.EffectRenderer".equals(mappedName))
-            return !Boolean.getBoolean("nativeterrain.noFastParticleTick");
+            return !Boolean.getBoolean("cesium.noFastParticleTick");
         if ("net.minecraft.client.particle.EntityFX".equals(mappedName))
-            return !Boolean.getBoolean("nativeterrain.noFastParticleLight");
+            return !Boolean.getBoolean("cesium.noFastParticleLight");
         if ("net.minecraft.client.gui.GuiNewChat".equals(mappedName))
-            return !Boolean.getBoolean("nativeterrain.noChatTextCache");
+            return !Boolean.getBoolean("cesium.noChatTextCache");
         if ("net.minecraft.client.gui.GuiIngame".equals(mappedName))
-            return !Boolean.getBoolean("nativeterrain.noFastScoreboard");
+            return !Boolean.getBoolean("cesium.noFastScoreboard");
         if ("net.minecraft.entity.boss.BossStatus".equals(mappedName))
-            return !Boolean.getBoolean("nativeterrain.noBossNameCache");
+            return !Boolean.getBoolean("cesium.noBossNameCache");
         if ("net.minecraft.client.gui.FontRenderer".equals(mappedName))
-            return !Boolean.getBoolean("nativeterrain.noFontAllocFix");
+            return !Boolean.getBoolean("cesium.noFontAllocFix");
         if ("net.minecraft.client.renderer.WorldRenderer".equals(mappedName))
-            return !Boolean.getBoolean("nativeterrain.noFastQuadSort");
+            return !Boolean.getBoolean("cesium.noFastQuadSort");
         if ("net.minecraft.entity.item.EntityArmorStand".equals(mappedName))
-            return !Boolean.getBoolean("nativeterrain.noStandTickFast");
+            return !Boolean.getBoolean("cesium.noStandTickFast");
         return false;
     }
 
     static boolean patch(ClassNode type) {
         if (WORLD.equals(type.name)) {
             boolean changed = false;
-            if (!Boolean.getBoolean("nativeterrain.noActiveChunkCache")) changed |= patchWorldActiveChunks(type);
-            if (!Boolean.getBoolean("nativeterrain.noFastCollision")) changed |= patchWorldCollisions(type);
+            if (!Boolean.getBoolean("cesium.noActiveChunkCache")) changed |= patchWorldActiveChunks(type);
+            if (!Boolean.getBoolean("cesium.noFastCollision")) changed |= patchWorldCollisions(type);
             return changed;
         }
         if (WORLD_CLIENT.equals(type.name)) {
-            if (Boolean.getBoolean("nativeterrain.noActiveChunkCache")) return false;
+            if (Boolean.getBoolean("cesium.noActiveChunkCache")) return false;
             boolean changed = patchWorldClientRetain(type);
             changed |= patchWorldClientIterator(type);
             return changed;
         }
         if (EFFECT_RENDERER.equals(type.name)) {
-            return !Boolean.getBoolean("nativeterrain.noFastParticleTick") && patchEffectRendererLayer(type);
+            return !Boolean.getBoolean("cesium.noFastParticleTick") && patchEffectRendererLayer(type);
         }
         if (ENTITY_FX.equals(type.name)) {
-            return !Boolean.getBoolean("nativeterrain.noFastParticleLight") && patchParticleLight(type);
+            return !Boolean.getBoolean("cesium.noFastParticleLight") && patchParticleLight(type);
         }
         if (GUI_NEW_CHAT.equals(type.name)) {
-            return !Boolean.getBoolean("nativeterrain.noChatTextCache") && patchGuiNewChat(type);
+            return !Boolean.getBoolean("cesium.noChatTextCache") && patchGuiNewChat(type);
         }
         if (GUI_INGAME.equals(type.name)) {
-            return !Boolean.getBoolean("nativeterrain.noFastScoreboard") && patchGuiIngameScoreboard(type);
+            return !Boolean.getBoolean("cesium.noFastScoreboard") && patchGuiIngameScoreboard(type);
         }
         if (BOSS_STATUS.equals(type.name)) {
-            return !Boolean.getBoolean("nativeterrain.noBossNameCache") && patchBossStatus(type);
+            return !Boolean.getBoolean("cesium.noBossNameCache") && patchBossStatus(type);
         }
         if (FONT.equals(type.name)) {
-            return !Boolean.getBoolean("nativeterrain.noFontAllocFix") && patchFontFormatLookup(type);
+            return !Boolean.getBoolean("cesium.noFontAllocFix") && patchFontFormatLookup(type);
         }
         if (WORLD_RENDERER.equals(type.name)) {
-            return !Boolean.getBoolean("nativeterrain.noFastQuadSort") && patchWorldRendererSort(type);
+            return !Boolean.getBoolean("cesium.noFastQuadSort") && patchWorldRendererSort(type);
         }
         if (ARMOR_STAND.equals(type.name)) {
-            return !Boolean.getBoolean("nativeterrain.noStandTickFast") && patchArmorStandTick(type);
+            return !Boolean.getBoolean("cesium.noStandTickFast") && patchArmorStandTick(type);
         }
         return false;
     }

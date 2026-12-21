@@ -45,7 +45,7 @@ import terrain.client.SectionEntry;
 import terrain.launch.TerrainTransformer;
 
 /**
- * Unit tests for Wave 7A:
+ * Unit tests for chunk caches and direct Forge events:
  * 1. EntityCull pass-local 64x64 column cache checked before nt$chunk() and
  *    EmptyChunk short-circuit (zero duplicate World.func_175726_f calls,
  *    interleaved BFS columns, and negative chunk coordinates).
@@ -55,7 +55,7 @@ import terrain.launch.TerrainTransformer;
  * 3. TileHooks chunkEpoch hooks on WorldClient.doPreChunk and
  *    ChunkProviderClient.loadChunk/unloadChunk (with idempotency).
  */
-public final class Wave7ATest implements Opcodes {
+public final class ChunkCacheEventsTest implements Opcodes {
     private static void require(boolean cond, String msg) {
         if (!cond) throw new AssertionError(msg);
     }
@@ -288,7 +288,7 @@ public final class Wave7ATest implements Opcodes {
         MethodHandles.Lookup lookup = MethodHandles.lookup();
         MethodHandle resolver = lookup.findStatic(FakeReflectorCtor.class, "resolve",
                 MethodType.methodType(Constructor.class, Object.class));
-        MethodHandle fallback = lookup.findStatic(Wave7ATest.class, "recordFallback",
+        MethodHandle fallback = lookup.findStatic(ChunkCacheEventsTest.class, "recordFallback",
                 MethodType.methodType(boolean.class, Object.class, Object[].class));
 
         FakeReflectorCtor preCtor = new FakeReflectorCtor(livingCtor(RenderLivingEvent.Pre.class));
@@ -403,7 +403,7 @@ public final class Wave7ATest implements Opcodes {
     }
 
     private static byte[] readClass(String internalName) throws Exception {
-        try (InputStream in = Wave7ATest.class.getResourceAsStream("/" + internalName + ".class")) {
+        try (InputStream in = ChunkCacheEventsTest.class.getResourceAsStream("/" + internalName + ".class")) {
             if (in == null) throw new AssertionError("Missing class resource " + internalName);
             ClassReader r = new ClassReader(in);
             ClassWriter w = new ClassWriter(0);
@@ -505,8 +505,8 @@ public final class Wave7ATest implements Opcodes {
         testForgeCallsDirectEvents();
         testPlayerSpecialsPostBridge();
         testChunkEpochHooks();
-        System.out.println("PASS Wave 7A tests (EntityCull 64x64 cache & EmptyChunk short-circuit, ForgeCalls direct events, player-only Specials.Post bridge, chunkEpoch hooks)");
+        System.out.println("PASS chunk cache and event tests (EntityCull 64x64 cache & EmptyChunk short-circuit, ForgeCalls direct events, player-only Specials.Post bridge, chunkEpoch hooks)");
     }
 
-    private Wave7ATest() {}
+    private ChunkCacheEventsTest() {}
 }

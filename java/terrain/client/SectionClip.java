@@ -18,7 +18,7 @@ import net.minecraft.util.AxisAlignedBB;
 final class SectionClip {
     private static final Field helper = field("field_78552_a");
     private static final Field eyeX = field("field_78550_b"), eyeY = field("field_78551_c"), eyeZ = field("field_78549_d");
-    private static final boolean disabled = Boolean.getBoolean("nativeterrain.noFrustum");
+    private static final boolean disabled = Boolean.getBoolean("cesium.noFrustum");
     private final double[] xs, ys = new double[16 * 6], zs;
     private final int width;
     private final double[] offsets = new double[6];

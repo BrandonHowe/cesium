@@ -2,8 +2,13 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <dlfcn.h>
 #include <emmintrin.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 namespace {
 constexpr int maxQuads = 16384;
@@ -15,7 +20,9 @@ constexpr unsigned unsignedShort = 0x1403;
 
 using MultiDraw = void (*)(unsigned, const int*, unsigned, const void* const*, int, const int*);
 MultiDraw multiDraw = nullptr;
+#ifndef _WIN32
 void* glLibrary = nullptr;
+#endif
 
 void invalid(JNIEnv* env, const char* message) {
     jclass type = env->FindClass("java/lang/IllegalArgumentException");
@@ -149,8 +156,15 @@ JNIEXPORT jlong JNICALL Java_terrain_client_NativeBridge_partition(
 // LWJGL 2 has no glMultiDrawElementsBaseVertex binding. Resolve the system GL dispatch
 // entry once, and only call it from the thread with the active client context.
 JNIEXPORT jboolean JNICALL Java_terrain_client_NativeBridge_initMultiDraw(JNIEnv*, jclass) {
+#ifdef _WIN32
+    // A WGL entry point belongs to the current context, which the game never replaces.
+    auto entry = reinterpret_cast<intptr_t>(wglGetProcAddress("glMultiDrawElementsBaseVertex"));
+    // Some drivers return small integers instead of null for a missing function.
+    if (entry > 3 && entry != -1) multiDraw = reinterpret_cast<MultiDraw>(entry);
+#else
     if (!glLibrary) glLibrary = dlopen("libGL.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (glLibrary) multiDraw = reinterpret_cast<MultiDraw>(dlsym(glLibrary, "glMultiDrawElementsBaseVertex"));
+#endif
     return multiDraw != nullptr;
 }
 

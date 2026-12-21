@@ -1,7 +1,9 @@
 #pragma once
+#ifndef _WIN32
 #define VK_USE_PLATFORM_XLIB_KHR
 #define GL_GLEXT_PROTOTYPES
-#include <vulkan/vulkan.h>
+#endif
+#include "vk.hpp"
 #include "recorder.hpp"
 #include "ring.hpp"
 #include "packing.hpp"
@@ -11,6 +13,7 @@
 #include "stream.hpp"
 #include <GL/gl.h>
 #include <GL/glext.h>
+#include "platform.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -770,7 +773,7 @@ class Renderer {
     Image image(uint32_t width, uint32_t height, uint32_t levels, VkFormat format, VkImageUsageFlags usage);
     void destroy(Buffer b);
     void destroy(Image img);
-    void createSurface(Display *display, Window window);
+    void createSurface(uint64_t display, uint64_t window);
     void rebuild();
     void dropSwapchain();
     VkImage pendingImage{};
@@ -820,8 +823,8 @@ public:
     Renderer(const Renderer &) = delete;
     Renderer &operator=(const Renderer &) = delete;
     ~Renderer() { cleanup(); }
-    std::string init(Display *display, Window window, bool synchronized, bool swap, bool compact, bool hostMulti, bool materials, bool cull);
-    void reconfigure(Display *display, Window window, bool synchronized);
+    std::string init(uint64_t display, uint64_t window, bool synchronized, bool swap, bool compact, bool hostMulti, bool materials, bool cull);
+    void reconfigure(uint64_t display, uint64_t window, bool synchronized);
     void changes(int mask, int texture = 0, int flags = 0) {
         modelTexture = texture;
         modelFlags = flags;

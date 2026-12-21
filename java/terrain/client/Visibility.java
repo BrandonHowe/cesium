@@ -28,7 +28,7 @@ public final class Visibility {
     private static NativeWalk order;
     private static int stamp, size;
     private static volatile boolean chunksDirty = true;
-    static boolean enabled = !Boolean.getBoolean("nativeterrain.noVisibility");
+    static boolean enabled = !Boolean.getBoolean("cesium.noVisibility");
     static int fullCount, entityCount, tileCount;
 
     static {
@@ -75,7 +75,7 @@ public final class Visibility {
     }
 
     private static boolean usable(List<?> source) {
-        return enabled && NativeTerrain.active() && !source.isEmpty()
+        return enabled && Cesium.active() && !source.isEmpty()
                 && source.get(0) instanceof SectionInfo;
     }
 
@@ -119,7 +119,7 @@ public final class Visibility {
         return walk != null && order == walk && stamp == generation.get();
     }
 
-    private static final boolean REFRESH = !Boolean.getBoolean("nativeterrain.noRefresh");
+    private static final boolean REFRESH = !Boolean.getBoolean("cesium.noRefresh");
     private static boolean verifiedRefresh;
 
     private static boolean update(List<?> source) {
@@ -144,7 +144,7 @@ public final class Visibility {
             useOrder(prior);
             if (NativeWalk.VERIFY && !verifiedRefresh) {
                 verifiedRefresh = true;
-                System.out.println("[Native Terrain] material list refresh verified");
+                System.out.println("[Cesium] material list refresh verified");
             }
         }
         return true;
@@ -154,7 +154,7 @@ public final class Visibility {
     // that exact list for get(i) even if another chunk finishes in the meantime.
     public static List<?> select(List<?> source, EnumWorldBlockLayer layer) {
         currentSource = source;
-        boolean supported = usable(source) || (enabled && NativeTerrain.active() && !source.isEmpty()
+        boolean supported = usable(source) || (enabled && Cesium.active() && !source.isEmpty()
                 && source.get(0) instanceof M5Queue.Info && M5Queue.order(source) != null);
         currentLayer = supported && update(source) ? material(layer.ordinal()) : source;
         return currentLayer;

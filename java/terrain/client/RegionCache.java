@@ -15,9 +15,9 @@ import terrain.vulkan.Vulkan;
 final class RegionCache {
     private static final long MIB = 1L << 20;
     static final int MAX_MIB = 4096;
-    private static final Integer OVERRIDE = Integer.getInteger("nativeterrain.cacheMiB");
-    private static final int DEFAULT_MIB = Boolean.getBoolean("nativeterrain.vulkan") ? 384 : 128;
-    private static final boolean DIRECTIONS = !Boolean.getBoolean("nativeterrain.noDirections");
+    private static final Integer OVERRIDE = Integer.getInteger("cesium.cacheMiB");
+    private static final int DEFAULT_MIB = Boolean.getBoolean("cesium.vulkan") ? 384 : 128;
+    private static final boolean DIRECTIONS = !Boolean.getBoolean("cesium.noDirections");
     private static final int INDEX_BYTES = Geometry.MAX_QUADS * Geometry.INDEX_BYTES;
 
     private static final Map<Long, List<Page>> regions = new HashMap<>();
@@ -133,7 +133,7 @@ final class RegionCache {
         int first = -1;
         boolean stored = false;
         try {
-            if (!NativeTerrain.quads && !Vulkan.direct() && !ensureIndices()) return false;
+            if (!Cesium.quads && !Vulkan.direct() && !ensureIndices()) return false;
             if (pages != null) {
                 for (int i = 0; i < pages.size(); i++) {
                     Page candidate = pages.get(i);
@@ -149,7 +149,7 @@ final class RegionCache {
             if (page == null) {
                 // A shared 16-bit index pattern is reused per section. baseVertex
                 // lets the page grow beyond the 65536-vertex index limit.
-                int capacity = NativeTerrain.multiDraw || NativeTerrain.quads ? Geometry.PAGE_QUADS : Geometry.MAX_QUADS;
+                int capacity = Cesium.multiDraw || Cesium.quads ? Geometry.PAGE_QUADS : Geometry.MAX_QUADS;
                 if (pages == null) capacity = Math.min(capacity, 16384);
                 if (ordered) capacity = 32768;
                 while (capacity > 2048 && allocated + (long) capacity * Geometry.QUAD_BYTES > budget)
@@ -170,15 +170,15 @@ final class RegionCache {
                 first = page.slots.reserve(quads);
             }
             if (staging == null) staging = Geometry.direct(Geometry.MAX_QUADS * Geometry.QUAD_BYTES);
-            boolean directional = DIRECTIONS && NativeTerrain.nativeCopy && !ordered && NativeTerrain.cull
+            boolean directional = DIRECTIONS && Cesium.nativeCopy && !ordered && Cesium.cull
                     && Vulkan.active();
             // Directional meshes can always select another set of faces at
             // draw time. Arrange the most likely eye position as one range.
-            int mask = ordered || !NativeTerrain.cull || camera == null ? 0 : Geometry.hiddenMask(
+            int mask = ordered || !Cesium.cull || camera == null ? 0 : Geometry.hiddenMask(
                     camera.field_70165_t - x, camera.field_70163_u - y + (directional ? camera.func_70047_e() : 0),
                     camera.field_70161_v - z, directional ? 0.125 : 8);
             long split = Geometry.rebase(source, staging, x - page.x, y - page.y, z - page.z,
-                    NativeTerrain.nativeCopy, mask, directional ? target.directions(mask) : null);
+                    Cesium.nativeCopy, mask, directional ? target.directions(mask) : null);
             if (!Vulkan.direct()) {
                 GL15.glBindBuffer(GL15.GL_ARRAY_BUFFER, page.id);
                 GL15.glBufferSubData(GL15.GL_ARRAY_BUFFER, (long) first * Geometry.QUAD_BYTES, staging);

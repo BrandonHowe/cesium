@@ -26,7 +26,7 @@ final class SearchTest {
             throws ReflectiveOperationException {
         RenderGlobal render = mc.field_71438_f;
         field(RenderGlobal.class, "field_147595_R").setBoolean(render, true);
-        NativeTerrain.enabled = fast;
+        Cesium.enabled = fast;
         render.func_174970_a(mc.func_175606_aa(), partial, camera, frame++, false);
         return (List<?>) field(RenderGlobal.class, "field_72755_R").get(render);
     }
@@ -51,7 +51,7 @@ final class SearchTest {
 
     static void check(RenderWorldLastEvent event) {
         Minecraft mc = Minecraft.func_71410_x();
-        boolean enabled = NativeTerrain.enabled, smart = mc.field_175612_E;
+        boolean enabled = Cesium.enabled, smart = mc.field_175612_E;
         try {
             Entity eye = mc.func_175606_aa();
             ICamera view = new Frustum();
@@ -72,7 +72,7 @@ final class SearchTest {
         } catch (ReflectiveOperationException e) {
             throw new AssertionError("NT_TEST unable to compare visibility", e);
         } finally {
-            NativeTerrain.enabled = enabled;
+            Cesium.enabled = enabled;
             mc.field_175612_E = smart;
         }
     }

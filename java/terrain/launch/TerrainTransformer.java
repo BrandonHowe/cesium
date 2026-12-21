@@ -14,7 +14,7 @@ import org.objectweb.asm.tree.VarInsnNode;
 
 /** Version-specific substitutions confined to the world renderer and its section records. */
 public final class TerrainTransformer implements IClassTransformer, Opcodes {
-    private static final boolean VULKAN = Boolean.getBoolean("nativeterrain.vulkan");
+    private static final boolean VULKAN = Boolean.getBoolean("cesium.vulkan");
     private static final String RENDER = "net/minecraft/client/renderer/";
     private static final String SECTION = RENDER + "chunk/RenderChunk";
     private static final String VBO = RENDER + "vertex/VertexBuffer";
@@ -37,27 +37,27 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
     private byte[] game(String mappedName, byte[] bytes) {
         if (bytes == null) return null;
         boolean sky = "net.minecraftforge.client.ForgeHooksClient".equals(mappedName)
-                && !Boolean.getBoolean("nativeterrain.noSkyCache") && !Boolean.getBoolean("nativeterrain.disable");
+                && !Boolean.getBoolean("cesium.noSkyCache") && !Boolean.getBoolean("cesium.disable");
         boolean section = "net.minecraft.client.renderer.chunk.RenderChunk".equals(mappedName);
         boolean info = "net.minecraft.client.renderer.RenderGlobal$ContainerLocalRenderInformation".equals(mappedName);
         boolean global = "net.minecraft.client.renderer.RenderGlobal".equals(mappedName);
         boolean intercept = intercepts(mappedName);
         boolean occupancy = VULKAN && "net.minecraft.util.ClassInheritanceMultiMap".equals(mappedName)
-                && !Boolean.getBoolean("nativeterrain.liveEntities");
+                && !Boolean.getBoolean("cesium.liveEntities");
         boolean watcher = VULKAN && "net.minecraft.entity.DataWatcher".equals(mappedName)
-                && !Boolean.getBoolean("nativeterrain.noWatcherMirror");
+                && !Boolean.getBoolean("cesium.noWatcherMirror");
         boolean world = "net.minecraft.world.World".equals(mappedName);
-        boolean centers = VULKAN && world && !Boolean.getBoolean("nativeterrain.noCenters");
-        boolean light = VULKAN && world && !Boolean.getBoolean("nativeterrain.noLightPath");
+        boolean centers = VULKAN && world && !Boolean.getBoolean("cesium.noCenters");
+        boolean light = VULKAN && world && !Boolean.getBoolean("cesium.noLightPath");
         boolean tile = VULKAN && TileHooks.targets(mappedName);
         boolean debox = VULKAN && OptiFineSupport.installed()
-                && !Boolean.getBoolean("nativeterrain.noOptiFineDebox");
+                && !Boolean.getBoolean("cesium.noOptiFineDebox");
         boolean optifine = debox && OptiFineHooks.targets(mappedName);
-        boolean tick = !Boolean.getBoolean("nativeterrain.disable") && TickHooks.targets(mappedName);
-        boolean spike = !Boolean.getBoolean("nativeterrain.noSpikeHooks") && SpikeHooks.targets(mappedName);
+        boolean tick = !Boolean.getBoolean("cesium.disable") && TickHooks.targets(mappedName);
+        boolean spike = !Boolean.getBoolean("cesium.noSpikeHooks") && SpikeHooks.targets(mappedName);
         // Independent of the renderer in use. Skipped entirely on request.
         boolean memory = "net.minecraft.client.Minecraft".equals(mappedName)
-                && !Boolean.getBoolean("nativeterrain.keepWorldGc");
+                && !Boolean.getBoolean("cesium.keepWorldGc");
         if (!section && !info && !global && !intercept && !sky && !occupancy && !watcher && !centers && !light && !memory && !tile && !optifine && !tick && !spike)
             return bytes;
         if (OptiFineSupport.installed() && !OptiFineSupport.compatible()) {
@@ -81,14 +81,14 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
         boolean vulkan = intercept && VulkanHooks.patch(type);
         if (intercept && EntityHooks.patch(type)) vulkan = true;
         if (tile && TileHooks.patch(type)) vulkan = true;
-        if (intercept && OptiFineSupport.installed() && !Boolean.getBoolean("nativeterrain.noDirectCalls")
+        if (intercept && OptiFineSupport.installed() && !Boolean.getBoolean("cesium.noDirectCalls")
                 && DirectCalls.patch(type)) vulkan = true;
         if (memory && MemoryHooks.patch(type)) vulkan = true;
         if (tick && TickHooks.patch(type)) vulkan = true;
         if (spike && !global && SpikeHooks.patch(type)) vulkan = true;
         boolean skyChanged = sky && SkyHooks.patch(type);
         if (!global && !section && !info) return vulkan || skyChanged ? write(type) : bytes;
-        boolean m5 = VULKAN && OptiFineSupport.installed() && !Boolean.getBoolean("nativeterrain.noM5Walk");
+        boolean m5 = VULKAN && OptiFineSupport.installed() && !Boolean.getBoolean("cesium.noM5Walk");
         if (info) {
             if (!VisibilityHooks.INFO.equals(type.name)
                     || !(m5 ? M5Hooks.info(type) : VisibilityHooks.accessor(type))) return bytes;
@@ -114,7 +114,7 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
                         if ((RENDER + "ViewFrustum").equals(call.owner) && "func_178160_a".equals(call.name)
                                 && "()V".equals(call.desc))
                             method.instructions.insert(call, new MethodInsnNode(INVOKESTATIC,
-                                    "terrain/client/NativeTerrain", "releaseCaches", "()V", false));
+                                    "terrain/client/Cesium", "releaseCaches", "()V", false));
                     }
                 }
             }
@@ -135,7 +135,7 @@ public final class TerrainTransformer implements IClassTransformer, Opcodes {
         }
         // Unknown shape or already transformed. Never install a partial edit of a class.
         if (changes != (section ? 1 : 2) || (section && (!releaseHook || invalidations != 2))) return bytes;
-        if (section && VULKAN && !Boolean.getBoolean("nativeterrain.objectStamps"))
+        if (section && VULKAN && !Boolean.getBoolean("cesium.objectStamps"))
             VisibilityHooks.stamps(type);
         if (section && m5) M5Hooks.section(type);
         if (section && debox) OptiFineHooks.patchSection(type);

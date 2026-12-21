@@ -19,8 +19,8 @@ final class CameraTest {
 
     private static void checkSky(Minecraft mc, BlockPos eye) {
         boolean fancy = mc.field_71474_y.field_74347_j;
-        boolean enabled = NativeTerrain.enabled;
-        mc.field_71474_y.field_74347_j = NativeTerrain.enabled = true;
+        boolean enabled = Cesium.enabled;
+        mc.field_71474_y.field_74347_j = Cesium.enabled = true;
         try {
             for (int i = 0; i < 8; ++i) {
                 BlockPos pos = new BlockPos(eye.func_177958_n() + i, 68 + i, eye.func_177952_p() + i);
@@ -42,7 +42,7 @@ final class CameraTest {
             }
             System.out.println("NT_TEST sky cache invalidation passed");
         } finally {
-            NativeTerrain.enabled = enabled;
+            Cesium.enabled = enabled;
             mc.field_71474_y.field_74347_j = fancy;
             SkyBlend.clear();
         }
@@ -65,9 +65,9 @@ final class CameraTest {
             if (open.isEmpty()) throw new AssertionError("NT_TEST stale camera result after block change");
             open.clear();
             Set<?> copy = query(search, mc, eye);
-            NativeTerrain.enabled = false;
+            Cesium.enabled = false;
             Set<?> original = query(search, mc, eye);
-            NativeTerrain.enabled = true;
+            Cesium.enabled = true;
             if (copy.isEmpty() || !copy.equals(original))
                 throw new AssertionError("NT_TEST mutable camera result escaped");
             int moves = CameraFaces.moves;
@@ -77,12 +77,12 @@ final class CameraTest {
             BlockPos blocked = eye.func_177972_a(EnumFacing.DOWN);
             Set<?> actual = query(search, mc, blocked);
             if (CameraFaces.misses <= misses) throw new AssertionError("NT_TEST opaque endpoint hit camera cache");
-            NativeTerrain.enabled = false;
+            Cesium.enabled = false;
             try {
                 if (!actual.equals(query(search, mc, blocked)))
                     throw new AssertionError("NT_TEST wrong visibility at opaque endpoint");
             } finally {
-                NativeTerrain.enabled = true;
+                Cesium.enabled = true;
             }
             checkSky(mc, eye);
             System.out.println("NT_TEST camera cache invalidation passed");

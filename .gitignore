@@ -1,8 +1,30 @@
+# Build outputs and local game runs
 /build/
 /run/
 .gradle/
+out/
 *.class
 *.jar
 *.so
+*.o
 
+# Python
 __pycache__/
+*.pyc
+*.pyo
+
+# Editors and IDEs
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.classpath
+.project
+.settings/
+*.swp
+*~
+
+# OS files
+.DS_Store
+Thumbs.db

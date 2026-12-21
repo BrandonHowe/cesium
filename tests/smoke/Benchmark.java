@@ -10,8 +10,8 @@ final class Benchmark {
     private final int scene;
     private final boolean moving, ground;
     private final boolean gpu = Boolean.getBoolean("terrain.gpu");
-    private final boolean nativeMulti = NativeTerrain.multiDraw;
-    private final boolean normalQuads = NativeTerrain.quads;
+    private final boolean nativeMulti = Cesium.multiDraw;
+    private final boolean normalQuads = Cesium.quads;
     private final String[] labels = Boolean.getBoolean("terrain.variants")
             ? new String[]{"vanilla", "indexed", "indirect", "quads"} : new String[]{"vanilla", "regions"};
     private final int[] order = labels.length == 4
@@ -56,18 +56,18 @@ final class Benchmark {
 
     private void select(int next) {
         mode = next;
-        NativeTerrain.enabled = mode != 0;
-        NativeTerrain.multiDraw = nativeMulti;
-        NativeTerrain.cull = true;
-        NativeTerrain.indirect = mode == 2;
-        NativeTerrain.quads = labels.length == 4 ? mode == 3 : normalQuads;
+        Cesium.enabled = mode != 0;
+        Cesium.multiDraw = nativeMulti;
+        Cesium.cull = true;
+        Cesium.indirect = mode == 2;
+        Cesium.quads = labels.length == 4 ? mode == 3 : normalQuads;
     }
 
     boolean frame(Minecraft mc) {
         if (labels.length == 4 && !nativeMulti) throw new AssertionError("Native multi-draw unavailable");
         if (waiting) {
             // The fixed seed and view cover about a thousand section layers at distance 12.
-            int sections = NativeTerrain.batched + NativeTerrain.vanilla;
+            int sections = Cesium.batched + Cesium.vanilla;
             if (sections >= 970) stable++;
             else stable = 0;
             if (stable < 80) return false;
@@ -91,14 +91,14 @@ final class Benchmark {
         }
         if (offset >= 0 && offset % (skip + block) >= skip) {
             int k = counts[mode]++;
-            mesh[mode] += NativeTerrain.meshQuads;
-            skipped[mode] += NativeTerrain.skippedQuads;
+            mesh[mode] += Cesium.meshQuads;
+            skipped[mode] += Cesium.skippedQuads;
             times[mode][k] = now - before;
-            setups[mode][k] = NativeTerrain.setupNanos;
-            submits[mode][k] = NativeTerrain.submitNanos;
-            boolean grouped = NativeTerrain.multiDraw || NativeTerrain.quads;
-            draws[mode] += NativeTerrain.vanilla + (grouped ? NativeTerrain.groups : NativeTerrain.batched);
-            sections[mode] += NativeTerrain.vanilla + NativeTerrain.batched;
+            setups[mode][k] = Cesium.setupNanos;
+            submits[mode][k] = Cesium.submitNanos;
+            boolean grouped = Cesium.multiDraw || Cesium.quads;
+            draws[mode] += Cesium.vanilla + (grouped ? Cesium.groups : Cesium.batched);
+            sections[mode] += Cesium.vanilla + Cesium.batched;
         }
         before = now;
         if (offset + 1 == rounds * (skip + block)) {
@@ -109,10 +109,10 @@ final class Benchmark {
             System.out.println("NT_TEST cameraCacheHits=" + CameraFaces.hits + " misses=" + CameraFaces.misses);
             System.out.println("NT_TEST visible=" + Visibility.fullCount + " withEntities="
                     + Visibility.entityCount + " withTiles=" + Visibility.tileCount);
-            NativeTerrain.enabled = true;
-            NativeTerrain.indirect = false;
-            NativeTerrain.multiDraw = nativeMulti;
-            NativeTerrain.quads = normalQuads;
+            Cesium.enabled = true;
+            Cesium.indirect = false;
+            Cesium.multiDraw = nativeMulti;
+            Cesium.quads = normalQuads;
             return true;
         }
         int round = offset < -1 ? frames / 32 : (offset + 1) / (skip + block);

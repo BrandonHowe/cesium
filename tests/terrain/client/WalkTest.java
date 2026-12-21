@@ -402,7 +402,7 @@ final class WalkTest {
                     minBlockX, maxBlockX, minBlockZ, maxBlockZ, minBlockX, maxBlockX, minBlockZ, maxBlockZ);
         }
 
-        System.out.printf("PASS Wave 8A bounded traverseM5 (30-chunk 12x12 island: unbounded=%d bounded=%d %.1fx reduction, outside-root, smart=false, 65540-call seen wrap)%n",
+        System.out.printf("PASS bounded traverseM5 (30-chunk 12x12 island: unbounded=%d bounded=%d %.1fx reduction, outside-root, smart=false, 65540-call seen wrap)%n",
                 totalUnb, totalBnd, ratio);
     }
 }
