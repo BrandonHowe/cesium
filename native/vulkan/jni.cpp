@@ -67,6 +67,19 @@ JNIEXPORT void JNICALL JAVA(initShadow)(JNIEnv *env, jclass, jobject stateBuf, j
         gpu().initShadow(ptr, audit != JNI_FALSE);
     });
 }
+JNIEXPORT void JNICALL JAVA(initRing)(JNIEnv *env, jclass, jobject ringBuf, jboolean asyncPose) {
+    call(env, [&] {
+        jlong cap = ringBuf ? env->GetDirectBufferCapacity(ringBuf) : 0;
+        const auto *ptr = static_cast<const uint8_t *>(direct(env, ringBuf, cap));
+        gpu().initRing(ptr, size_t(cap), asyncPose != JNI_FALSE);
+    });
+}
+JNIEXPORT void JNICALL JAVA(submitRing)(JNIEnv *env, jclass, jint bytes) {
+    call(env, [&] {
+        require(bytes >= 0, "Negative ring submission");
+        gpu().submitRing(size_t(bytes));
+    });
+}
 JNIEXPORT void JNICALL JAVA(reconfigure)(JNIEnv *env, jclass, jlong display, jlong window, jboolean vsync) {
     call(env, [&] { gpu().reconfigure(reinterpret_cast<Display *>(display), Window(window), vsync); });
 }
@@ -92,7 +105,7 @@ JNIEXPORT jstring JNICALL JAVA(timing)(JNIEnv *env, jclass, jboolean details) {
 JNIEXPORT void JNICALL JAVA(present)(JNIEnv *env, jclass, jboolean retain) {
     call(env, [=] { gpu().present(retain); });
 }
-JNIEXPORT void JNICALL JAVA(drain)(JNIEnv *env, jclass) {
+JNIEXPORT void JNICALL JAVA(nativeDrain)(JNIEnv *env, jclass) {
     call(env, [] { gpu().drain(); });
 }
 JNIEXPORT void JNICALL JAVA(primaryTexture)(JNIEnv *env, jclass, jint id) {
@@ -196,19 +209,19 @@ JNIEXPORT void JNICALL JAVA(copyImage)(JNIEnv *env, jclass, jint id, jint level,
                                        jint y, jint w, jint h) {
     call(env, [&] { gpu().copyImage(GLuint(id), level, dx, dy, x, y, w, h); });
 }
-JNIEXPORT void JNICALL JAVA(read)(JNIEnv *env, jclass, jint x, jint y, jint w, jint h, jint format, jobject out) {
+JNIEXPORT void JNICALL JAVA(nativeRead)(JNIEnv *env, jclass, jint x, jint y, jint w, jint h, jint format, jobject out) {
     call(env, [&] {
         require(w > 0 && h > 0 && w <= 65536 && h <= 65536, "Bad Vulkan readback size");
         gpu().read(x, y, w, h, format, static_cast<uint8_t *>(direct(env, out, int64_t(w) * h * 4)));
     });
 }
-JNIEXPORT jboolean JNICALL JAVA(upload)(JNIEnv *env, jclass, jint id, jint capacity, jint offset,
+JNIEXPORT jboolean JNICALL JAVA(nativeUpload)(JNIEnv *env, jclass, jint id, jint capacity, jint offset,
                                     jobject source, jint size, jint budget, jint coverage) {
     jboolean result = JNI_FALSE;
     call(env, [&] { result = gpu().upload(id, capacity, offset, direct(env, source, size), size, budget, coverage); });
     return result;
 }
-JNIEXPORT void JNICALL JAVA(discard)(JNIEnv *env, jclass, jint id) {
+JNIEXPORT void JNICALL JAVA(nativeDiscard)(JNIEnv *env, jclass, jint id) {
     call(env, [&] { gpu().discard(id); });
 }
 JNIEXPORT jint JNICALL JAVA(defaultTerrainMiB)(JNIEnv *env, jclass) {
@@ -238,7 +251,7 @@ JNIEXPORT void JNICALL JAVA(drawPage)(JNIEnv *env, jclass, jint id, jintArray da
         if (!env->ExceptionCheck()) gpu().terrain(id, ranges.data(), count);
     });
 }
-JNIEXPORT void JNICALL JAVA(cullBoxes)(JNIEnv *env, jclass, jobject boxesBuf, jobject flagsBuf, jobject outVisBuf,
+JNIEXPORT void JNICALL JAVA(nativeCullBoxes)(JNIEnv *env, jclass, jobject boxesBuf, jobject flagsBuf, jobject outVisBuf,
                                        jint count, jfloatArray viewProj16) {
     call(env, [&] {
         if (count == 0) return;

@@ -112,9 +112,22 @@ public final class Vulkan {
                 && (min == mag || min == GL11.GL_NEAREST_MIPMAP_LINEAR || min == GL11.GL_LINEAR_MIPMAP_LINEAR)) {
             // RenderItem switches the block atlas to blurred and back for each held item.
             if (Shadow.sameFilters(min, mag)) return;
+            int id = Shadow.boundTexture();
+            if (canRing()) {
+                if (!Shadow.skipping()) {
+                    GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MIN_FILTER, min);
+                    GL11.glTexParameteri(GL11.GL_TEXTURE_2D, GL11.GL_TEXTURE_MAG_FILTER, mag);
+                    Shadow.filtersSet(min, mag, true);
+                } else {
+                    Shadow.filtersSet(min, mag, false);
+                }
+                CommandRing.enqueueFilters(id, min, mag);
+                return;
+            }
+            CommandRing.flush();
             Shadow.syncTextureToGL();
-            filters(Shadow.boundTexture(), min, mag, AUDIT);
-            Shadow.filtersSet(min, mag);
+            filters(id, min, mag, AUDIT);
+            Shadow.filtersSet(min, mag, true);
             return;
         }
         Shadow.glTexParameteri(t, p, min);
@@ -125,7 +138,10 @@ public final class Vulkan {
     private static native void filters(int id, int min, int mag, boolean audit);
     public static void samplerChanged() {
         if (!active()) return;
-        resetSampler(Shadow.boundTexture());
+        CommandRing.flush();
+        int id = Shadow.boundTexture();
+        CommandRing.invalidatePlateTexture(id);
+        resetSampler(id);
         dirty |= 16 | 4096; // The same object can be sampled on both units.
     }
     public static void lightingChanged() { dirty |= 32 | (32 << 10); Tiles.invalidateLighting(); }
@@ -151,6 +167,7 @@ public final class Vulkan {
     // Every draw passes through here just before the native renderer reads
     // the shadow block (or OpenGL when shadow is disabled).
     private static int state() {
+        CommandRing.flush();
         if (Shadow.verify) Shadow.verifyAgainstGL();
         else if (Shadow.live()) {
             Shadow.flush();
@@ -161,7 +178,16 @@ public final class Vulkan {
         dirty = 0;
         return CACHE ? changes : -1;
     }
+    private static boolean canRing() {
+        return CommandRing.isReady() && activeProgram == 0 && !gameList && !Shadow.hasTexGen() && Shadow.live();
+    }
+    private static void consumeRingState() {
+        if (Shadow.verify) Shadow.verifyAgainstGL();
+        bound = light = white = 0;
+        dirty = 0;
+    }
     private static int activeProgram;
+    private static boolean inSky;
     private static boolean synchronizedDisplay;
     private Vulkan() {}
 
@@ -202,10 +228,12 @@ public final class Vulkan {
         boolean main = buffer == Minecraft.func_71410_x().func_147110_a();
         int id = main ? 0 : buffer.field_147617_g;
         if (main && primary != buffer.field_147617_g) {
+            CommandRing.flush();
             primary = buffer.field_147617_g;
             primaryTexture(primary);
         }
         if (id == boundTarget) return;
+        CommandRing.flush();
         target(id, buffer.field_147622_a, buffer.field_147620_b, buffer.field_147619_e);
         boundTarget = id;
         changed();
@@ -213,6 +241,7 @@ public final class Vulkan {
 
     public static void unbindFramebuffer() {
         if (!active() || boundTarget == 0) return;
+        CommandRing.flush();
         target(0, 0, 0, false);
         boundTarget = 0;
         changed();
@@ -263,7 +292,10 @@ public final class Vulkan {
             activeProgram = 0;
             // Whatever ran before this point may have used another context.
             Shadow.start(AUDIT);
-            if (Shadow.live()) initShadow(Shadow.buffer(), AUDIT);
+            if (Shadow.live()) {
+                initShadow(Shadow.buffer(), AUDIT);
+                CommandRing.start();
+            }
             Events.beginFrame();
             System.out.println("[Native Terrain] Vulkan active " + device + (AUDIT ? " (audit)" : ""));
         } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
@@ -285,6 +317,7 @@ public final class Vulkan {
             long nextWindow = display.handle();
             boolean vsync = Minecraft.func_71410_x().field_71474_y.field_74352_v;
             if (nextWindow != window || synchronizedDisplay != vsync) {
+                CommandRing.flush();
                 reconfigure(display.display(), nextWindow, vsync);
                 window = nextWindow;
                 synchronizedDisplay = vsync;
@@ -293,6 +326,7 @@ public final class Vulkan {
             // the presented image while input remains queued, including a
             // quick press and release entirely between ticks.
             display.poll();
+            CommandRing.flush();
             present(Keyboard.isCreated() && Keyboard.getNumKeyboardEvents() > 0);
             if (++frames == 1) System.out.println("[Native Terrain] Vulkan presented first frame");
         } catch (ReflectiveOperationException e) {
@@ -326,7 +360,9 @@ public final class Vulkan {
             clearItems();
             lastVisual = null;
             activeProgram = 0;
+            inSky = false;
             Tiles.invalidateLighting();
+            CommandRing.stop();
             Shadow.stop();
             owner = null;
             close();
@@ -339,10 +375,14 @@ public final class Vulkan {
     private static final boolean KEEP_TERRAIN = !Boolean.getBoolean("nativeterrain.noTerrainReuse");
     public static void beginSky() {
         if (!LATE_SKY || !active()) return;
+        CommandRing.flush();
+        inSky = true;
         sky(true, KEEP_TERRAIN);
     }
     public static void endSky() {
         if (!LATE_SKY || !active()) return;
+        CommandRing.flush();
+        inSky = false;
         sky(false, KEEP_TERRAIN);
     }
     private static native void sky(boolean begin, boolean reuse);
@@ -350,6 +390,7 @@ public final class Vulkan {
 
     public static void glClear(int mask) {
         if (active()) {
+            CommandRing.flush();
             boolean shadowed = Shadow.clearShadowValid();
             if (shadowed && Shadow.verify) Shadow.verifyAgainstGL();
             clear(mask, shadowed);
@@ -571,10 +612,16 @@ public final class Vulkan {
                 || model.field_82906_o != 0 || model.field_82908_p != 0 || model.field_82907_q != 0)
             return false;
         if (model.field_78807_k || !model.field_78806_j) return true;
-        pose(id, model.field_78800_c * scale, model.field_78797_d * scale, model.field_78798_e * scale,
-                model.field_78795_f, model.field_78796_g, model.field_78808_h,
-                HINTS && activeUnit == 0x84c0 ? bound : 0,
-                HINTS ? light | white | (AUDIT ? 1 << 18 : 0) : 0, state());
+        if (canRing()) {
+            consumeRingState();
+            CommandRing.enqueuePose(id, model.field_78800_c * scale, model.field_78797_d * scale,
+                    model.field_78798_e * scale, model.field_78795_f, model.field_78796_g, model.field_78808_h);
+        } else {
+            pose(id, model.field_78800_c * scale, model.field_78797_d * scale, model.field_78798_e * scale,
+                    model.field_78795_f, model.field_78796_g, model.field_78808_h,
+                    HINTS && activeUnit == 0x84c0 ? bound : 0,
+                    HINTS ? light | white | (AUDIT ? 1 << 18 : 0) : 0, state());
+        }
         if (!AUDIT) return true;
         // Let vanilla execute the independent GL reference transform.
         ++auditPoses;
@@ -601,14 +648,16 @@ public final class Vulkan {
     }
 
     public static void endModel() { if (active()) ModelMeshes.finish(); }
-    static void beginMesh(int id) { listBegin(id); }
-    static void endMesh() { listEnd(); }
+    static void beginMesh(int id) { CommandRing.flush(); CommandRing.invalidatePlateList(id); listBegin(id); }
+    static void endMesh() { CommandRing.flush(); listEnd(); }
     static void recordMesh(int mode, int first, int count) {
+        CommandRing.flush();
         arrays(mode, first, count, 0);
     }
 
     public static void clearItems() {
         if (!active()) return;
+        CommandRing.clearPlates();
         ItemMeshes.clear();
         ModelMeshes.clear();
         Sprites.clear();
@@ -623,6 +672,8 @@ public final class Vulkan {
         EntityCull.clear();
     }
     static void recordItem(int id, int mode, int count) {
+        CommandRing.flush();
+        CommandRing.invalidatePlateList(id);
         listBegin(id);
         try {
             arrays(mode, 0, count, 0);
@@ -630,9 +681,24 @@ public final class Vulkan {
             listEnd();
         }
     }
-    static void playMesh(int id) { listPlay(id, state()); }
-    static void releaseLabels(int id, int count) { listDelete(id, count); }
-    static void deleteItems(int count) { listDelete(-count, count); }
+    static void playMesh(int id) {
+        if (canRing()) {
+            consumeRingState();
+            CommandRing.enqueuePlay(id);
+        } else {
+            listPlay(id, state());
+        }
+    }
+    static void releaseLabels(int id, int count) {
+        CommandRing.flush();
+        CommandRing.invalidatePlateRange(id, count);
+        listDelete(id, count);
+    }
+    static void deleteItems(int count) {
+        CommandRing.flush();
+        CommandRing.invalidatePlateRange(-count, count);
+        listDelete(-count, count);
+    }
 
     private static boolean referenceUpload;
     private static long plainUploads, litUploads;
@@ -642,22 +708,55 @@ public final class Vulkan {
                 || ItemMeshes.recording() || ModelMeshes.busy()
                 || w.getClass() != WorldRenderer.class || w.func_178979_i() != GL11.GL_QUADS) return false;
         VertexFormat f = w.func_178973_g();
-        boolean lit = f == DefaultVertexFormats.field_181704_d;
-        if (!lit && f != DefaultVertexFormats.field_181709_i) return false;
-        int stride = lit ? 28 : 24, count = w.func_178989_h();
-        if (count < 4 || count > 65536 || (count & 3) != 0 || f.func_177338_f() != stride
-                || f.func_177345_h() != (lit ? 4 : 3) || f.func_181720_d(0) != 0 || f.func_181720_d(1) != 12
-                || f.func_181720_d(2) != 20 || (lit && f.func_181720_d(3) != 24)
-                || f.func_177348_c(0) != DefaultVertexFormats.field_181713_m
-                || f.func_177348_c(1) != DefaultVertexFormats.field_181715_o
-                || f.func_177348_c(2) != DefaultVertexFormats.field_181714_n
-                || (lit && f.func_177348_c(3) != DefaultVertexFormats.field_181716_p)) return false;
+        int stride, elems, lastOffset;
+        boolean hasColor = false, lit = false;
+        if (f == DefaultVertexFormats.field_181709_i) {
+            stride = 24; elems = 3; lastOffset = 20; hasColor = true;
+            if (f.func_177338_f() != 24 || f.func_177345_h() != 3
+                    || f.func_181720_d(0) != 0 || f.func_181720_d(1) != 12 || f.func_181720_d(2) != 20
+                    || f.func_177348_c(0) != DefaultVertexFormats.field_181713_m
+                    || f.func_177348_c(1) != DefaultVertexFormats.field_181715_o
+                    || f.func_177348_c(2) != DefaultVertexFormats.field_181714_n) return false;
+        } else if (f == DefaultVertexFormats.field_181704_d) {
+            stride = 28; elems = 4; lastOffset = 24; hasColor = true; lit = true;
+            if (f.func_177338_f() != 28 || f.func_177345_h() != 4
+                    || f.func_181720_d(0) != 0 || f.func_181720_d(1) != 12
+                    || f.func_181720_d(2) != 20 || f.func_181720_d(3) != 24
+                    || f.func_177348_c(0) != DefaultVertexFormats.field_181713_m
+                    || f.func_177348_c(1) != DefaultVertexFormats.field_181715_o
+                    || f.func_177348_c(2) != DefaultVertexFormats.field_181714_n
+                    || f.func_177348_c(3) != DefaultVertexFormats.field_181716_p) return false;
+        } else if (f == DefaultVertexFormats.field_181707_g) {
+            stride = 20; elems = 2; lastOffset = 12;
+            if (f.func_177338_f() != 20 || f.func_177345_h() != 2
+                    || f.func_181720_d(0) != 0 || f.func_181720_d(1) != 12
+                    || f.func_177348_c(0) != DefaultVertexFormats.field_181713_m
+                    || f.func_177348_c(1) != DefaultVertexFormats.field_181715_o) return false;
+        } else if (f == DefaultVertexFormats.field_181705_e) {
+            stride = 12; elems = 1; lastOffset = 0;
+            if (f.func_177338_f() != 12 || f.func_177345_h() != 1
+                    || f.func_181720_d(0) != 0
+                    || f.func_177348_c(0) != DefaultVertexFormats.field_181713_m) return false;
+        } else if (f == DefaultVertexFormats.field_181706_f) {
+            stride = 16; elems = 2; lastOffset = 12; hasColor = true;
+            if (f.func_177338_f() != 16 || f.func_177345_h() != 2
+                    || f.func_181720_d(0) != 0 || f.func_181720_d(1) != 12
+                    || f.func_177348_c(0) != DefaultVertexFormats.field_181713_m
+                    || f.func_177348_c(1) != DefaultVertexFormats.field_181714_n) return false;
+        } else return false;
+        int count = w.func_178989_h();
+        if (count < 4 || count > 65536 || (count & 3) != 0 || elems <= 0) return false;
         ByteBuffer src = w.func_178966_f();
         if (!src.isDirect() || src.limit() < count * stride) return false;
-        int mask = state();
-        if (!quads(src, stride, count, mask)) {
-            dirty |= mask;
-            return false;
+        if (canRing() && count * stride <= CommandRing.MAX_INLINE_QUADS) {
+            consumeRingState();
+            CommandRing.enqueueQuads(src, stride, count);
+        } else {
+            int mask = state();
+            if (!quads(src, stride, count, mask)) {
+                dirty |= mask;
+                return false;
+            }
         }
         if (AUDIT) {
             if (lit) litUploads++;
@@ -665,8 +764,8 @@ public final class Vulkan {
             referenceUpload = true;
             return false;
         }
-        src.position(lit ? 24 : 20);
-        net.minecraft.client.renderer.GlStateManager.func_179117_G();
+        src.position(lastOffset);
+        if (hasColor) net.minecraft.client.renderer.GlStateManager.func_179117_G();
         w.func_178965_a();
         return true;
     }
@@ -688,7 +787,19 @@ public final class Vulkan {
 
     public static void endNameplate() { Labels.reference = false; }
     static boolean plate(int dim, int bright, int texture, int half, int y) {
-        return replayPlate(dim, bright, texture, half, y, state());
+        if (canRing() && boundTarget == 0 && !inSky && half >= 0 && half <= 8192 && (y == 0 || y == -10)
+                && CommandRing.isPlateWarm(dim, bright, texture, half, y)) {
+            int en = Shadow.enableBits();
+            if ((en & (Shadow.ENABLE_TEXTURE0 | Shadow.ENABLE_LIGHTING | Shadow.ENABLE_DEPTH_TEST)) == 0
+                    && (en & Shadow.ENABLE_ALPHA_TEST) != 0) {
+                consumeRingState();
+                CommandRing.enqueuePlate(dim, bright, texture, half, y);
+                return true;
+            }
+        }
+        boolean ok = replayPlate(dim, bright, texture, half, y, state());
+        if (ok && CommandRing.isReady()) CommandRing.markPlateWarm(dim, bright, texture, half, y);
+        return ok;
     }
     private static native boolean replayPlate(int dim, int bright, int texture, int half, int y, int mask);
 
@@ -734,10 +845,22 @@ public final class Vulkan {
         if (!text || strip.position() == 0 || !active()) return;
         int id = Labels.capture();
         if (id == 0) id = Signs.capture();
-        if (id != 0) listBegin(id);
+        if (id != 0) {
+            CommandRing.flush();
+            CommandRing.invalidatePlateList(id);
+            listBegin(id);
+        }
         try {
             if (!Labels.reference && !Signs.reference && !Holograms.auditing) {
-                immediate(GL11.GL_QUADS, strip, strip.position() / IMMEDIATE_BYTES, id != 0 ? 0 : state(), true);
+                int count = strip.position() / IMMEDIATE_BYTES;
+                if (id == 0 && canRing() && (count & 3) == 0 && count >= 4
+                        && count * IMMEDIATE_BYTES <= CommandRing.MAX_INLINE_QUADS) {
+                    consumeRingState();
+                    CommandRing.enqueueFontQuads(strip, count);
+                } else {
+                    if (id == 0) CommandRing.flush();
+                    immediate(GL11.GL_QUADS, strip, count, id != 0 ? 0 : state(), true);
+                }
             }
         } finally {
             if (id != 0) listEnd();
@@ -788,6 +911,8 @@ public final class Vulkan {
 
     public static void glNewList(int id, int mode) {
         if (active()) {
+            CommandRing.flush();
+            CommandRing.invalidatePlateList(id);
             listBegin(id);
             gameList = true;
         }
@@ -799,6 +924,7 @@ public final class Vulkan {
     }
     public static void glEndList() {
         if (active()) {
+            CommandRing.flush();
             gameList = false;
             listEnd();
         }
@@ -810,7 +936,7 @@ public final class Vulkan {
     public static void glCallList(int id) {
         if (active() && !Holograms.auditing) {
             if (AUDIT && referencePart == id) referencePart = 0;
-            else listPlay(id, state());
+            else playMesh(id);
         }
         if (!active() || AUDIT) {
             Shadow.syncToGL();
@@ -819,27 +945,39 @@ public final class Vulkan {
         }
     }
     public static void glDeleteLists(int id, int count) {
-        if (active()) listDelete(id, count);
+        if (active()) {
+            CommandRing.flush();
+            CommandRing.invalidatePlateRange(id, count);
+            listDelete(id, count);
+        }
         GL11.glDeleteLists(id, count);
         Shadow.listsDeleted(id, count);
     }
 
     public static void vboChanged() {
-        if (active()) forgetBuffer(0);
+        if (active()) {
+            CommandRing.flush();
+            forgetBuffer(0);
+        }
     }
     public static void vboDeleted(int id) {
-        if (active() && id != 0) forgetBuffer(id);
+        if (active() && id != 0) {
+            CommandRing.flush();
+            forgetBuffer(id);
+        }
     }
     private static native void forgetBuffer(int id);
 
     public static void glDeleteTextures(int id) {
         if (active()) {
+            CommandRing.flush();
             if (id == boundTarget) unbindFramebuffer();
             if (id == primary) {
                 primary = 0;
                 primaryTexture(0);
             }
             Signs.onTextureDeleted(id);
+            CommandRing.invalidatePlateTexture(id);
             forget(id);
         }
         Shadow.glDeleteTextures(id);
@@ -847,20 +985,31 @@ public final class Vulkan {
 
     public static void glTexImage2D(int target, int level, int internal, int width, int height, int border,
                                     int format, int type, IntBuffer data) {
+        if (active()) CommandRing.flush();
         Shadow.syncTextureToGL();
         GL11.glTexImage2D(target, level, internal, width, height, border, format, type, data);
-        if (active() && target == GL11.GL_TEXTURE_2D) forget(Shadow.boundTexture());
+        if (active() && target == GL11.GL_TEXTURE_2D) {
+            int id = Shadow.boundTexture();
+            CommandRing.invalidatePlateTexture(id);
+            forget(id);
+        }
     }
 
     public static void glTexImage2D(int target, int level, int internal, int width, int height, int border,
                                     int format, int type, ByteBuffer data) {
+        if (active()) CommandRing.flush();
         Shadow.syncTextureToGL();
         GL11.glTexImage2D(target, level, internal, width, height, border, format, type, data);
-        if (active() && target == GL11.GL_TEXTURE_2D) forget(Shadow.boundTexture());
+        if (active() && target == GL11.GL_TEXTURE_2D) {
+            int id = Shadow.boundTexture();
+            CommandRing.invalidatePlateTexture(id);
+            forget(id);
+        }
     }
 
     public static void glTexSubImage2D(int target, int level, int x, int y, int width, int height,
                                        int format, int type, IntBuffer data) {
+        if (active()) CommandRing.flush();
         Shadow.syncTextureToGL();
         GL11.glTexSubImage2D(target, level, x, y, width, height, format, type, data);
         if (active() && target == GL11.GL_TEXTURE_2D)
@@ -870,6 +1019,7 @@ public final class Vulkan {
     public static void glCopyTexSubImage2D(int target, int level, int xOffset, int yOffset,
                                            int x, int y, int width, int height) {
         if (active()) {
+            CommandRing.flush();
             Shadow.syncTextureToGL();
             copyImage(Shadow.boundTexture(), level, xOffset, yOffset, x, y, width, height);
         }
@@ -899,6 +1049,7 @@ public final class Vulkan {
 
     public static void useProgram(int id) {
         if (active()) {
+            CommandRing.flush();
             activeProgram = id;
             changed();
             PostEffects.use(id);
@@ -906,6 +1057,7 @@ public final class Vulkan {
     }
     public static void deleteProgram(int id) {
         if (active()) {
+            CommandRing.flush();
             if (activeProgram == id) activeProgram = 0;
             PostEffects.delete(id);
         }
@@ -918,17 +1070,20 @@ public final class Vulkan {
     public static String timings() { return TIMING && active() ? timing(false) : ""; }
 
     public static String stages() { return TIMING && active() ? timing(true) : ""; }
-    public static void stage(int id) { if (TIMING && active()) mark(id); }
+    public static void stage(int id) { if (TIMING && active()) { CommandRing.flush(); mark(id); } }
     private static native String timing(boolean details);
     private static native void mark(int stage);
     private static native String open(long display, long window, boolean vsync, boolean threaded, boolean timed,
                                       boolean swap, boolean compact, boolean submit, boolean hostDraws, boolean tune,
                                       boolean materials, boolean occlusion);
     private static native void initShadow(ByteBuffer stateBuf, boolean audit);
+    static native void initRing(ByteBuffer ringBuf, boolean asyncPose);
+    static native void submitRing(int bytes);
     private static native void reconfigure(long display, long window, boolean vsync);
     private static native void close();
     private static native void present(boolean retain);
-    public static native void drain();
+    public static void drain() { CommandRing.flush(); nativeDrain(); }
+    private static native void nativeDrain();
     private static native void clear(int mask, boolean shadowed);
     private static native void arrays(int mode, int first, int count, int changes);
     private static native void immediate(int mode, ByteBuffer data, int count, int changes, boolean colored);
@@ -943,8 +1098,16 @@ public final class Vulkan {
     private static native void subImage(int id, int level, int x, int y, int w, int h, int format, int type,
                                         IntBuffer data, int position);
     private static native void copyImage(int id, int level, int dx, int dy, int x, int y, int width, int height);
-    public static native void read(int x, int y, int width, int height, int format, ByteBuffer result);
-    public static native boolean upload(int id, int capacity, int offset, ByteBuffer source, int size, int budget, int coverage);
+    public static void read(int x, int y, int width, int height, int format, ByteBuffer result) {
+        CommandRing.flush();
+        nativeRead(x, y, width, height, format, result);
+    }
+    private static native void nativeRead(int x, int y, int width, int height, int format, ByteBuffer result);
+    public static boolean upload(int id, int capacity, int offset, ByteBuffer source, int size, int budget, int coverage) {
+        CommandRing.flush();
+        return nativeUpload(id, capacity, offset, source, size, budget, coverage);
+    }
+    private static native boolean nativeUpload(int id, int capacity, int offset, ByteBuffer source, int size, int budget, int coverage);
     private static native boolean supportsLayers();
     private static native int defaultTerrainMiB();
     public static boolean layers() { return layers && active(); }
@@ -953,9 +1116,15 @@ public final class Vulkan {
         pages.clear();
     }
     private static native void drawLayer(IntBuffer pages, int words, int changes);
-    public static native void discard(int id);
+    public static void discard(int id) { CommandRing.flush(); nativeDiscard(id); }
+    private static native void nativeDiscard(int id);
     public static void draw(int id, int[] ranges, int count) { drawPage(id, ranges, count, state()); }
     private static native void drawPage(int id, int[] ranges, int count, int changes);
-    public static native void cullBoxes(FloatBuffer boxes, ByteBuffer flags, ByteBuffer outVis,
-                                        int count, float[] viewProj16);
+    public static void cullBoxes(FloatBuffer boxes, ByteBuffer flags, ByteBuffer outVis,
+                                 int count, float[] viewProj16) {
+        CommandRing.flush();
+        nativeCullBoxes(boxes, flags, outVis, count, viewProj16);
+    }
+    private static native void nativeCullBoxes(FloatBuffer boxes, ByteBuffer flags, ByteBuffer outVis,
+                                               int count, float[] viewProj16);
 }

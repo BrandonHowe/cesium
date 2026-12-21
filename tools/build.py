@@ -363,7 +363,7 @@ def main():
                 from vulkan import packages
                 subprocess.run([sys.executable, ROOT / "tests/vulkan/ResultsTest.py"], check=True)
                 subprocess.run([sys.executable, ROOT / "tests/vulkan/StutterTest.py"], check=True)
-                for case in ("PackingTest", "StreamTest"):
+                for case in ("PackingTest", "StreamTest", "RingTest"):
                     check = Path(tmp) / case
                     subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-Wall", "-Wextra",
                                     "-I" + str(ROOT / "native/vulkan"), ROOT / "tests/vulkan" / (case + ".cpp"),
@@ -375,6 +375,8 @@ def main():
                                 "terrain.vulkan.TileCacheTest"], check=True)
                 subprocess.run([JAVA, "-Dnativeterrain.vulkan=true", "-cp", classpath([tmp, test_cp]),
                                 "terrain.vulkan.ShadowTest"], check=True)
+                subprocess.run([JAVA, "-Dnativeterrain.vulkan=true", "-cp", classpath([tmp, test_cp]),
+                                "terrain.vulkan.CommandRingTest"], check=True)
                 compiler, flags = packages()
                 occlusion = Path(tmp) / "OcclusionTest"
                 subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-Wall", "-Wextra",

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <vulkan/vulkan.h>
+#include "ring.hpp"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -52,6 +53,11 @@ struct DrawCall {
     PFN_vkCmdDrawMultiIndexedEXT multi{};
     const VkMultiDrawIndexedInfoEXT *host{};
     const occlusion::Job *occlusion{};
+    uint8_t *poseDst{};
+    const ring::PoseTask *poseTasks{};
+    const ring::PoseParent *poseParents{};
+    const ring::PoseTemplate *poseTemplates{};
+    uint32_t poseCount{};
     uint32_t count{};
     int32_t base{};
     uint32_t firstVertex{};
@@ -146,7 +152,8 @@ class Recorder {
 public:
     ~Recorder() { stop(); }
     void start();
-    void push(const DrawCall &call);
+    bool threaded() const noexcept { return thread.joinable(); }
+    void push(const DrawCall &call, bool publishNow = false);
     void flush();
     void submit(const Submission &work);
     Submission finish();

@@ -152,6 +152,19 @@ public final class Shadow {
             D_LIGHTS = 2048, D_TEX_ENV = 4096, D_VIEWPORT = 8192, D_SCISSOR = 16384, D_MISC = 32768, D_ALL = 65535;
     private static int glDirty;
 
+    // Fine-grained dirty bits consumed by CommandRing (independent of skip/glDirty).
+    static final int R_ENABLE = 1 << 0, R_COLOR = 1 << 1, R_LIGHT_COORD = 1 << 2, R_NORMAL = 1 << 3,
+            R_TEX0 = 1 << 4, R_TEX1 = 1 << 5, R_ALPHA = 1 << 6, R_DEPTH = 1 << 7, R_CULL = 1 << 8,
+            R_BLEND = 1 << 9, R_COLOR_MASK = 1 << 10, R_TEX_ENV = 1 << 11, R_LIGHTS = 1 << 12,
+            R_FOG = 1 << 13, R_VIEWPORT = 1 << 14, R_ALL = (1 << 15) - 1;
+    private static int ringDirty = R_ALL;
+
+    static int takeRingDirty() { int d = ringDirty; ringDirty = 0; return d; }
+    static void markRingAll() { ringDirty = R_ALL; }
+    static int enableBits() { return enable; }
+    static int boundTex(int unit) { return bound[unit]; }
+    static void ensureCurrent() { if ((valid & VALID_CURRENT) != VALID_CURRENT) pullCurrent(); }
+
     private static long verifies, mismatches, servedReads, filterDedupes, filterChecks, pulls, syncs;
 
     private Shadow() {}
@@ -199,8 +212,11 @@ public final class Shadow {
         bound[0] = bound[1] = glBound[0] = glBound[1] = 0;
         fogDistanceMode = 0x855c;
         glDirty = 0;
+        ringDirty = R_ALL;
         attribDepth = 0;
         filters = new int[0];
+        glFilters = new int[0];
+        filtersDeferred = false;
         tainted.clear();
         compiling = immediate = false;
         flushedMode = flushedUnit = -1;
@@ -321,6 +337,7 @@ public final class Shadow {
     }
 
     private static void enables(int bits) {
+        if (bits != enable) ringDirty |= R_ENABLE;
         enable = bits;
         state.putInt(ENABLE, bits);
         if (!skip) glEnable = bits;
@@ -380,6 +397,7 @@ public final class Shadow {
         if (!comparison(func)) return;
         state.putInt(ALPHA_FUNC, func);
         state.putFloat(ALPHA_REF, clamp(ref));
+        ringDirty |= R_ALPHA;
     }
 
     public static void glDepthFunc(int func) {
@@ -389,7 +407,10 @@ public final class Shadow {
         }
         if (skip) glDirty |= D_DEPTH;
         else GL11.glDepthFunc(func);
-        if (comparison(func)) state.putInt(DEPTH_FUNC, func);
+        if (comparison(func)) {
+            state.putInt(DEPTH_FUNC, func);
+            ringDirty |= R_DEPTH;
+        }
     }
 
     public static void glDepthMask(boolean flag) {
@@ -400,6 +421,7 @@ public final class Shadow {
         if (skip) glDirty |= D_DEPTH;
         else GL11.glDepthMask(flag);
         state.putInt(DEPTH_MASK, flag ? 1 : 0);
+        ringDirty |= R_DEPTH;
     }
 
     public static void glCullFace(int mode) {
@@ -409,7 +431,10 @@ public final class Shadow {
         }
         if (skip) glDirty |= D_CULL;
         else GL11.glCullFace(mode);
-        if (mode == 0x0404 || mode == 0x0405 || mode == 0x0408) state.putInt(CULL_MODE, mode);
+        if (mode == 0x0404 || mode == 0x0405 || mode == 0x0408) {
+            state.putInt(CULL_MODE, mode);
+            ringDirty |= R_CULL;
+        }
     }
 
     public static void glFrontFace(int mode) {
@@ -419,7 +444,10 @@ public final class Shadow {
         }
         if (skip) glDirty |= D_CULL;
         else GL11.glFrontFace(mode);
-        if (mode == 0x0900 || mode == 0x0901) state.putInt(FRONT_FACE, mode);
+        if (mode == 0x0900 || mode == 0x0901) {
+            state.putInt(FRONT_FACE, mode);
+            ringDirty |= R_CULL;
+        }
     }
 
     public static void glColorMask(boolean red, boolean green, boolean blue, boolean alpha) {
@@ -430,6 +458,7 @@ public final class Shadow {
         if (skip) glDirty |= D_COLOR_MASK;
         else GL11.glColorMask(red, green, blue, alpha);
         state.putInt(COLOR_MASK, (red ? 1 : 0) | (green ? 2 : 0) | (blue ? 4 : 0) | (alpha ? 8 : 0));
+        ringDirty |= R_COLOR_MASK;
     }
 
     private static void blend(int src, int dst, int srcAlpha, int dstAlpha) {
@@ -437,6 +466,7 @@ public final class Shadow {
         state.putInt(BLEND_DST, dst);
         state.putInt(BLEND_SRC_A, srcAlpha);
         state.putInt(BLEND_DST_A, dstAlpha);
+        ringDirty |= R_BLEND;
     }
 
     public static void glBlendFunc(int src, int dst) {
@@ -478,6 +508,7 @@ public final class Shadow {
         else GL11.glPolygonOffset(factor, units);
         state.putFloat(POLYGON_OFFSET_FACTOR, factor);
         state.putFloat(POLYGON_OFFSET_UNITS, units);
+        ringDirty |= R_VIEWPORT;
     }
 
     public static void glLineWidth(float width) {
@@ -487,7 +518,10 @@ public final class Shadow {
         }
         if (skip) glDirty |= D_LINE;
         else GL11.glLineWidth(width);
-        if (width > 0) state.putFloat(LINE_WIDTH, width);
+        if (width > 0) {
+            state.putFloat(LINE_WIDTH, width);
+            ringDirty |= R_VIEWPORT;
+        }
     }
 
     public static void glShadeModel(int mode) {
@@ -507,7 +541,10 @@ public final class Shadow {
         }
         if (skip) glDirty |= D_MISC;
         else GL11.glLogicOp(op);
-        if (op >= 0x1500 && op <= 0x150f) state.putInt(LOGIC_OP, op);
+        if (op >= 0x1500 && op <= 0x150f) {
+            state.putInt(LOGIC_OP, op);
+            ringDirty |= R_BLEND;
+        }
     }
 
     public static void glColorMaterial(int face, int mode) {
@@ -535,6 +572,7 @@ public final class Shadow {
         state.putInt(VIEWPORT + 4, y);
         state.putInt(VIEWPORT + 8, Math.min(width, maxViewportWidth));
         state.putInt(VIEWPORT + 12, Math.min(height, maxViewportHeight));
+        ringDirty |= R_VIEWPORT;
     }
 
     public static void glScissor(int x, int y, int width, int height) {
@@ -549,6 +587,7 @@ public final class Shadow {
         state.putInt(SCISSOR + 4, y);
         state.putInt(SCISSOR + 8, width);
         state.putInt(SCISSOR + 12, height);
+        ringDirty |= R_VIEWPORT;
     }
 
     // ---- Current vertex attributes ----
@@ -558,6 +597,7 @@ public final class Shadow {
         state.putFloat(COLOR + 4, g);
         state.putFloat(COLOR + 8, b);
         state.putFloat(COLOR + 12, a);
+        ringDirty |= R_COLOR;
         if ((valid & VALID_COLOR) == 0) state.putInt(VALID, valid |= VALID_COLOR);
     }
 
@@ -631,6 +671,7 @@ public final class Shadow {
         state.putFloat(NORMAL, x);
         state.putFloat(NORMAL + 4, y);
         state.putFloat(NORMAL + 8, z);
+        ringDirty |= R_NORMAL;
         if ((valid & VALID_NORMAL) == 0) state.putInt(VALID, valid |= VALID_NORMAL);
     }
 
@@ -638,6 +679,7 @@ public final class Shadow {
         if (target != 0x84c1) return false; // Other units keep their coordinates in OpenGL.
         state.putFloat(LIGHT_TEX_COORD, s);
         state.putFloat(LIGHT_TEX_COORD + 4, t);
+        ringDirty |= R_LIGHT_COORD;
         if ((valid & VALID_LIGHT_COORD) == 0) state.putInt(VALID, valid |= VALID_LIGHT_COORD);
         return true;
     }
@@ -680,11 +722,12 @@ public final class Shadow {
     /** Read back whichever current attributes only OpenGL knows. */
     private static void pullCurrent() {
         if (headless || compiling) return; // A list being compiled would swallow the unit switch.
-        if ((valid & VALID_COLOR) == 0) readFloats(0x0b00, COLOR, 4);
-        if ((valid & VALID_NORMAL) == 0) readFloats(0x0b02, NORMAL, 3);
+        if ((valid & VALID_COLOR) == 0) { readFloats(0x0b00, COLOR, 4); ringDirty |= R_COLOR; }
+        if ((valid & VALID_NORMAL) == 0) { readFloats(0x0b02, NORMAL, 3); ringDirty |= R_NORMAL; }
         if ((valid & VALID_LIGHT_COORD) == 0) {
             if (Matrices.glUnit != 1) GL13.glActiveTexture(0x84c0 + (Matrices.glUnit = 1));
             readFloats(0x0b03, LIGHT_TEX_COORD, 2);
+            ringDirty |= R_LIGHT_COORD;
             if (!skip) Matrices.syncSelectors();
         }
         state.putInt(VALID, valid |= VALID_CURRENT);
@@ -723,11 +766,15 @@ public final class Shadow {
         if (name == 0x0b63) state.putFloat(FOG_PARAMS, value);
         else if (name == 0x0b64) state.putFloat(FOG_PARAMS + 4, value);
         else if (value >= 0) state.putFloat(FOG_PARAMS + 8, value);
+        ringDirty |= R_FOG;
     }
 
     private static boolean fogMode(int name, int value) {
         if (name == 0x0b65) {
-            if (value == 0x2601 || value == 0x0800 || value == 0x0801) state.putInt(FOG_MODE, value);
+            if (value == 0x2601 || value == 0x0800 || value == 0x0801) {
+                state.putInt(FOG_MODE, value);
+                ringDirty |= R_FOG;
+            }
             return true;
         }
         if (name == 0x855a) {
@@ -735,6 +782,7 @@ public final class Shadow {
             if (fogDistance && (value == 0x855b || value == 0x855c || value == 0x2502)) {
                 fogDistanceMode = value;
                 state.putFloat(FOG_PARAMS + 12, value == 0x855b ? 1 : 0);
+                ringDirty |= R_FOG;
             }
             return true;
         }
@@ -779,6 +827,7 @@ public final class Shadow {
         int at = values.position();
         if (name == 0x0b66 && values.remaining() >= 4) {
             for (int i = 0; i < 4; ++i) state.putFloat(FOG_COLOR + i * 4, clamp(values.get(at + i)));
+            ringDirty |= R_FOG;
         } else if ((name == 0x0b62 || name == 0x0b63 || name == 0x0b64) && values.remaining() >= 4) {
             fog(name, values.get(at));
         } else if (values.remaining() < 4 || !fogMode(name, (int) values.get(at))) {
@@ -805,6 +854,7 @@ public final class Shadow {
         state.putFloat(at + 4, y);
         state.putFloat(at + 8, z);
         state.putFloat(at + 12, lightDiffuse[from]);
+        ringDirty |= R_LIGHTS;
     }
 
     private static final float[] eye = new float[4];
@@ -844,6 +894,7 @@ public final class Shadow {
         }
         int at = values.position();
         for (int i = 0; i < 4; ++i) state.putFloat(AMBIENT + i * 4, values.get(at + i));
+        ringDirty |= R_LIGHTS;
         if (skip) glDirty |= D_LIGHTS;
         else GL11.glLightModel(name, values);
     }
@@ -858,11 +909,15 @@ public final class Shadow {
     private static boolean env(int target, int name, int value) {
         if (target != 0x2300 || Matrices.unit != 1) return false;
         if (name == 0x2200) {
-            if (envMode(value)) state.putInt(TEX_ENV_MODE, value);
+            if (envMode(value)) {
+                state.putInt(TEX_ENV_MODE, value);
+                ringDirty |= R_TEX_ENV;
+            }
             return true;
         }
         if (name == 0x8571) {
             state.putInt(TEX_ENV_COMBINE_RGB, value);
+            ringDirty |= R_TEX_ENV;
             return true;
         }
         return false;
@@ -899,6 +954,7 @@ public final class Shadow {
         boolean shadowed = target == 0x2300 && Matrices.unit == 1 && values.remaining() >= 4;
         if (shadowed && name == 0x2201) {
             for (int i = 0; i < 4; ++i) state.putFloat(TEX_ENV_COLOR + i * 4, clamp(values.get(at + i)));
+            ringDirty |= R_TEX_ENV;
         } else if (!shadowed || !env(target, name, (int) values.get(at))) {
             if (owned()) GL11.glTexEnv(target, name, values);
             return;
@@ -917,6 +973,7 @@ public final class Shadow {
             if (owned()) GL11.glBindTexture(target, id);
             return;
         }
+        if (bound[unit] != id) ringDirty |= (unit == 0 ? R_TEX0 : R_TEX1);
         bound[unit] = id;
         state.putInt(unit == 0 ? BOUND_TEX0 : BOUND_TEX1, id);
         if (!skip) {
@@ -930,10 +987,12 @@ public final class Shadow {
             if (bound[unit] == id) {
                 bound[unit] = 0;
                 state.putInt(unit == 0 ? BOUND_TEX0 : BOUND_TEX1, 0);
+                ringDirty |= (unit == 0 ? R_TEX0 : R_TEX1);
             }
             if (glBound[unit] == id) glBound[unit] = 0;
         }
         if (id >= 0 && id < filters.length) filters[id] = 0;
+        if (id >= 0 && id < glFilters.length) glFilters[id] = 0;
     }
 
     /** OpenGL unbinds a deleted texture from every unit of the current context. */
@@ -950,7 +1009,8 @@ public final class Shadow {
 
     // Minification and magnification filters last given to setFilters, by
     // texture name. Zero means unknown.
-    private static int[] filters = new int[0];
+    private static int[] filters = new int[0], glFilters = new int[0];
+    private static boolean filtersDeferred;
     private static final int MAX_FILTERED = 1 << 20;
 
     private static int filteredTexture() {
@@ -974,23 +1034,40 @@ public final class Shadow {
         return true;
     }
 
-    static void filtersSet(int min, int mag) {
+    static void filtersSet(int min, int mag) { filtersSet(min, mag, true); }
+
+    static void filtersSet(int min, int mag, boolean glSynced) {
         int id = filteredTexture();
         if (id <= 0 || id >= MAX_FILTERED) return;
         if (id >= filters.length) filters = java.util.Arrays.copyOf(filters, Math.max(id + 1, filters.length * 2));
-        filters[id] = min << 16 | mag;
+        int packed = min << 16 | mag;
+        filters[id] = packed;
+        if (glSynced) {
+            if (id >= glFilters.length) glFilters = java.util.Arrays.copyOf(glFilters, filters.length);
+            glFilters[id] = packed;
+        } else {
+            filtersDeferred = true;
+        }
     }
 
     private static void filtersChanged(int target) {
         if (target != 0x0de1) return;
         int unit = Matrices.unit;
-        if (unit < 0 || unit >= Matrices.UNITS) java.util.Arrays.fill(filters, 0);
-        else if (bound[unit] > 0 && bound[unit] < filters.length) filters[bound[unit]] = 0;
+        if (unit < 0 || unit >= Matrices.UNITS) {
+            java.util.Arrays.fill(filters, 0);
+            java.util.Arrays.fill(glFilters, 0);
+            filtersDeferred = false;
+        } else {
+            int id = bound[unit];
+            if (id > 0 && id < filters.length) filters[id] = 0;
+            if (id > 0 && id < glFilters.length) glFilters[id] = 0;
+        }
     }
 
     // Sampler state stays in OpenGL. Only the record above is affected.
     public static void glTexParameteri(int target, int name, int value) {
         if (!off()) {
+            CommandRing.flush();
             syncTextureToGL();
             filtersChanged(target);
         }
@@ -999,6 +1076,7 @@ public final class Shadow {
 
     public static void glTexParameterf(int target, int name, float value) {
         if (!off()) {
+            CommandRing.flush();
             syncTextureToGL();
             filtersChanged(target);
         }
@@ -1007,6 +1085,7 @@ public final class Shadow {
 
     public static void glTexParameter(int target, int name, FloatBuffer values) {
         if (!off()) {
+            CommandRing.flush();
             syncTextureToGL();
             filtersChanged(target);
         }
@@ -1015,6 +1094,7 @@ public final class Shadow {
 
     public static void glTexParameter(int target, int name, IntBuffer values) {
         if (!off()) {
+            CommandRing.flush();
             syncTextureToGL();
             filtersChanged(target);
         }
@@ -1127,10 +1207,13 @@ public final class Shadow {
             bound[1] = attribInts[at + 3];
             Matrices.unit = attribInts[at + 5];
             java.util.Arrays.fill(filters, 0); // The bound textures get their old parameters back.
+            java.util.Arrays.fill(glFilters, 0);
+            filtersDeferred = false;
         }
         if ((mask & ENABLE_BIT) != 0) bits = -1;
         enable = (enable & ~bits) | (saved & bits);
         state.putInt(ENABLE, enable);
+        ringDirty = R_ALL;
         Matrices.reselect();
         if (skip) {
             // OpenGL went back to whatever it held at the push, which this class no longer tracks.
@@ -1407,11 +1490,25 @@ public final class Shadow {
      */
     public static void syncToGL() {
         if (!skip || headless || compiling || Thread.currentThread() != thread) return;
+        CommandRing.flush();
         ++syncs;
         int dirty = glDirty;
         glDirty = 0;
         if (dirty != 0) syncGroups(dirty);
         if (enable != glEnable) syncEnables();
+        if (filtersDeferred) {
+            if (glFilters.length < filters.length) glFilters = java.util.Arrays.copyOf(glFilters, filters.length);
+            for (int id = 1; id < filters.length; ++id) {
+                int packed = filters[id];
+                if (packed == 0 || glFilters[id] == packed) continue;
+                if (Matrices.glUnit != 0) GL13.glActiveTexture(0x84c0 + (Matrices.glUnit = 0));
+                if (glBound[0] != id) GL11.glBindTexture(0x0de1, glBound[0] = id);
+                GL11.glTexParameteri(0x0de1, 0x2801, packed >>> 16);
+                GL11.glTexParameteri(0x0de1, 0x2800, packed & 0xFFFF);
+                glFilters[id] = packed;
+            }
+            filtersDeferred = false;
+        }
         for (int unit = 0; unit < Matrices.UNITS; ++unit) {
             if (bound[unit] == glBound[unit]) continue;
             if (Matrices.glUnit != unit) GL13.glActiveTexture(0x84c0 + (Matrices.glUnit = unit));
@@ -1427,6 +1524,17 @@ public final class Shadow {
         int unit = Matrices.unit;
         if (unit >= 0 && unit < Matrices.UNITS && bound[unit] != glBound[unit])
             GL11.glBindTexture(0x0de1, glBound[unit] = bound[unit]);
+        if (filtersDeferred && unit >= 0 && unit < Matrices.UNITS) {
+            int id = bound[unit];
+            if (id > 0 && id < filters.length && filters[id] != 0
+                    && (id >= glFilters.length || glFilters[id] != filters[id])) {
+                int packed = filters[id];
+                GL11.glTexParameteri(0x0de1, 0x2801, packed >>> 16);
+                GL11.glTexParameteri(0x0de1, 0x2800, packed & 0xFFFF);
+                if (id >= glFilters.length) glFilters = java.util.Arrays.copyOf(glFilters, filters.length);
+                glFilters[id] = packed;
+            }
+        }
     }
 
     /** Copy the current matrices into the block and resolve any value left in OpenGL. */
@@ -1548,7 +1656,10 @@ public final class Shadow {
         valid = VALID_LIVE | VALID_CURRENT;
         state.putInt(VALID, valid);
         glDirty = 0;
+        ringDirty = R_ALL;
         java.util.Arrays.fill(filters, 0);
+        java.util.Arrays.fill(glFilters, 0);
+        filtersDeferred = false;
         int limit = integer(0x0d35), depth = integer(0x0bb0);
         if (limit > 0) {
             attribLimit = limit;

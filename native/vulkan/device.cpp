@@ -305,6 +305,11 @@ std::string Renderer::init(Display *display, Window window, bool synchronized, b
     for (auto &f : frames) {
         createFrame(f);
         f.multi.resize(65536);
+        if (entityReady) {
+            f.poseTasks.resize(MAX_INSTANCES);
+            f.poseParents.resize(16384);
+            f.poseTemplates.resize(8192);
+        }
         if (clipTerrain) {
             f.views.resize(128);
             f.jobs.resize(2048);
@@ -538,6 +543,10 @@ void Renderer::cleanup() {
         if (shadowReads || shadowAuditChecks)
             std::fprintf(stderr, "[TerrainVK] shadow state reads=%llu auditChecks=%llu\n",
                          (unsigned long long)shadowReads, (unsigned long long)shadowAuditChecks);
+        if (ringFlushes)
+            std::fprintf(stderr, "[TerrainVK] ring flushes=%llu commands=%llu avgCmdsPerFlush=%.1f poseOffloads=%llu\n",
+                         (unsigned long long)ringFlushes, (unsigned long long)ringCommands,
+                         double(ringCommands) / double(ringFlushes), (unsigned long long)ringPoseOffloads);
         if (colorHints || lightHints || textureHints)
             std::fprintf(stderr, "[TerrainVK] model state checks=%lu/%lu/%lu\n", colorHints, lightHints, textureHints);
         if (filterChecks) std::fprintf(stderr, "[TerrainVK] sampler checks=%llu\n", (unsigned long long)filterChecks);

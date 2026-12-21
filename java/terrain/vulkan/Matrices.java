@@ -320,6 +320,16 @@ public final class Matrices {
         state.putInt(stampAt, stamp);
     }
 
+    static void writeModelView(ByteBuffer dst, int pos) { writeMatrix(modelView, dst, pos); }
+    static void writeProjection(ByteBuffer dst, int pos) { writeMatrix(projection, dst, pos); }
+    static void writeTexture(int unit, ByteBuffer dst, int pos) { writeMatrix(texture[unit], dst, pos); }
+
+    private static void writeMatrix(Stack stack, ByteBuffer dst, int pos) {
+        float[] m = stack.m;
+        int from = stack.top * 16;
+        for (int i = 0; i < 16; ++i) dst.putFloat(pos + i * 4, m[from + i]);
+    }
+
     // ---- Selectors ----
 
     public static void glMatrixMode(int value) {
