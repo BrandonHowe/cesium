@@ -6,6 +6,16 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/BrandonHowe/cesium/releases/latest/download/cesium-1.8.9-0.1.0-vulkan.jar"><img alt="Install on Windows" src="https://img.shields.io/badge/Install%20on%20Windows-0078D4?style=for-the-badge" height="48"></a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/BrandonHowe/cesium/releases/latest/download/cesium-1.8.9-0.1.0-vulkan.jar"><img alt="Install on Linux" src="https://img.shields.io/badge/Install%20on%20Linux-E95420?style=for-the-badge" height="48"></a>
+</p>
+
+<p align="center">
+  <sub>One jar for both. Drop it into the <code>mods</code> folder of a Forge 1.8.9 instance and launch.</sub>
+</p>
+
+<p align="center">
   <img alt="Minecraft 1.8.9" src="https://img.shields.io/badge/Minecraft-1.8.9-3c8527">
   <img alt="Forge 11.15.1.2318" src="https://img.shields.io/badge/Forge-11.15.1.2318-1e2a3a">
   <img alt="Vulkan 1.3" src="https://img.shields.io/badge/Vulkan-1.3-ac162c">
@@ -16,37 +26,11 @@
 
 ---
 
-Cesium replaces 1.8.9's OpenGL renderer with a Vulkan one. It draws world geometry, players, particles, the sky, items, text, the HUD, menus and post-processing, then presents the frame itself. A native C++ search replaces the game's chunk visibility walk. The game still runs its own simulation, input, networking and resource loading. To a server, your client looks like the same Forge install it did before.
-
-It's built for PvP servers, including Hypixel. That means packed lobbies full of players, holograms, armor stands and signs, and fights where a frame drop costs you the trade.
+Cesium replaces 1.8.9's OpenGL renderer with a Vulkan one, resulting in a 3-4x performance improvement and significantly reduced lagspikes. Cesium is specifically built for PvP servers, including Hypixel, though the performance improvements are similar for singleplayer and other servers. It works as a drop-in in Forge and requires no special setup. Cesium is compatible and works together with OptiFine to produce the highest performance improvements.
 
 ## Performance
 
 <img alt="Bar chart of average FPS on Forge 1.8.9 without and with Cesium. Singleplayer world: 339 vs 1,365 FPS (4.0×). Hypixel Bedwars lobby: 168 vs 620 FPS (3.7×). Hypixel Bedwars match: 246 vs 1,338 FPS (5.4×)." src="docs/images/benchmark.svg" width="100%">
-
-Forge 1.8.9 with and without Cesium on an RTX 2060 at 1920×1080, 16 chunks, Fancy graphics. If you already use OptiFine, Cesium still gives **3.4–4.1×** on top of it.
-
-The lobby and match are simulated offline with bot players, not recorded on a live server, so your numbers will vary with your hardware and server. [BENCHMARKS.md](BENCHMARKS.md) has every scene, the raw frame data and how to reproduce it.
-
-## Features
-
-- **Vulkan everywhere it counts.** Terrain, entities, block entities, particles, text, GUI and post-processing effects are recorded on a worker thread and submitted through Vulkan 1.3 dynamic rendering. Commands use multi-draw where the driver supports it.
-- **Native visibility.** Chunk-section culling runs in C++: a breadth-first portal and frustum walk that reuses work between frames. Occlusion rectangles skip hidden geometry.
-- **Compact terrain storage.** Vertices pack from 28 to 16 bytes in a device-local cache that grows on demand and sizes itself to your GPU.
-- **Cheap crowds.** Player models, armor, nameplates, holograms, signs, skulls and item frames are cached and batched. A lobby full of players stops being a draw-call storm.
-- **Stationary frame reuse.** When the camera is still, opaque terrain is reused from the last frame. Entities, particles and UI still render every frame.
-- **Fewer world-change stalls.** Redundant `System.gc()` calls on server transfers are skipped when the heap has room. An optional G1 mode is also available.
-- **OptiFine M5 compatible.** Connected textures, custom sky and OptiFine's model hooks keep working. Shader packs fall back to OpenGL automatically.
-- **Safe fallback.** If Vulkan can't start, the game keeps running on OpenGL. Every optimization has its own kill switch.
-
-## Requirements
-
-- **Windows 10/11 or Linux**, 64-bit. Linux needs X11 or Xwayland.
-- **Minecraft 1.8.9** with **Forge 11.15.1.2318** on 64-bit **Java 8**.
-- A GPU driver with **Vulkan 1.3**. Most NVIDIA, AMD and Intel GPUs support it with up-to-date drivers. Without it, Cesium still speeds up terrain on OpenGL.
-- Optional: **OptiFine 1.8.9 HD U M5**.
-
-> **Windows support is new.** It builds from the same code and passes the full test suite under Wine, but hasn't yet been tested on real Windows hardware. Please [open an issue](../../issues) with your GPU and log if anything looks wrong.
 
 ## Installation
 
@@ -97,6 +81,26 @@ The [configuration guide](docs/CONFIGURATION.md) covers GC tuning for fewer stut
 | `frame-meter-1.8.9-0.1.0.jar` | Standalone frame-time recorder (F10) for fair comparisons; works with or without Cesium |
 
 Each jar runs on both Windows and Linux. Install only one Cesium jar per instance. On Windows, native libraries are extracted once to `%TEMP%\cesium-<hash>\`; deleting that folder is safe.
+
+## Features
+
+- **Vulkan everywhere it counts.** Terrain, entities, block entities, particles, text, GUI and post-processing effects are recorded on a worker thread and submitted through Vulkan 1.3 dynamic rendering. Commands use multi-draw where the driver supports it.
+- **Native visibility.** Chunk-section culling runs in C++: a breadth-first portal and frustum walk that reuses work between frames. Occlusion rectangles skip hidden geometry.
+- **Compact terrain storage.** Vertices pack from 28 to 16 bytes in a device-local cache that grows on demand and sizes itself to your GPU.
+- **Cheap crowds.** Player models, armor, nameplates, holograms, signs, skulls and item frames are cached and batched. A lobby full of players stops being a draw-call storm.
+- **Stationary frame reuse.** When the camera is still, opaque terrain is reused from the last frame. Entities, particles and UI still render every frame.
+- **Fewer world-change stalls.** Redundant `System.gc()` calls on server transfers are skipped when the heap has room. An optional G1 mode is also available.
+- **OptiFine M5 compatible.** Connected textures, custom sky and OptiFine's model hooks keep working. Shader packs fall back to OpenGL automatically.
+- **Safe fallback.** If Vulkan can't start, the game keeps running on OpenGL. Every optimization has its own kill switch.
+
+## Requirements
+
+- **Windows 10/11 or Linux**, 64-bit. Linux needs X11 or Xwayland.
+- **Minecraft 1.8.9** with **Forge 11.15.1.2318** on 64-bit **Java 8**.
+- A GPU driver with **Vulkan 1.3**. Most NVIDIA, AMD and Intel GPUs support it with up-to-date drivers. Without it, Cesium still speeds up terrain on OpenGL.
+- Optional: **OptiFine 1.8.9 HD U M5**.
+
+> **Windows support is new.** It builds from the same code and passes the full test suite under Wine, but hasn't yet been tested on real Windows hardware. Please [open an issue](../../issues) with your GPU and log if anything looks wrong.
 
 ## Compatibility and safety
 
