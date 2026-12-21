@@ -26,7 +26,9 @@ final class NativeWalk {
     private final ByteBuffer order;
     private final Subset[] subsets = new Subset[5];
     private final RenderChunk[] original;
-    private List<?> source;
+    private List<?> source, adoptedSource;
+    private int adoptedCount;
+    private boolean adoptedIndexed;
     private final int width;
     private final RenderChunk[] chunks;
     private final ArrayList<RenderChunk> changed = new ArrayList<>();
@@ -45,6 +47,10 @@ final class NativeWalk {
     private long lastPortals;
 
     NativeWalk(int width, RenderChunk[] chunks, int[] adjacent) {
+        this(width, chunks, adjacent, attach(chunks));
+    }
+
+    NativeWalk(int width, RenderChunk[] chunks, int[] adjacent, int[] stamps) {
         this.width = width;
         this.chunks = chunks;
         grid = Geometry.direct(chunks.length * NODE);
@@ -52,7 +58,7 @@ final class NativeWalk {
         order = Geometry.direct(chunks.length * 13 + (chunks.length + 1) * subsets.length * Integer.BYTES);
         for (int i = 0; i < subsets.length; ++i) subsets[i] = new Subset(i);
         layers = new byte[chunks.length];
-        stamps = attach(chunks);
+        this.stamps = stamps;
         tables = terrain.vulkan.Vulkan.layers() && !Boolean.getBoolean("nativeterrain.noGather")
                 ? new LayerTable(chunks) : null;
         for (int i = 0; i < adjacent.length; ++i)
@@ -173,10 +179,54 @@ final class NativeWalk {
         return true;
     }
 
+    boolean canPreindex() { return stamps != null && supported; }
+
+    void clearAdopt() {
+        adoptedSource = null;
+        adoptedCount = 0;
+        adoptedIndexed = false;
+    }
+
+    void beginAdopt() {
+        clearAdopt();
+        for (Subset list : subsets) list.length = 0;
+    }
+
+    // Record each renderInfos entry as M5Queue drains into it. Because the
+    // output index never exceeds the traversal read index, slot writes never
+    // clobber unread entries in order.
+    void addAdopted(int outIndex, int slot, int mask) {
+        order.putInt(outIndex * 8, slot);
+        for (int bits = mask & 31; bits != 0; bits &= bits - 1) {
+            Subset list = subsets[Integer.numberOfTrailingZeros(bits)];
+            order.putInt(list.offset + list.length++ * Integer.BYTES, outIndex);
+        }
+    }
+
+    void finishAdopt(List<?> source, int length, boolean indexed) {
+        count = length;
+        adoptedSource = source;
+        adoptedCount = length;
+        adoptedIndexed = indexed;
+        if (indexed) {
+            for (int i = 0; i < subsets.length; ++i)
+                order.putInt(12 * chunks.length + Integer.BYTES * i, subsets[i].length);
+        }
+    }
+
     // The M5 render list is a subset of the queue. Once the visibility pass
     // has finished, index exactly those objects in their original order.
     boolean adopt(List<?> source) {
         if (stamps == null || source.size() > chunks.length || !supported) return false;
+        if (adoptedSource == source && adoptedCount == source.size()) {
+            if (!pending && adoptedIndexed) return true;
+            if (pending) update();
+            if (!supported) return false;
+            indexLayers();
+            adoptedIndexed = true;
+            return true;
+        }
+        clearAdopt();
         if (pending) update();
         if (!supported) return false;
         count = source.size();
@@ -234,6 +284,24 @@ final class NativeWalk {
     int size() { return count; }
     int slot(int i) { return order.getInt(i * 8); }
     int route(int i) { return order.getInt(i * 8 + 4); }
+
+    void setTraversalForTest(int total, int[] slots, int[] routes) {
+        count = total;
+        rejected = 0;
+        pending = false;
+        rebuild = false;
+        supported = true;
+        for (int i = 0; i < total; ++i) {
+            order.putInt(i * 8, slots[i]);
+            order.putInt(i * 8 + 4, routes[i]);
+        }
+    }
+
+    int subsetCountForTest(int layer) { return order.getInt(12 * chunks.length + Integer.BYTES * layer); }
+
+    int subsetEntryForTest(int layer, int index) {
+        return order.getInt(subsets[layer].offset + index * Integer.BYTES);
+    }
 
     boolean gather(IntBuffer out, int layer, int expected, double x, double y, double z, double guard,
                    double cameraX, double cameraY, double cameraZ) {
