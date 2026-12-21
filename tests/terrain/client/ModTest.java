@@ -336,6 +336,7 @@ public final class ModTest {
                 if (!(insn instanceof MethodInsnNode)) continue;
                 MethodInsnNode call = (MethodInsnNode) insn;
                 if (!call.owner.startsWith("terrain/client/")) continue;
+                if (call.owner.equals("terrain/client/SpikeProf")) continue;
                 if (call.name.equals("<init>")) created++;
                 else if (call.name.equals("onMove")) moved++;
                 else hooks.add(call.name);
@@ -535,6 +536,7 @@ public final class ModTest {
         if (nativeBuild) WalkTest.run();
         if (nativeBuild) GatherTest.run();
         TickOptTest.run();
+        SpikeProfTest.run();
         transform("net.minecraftforge.client.ForgeHooksClient", -1);
         transform("chunk.RenderChunk", 1);
         transform("RenderGlobal", 2);
