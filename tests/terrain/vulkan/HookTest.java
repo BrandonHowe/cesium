@@ -27,7 +27,7 @@ public final class HookTest {
     private final Set<String> covered = new HashSet<>();
     private int classes, calls, occupancyHooks, particles, shadows, layouts;
     private int dirtyWrites, rebuildFilters, viewUpdates, eventHooks, hologramHooks, lightHooks, frameHooks;
-    private int armorFastHooks, heldFastHooks, layerSkipHooks, belowNameHooks;
+    private int armorFastHooks, heldFastHooks, headFastHooks, layerSkipHooks, belowNameHooks;
 
     private void inspect(String name, byte[] bytes) {
         String mapped = name.replace('/', '.');
@@ -79,10 +79,15 @@ public final class HookTest {
                         throw new AssertionError("Misplaced armor fast hook in " + mapped);
                     armorFastHooks++;
                 } else if ("terrain/vulkan/ItemMeshes".equals(m.owner)) {
-                    if (!"renderHeldItem".equals(m.name) || !name.endsWith("/LayerHeldItem")
-                            || !"func_177141_a".equals(((MethodNode) o).name))
-                        throw new AssertionError("Misplaced held item hook in " + mapped);
-                    heldFastHooks++;
+                    if ("renderHeldItem".equals(m.name) && name.endsWith("/LayerHeldItem")
+                            && "func_177141_a".equals(((MethodNode) o).name)) {
+                        heldFastHooks++;
+                    } else if ("renderCustomHead".equals(m.name) && name.endsWith("/LayerCustomHead")
+                            && "func_177141_a".equals(((MethodNode) o).name)) {
+                        headFastHooks++;
+                    } else {
+                        throw new AssertionError("Misplaced item mesh hook in " + mapped + " " + m.name);
+                    }
                 } else if ("terrain/vulkan/Players".equals(m.owner)) {
                     if ("renderLayers".equals(m.name) && name.endsWith("/RendererLivingEntity")
                             && "func_177093_a".equals(((MethodNode) o).name)) layerSkipHooks++;
@@ -147,6 +152,7 @@ public final class HookTest {
         Wave3ATest.run();
         Wave5ATest.run();
         terrain.launch.TickHooksTest.run();
+        Wave6BTest.run();
         // A stock entity only formats its own name. A player and a villager
         // build theirs from a team or a profession and keep the game's path.
         if (!Names.stock(net.minecraft.entity.item.EntityArmorStand.class)
@@ -171,6 +177,7 @@ public final class HookTest {
         if (test.frameHooks != 1) throw new AssertionError("Item frame holder hooks count " + test.frameHooks);
         if (test.armorFastHooks != 1) throw new AssertionError("Armor fast hook count " + test.armorFastHooks);
         if (test.heldFastHooks != 1) throw new AssertionError("Held item fast hook count " + test.heldFastHooks);
+        if (test.headFastHooks != 1) throw new AssertionError("Custom head fast hook count " + test.headFastHooks);
         if (test.layerSkipHooks != 1) throw new AssertionError("Player layer skip hook count " + test.layerSkipHooks);
         if (test.belowNameHooks != 1) throw new AssertionError("Below-name score hook count " + test.belowNameHooks);
         for (String name : Arrays.asList("start", "update", "destroy", "activeTexture", "beginSky", "endSky", "glBegin", "glDrawArrays", "glColor4f",
