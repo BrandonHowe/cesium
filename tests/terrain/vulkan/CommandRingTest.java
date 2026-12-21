@@ -1,0 +1,432 @@
+package terrain.vulkan;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Headless unit tests for CommandRing binary encoding, fine-grained state deltas,
+ * modelview parent deduplication, overflow flushing, command ordering, inline quads,
+ * filters, and warm plate cache invalidation.
+ */
+public final class CommandRingTest {
+    private static int checks;
+
+    private static void require(boolean ok, String what) {
+        ++checks;
+        if (!ok) throw new AssertionError(what);
+    }
+
+    private static void same(int expected, int actual, String what) {
+        ++checks;
+        if (expected != actual) throw new AssertionError(what + " expected " + expected + " but was " + actual);
+    }
+
+    private static void near(float expected, float actual, String what) {
+        ++checks;
+        if (!(Math.abs(expected - actual) <= 1e-5f))
+            throw new AssertionError(what + " expected " + expected + " but was " + actual);
+    }
+
+    private static final class RecordedOp {
+        final int opcode;
+        final int arg;
+        final byte[] payload;
+        RecordedOp(int opcode, int arg, byte[] payload) {
+            this.opcode = opcode;
+            this.arg = arg;
+            this.payload = payload;
+        }
+    }
+
+    private static final class RecordingSink implements CommandRing.Sink {
+        int flushes;
+        final List<RecordedOp> ops = new ArrayList<RecordedOp>();
+
+        @Override
+        public void submit(ByteBuffer buf, int bytes) {
+            require(bytes > 0 && (bytes & 3) == 0, "Aligned non-empty submission");
+            ++flushes;
+            int p = 0;
+            while (p < bytes) {
+                int hdr = buf.getInt(p);
+                p += 4;
+                int op = hdr & 0xFF;
+                int arg = hdr >>> 8;
+                int len;
+                switch (op) {
+                    case CommandRing.OP_STATE_DELTA:
+                        len = stateDeltaBytes(arg);
+                        break;
+                    case CommandRing.OP_MV_PARENT:
+                        len = 64;
+                        break;
+                    case CommandRing.OP_POSE:
+                        len = 28;
+                        break;
+                    case CommandRing.OP_PLAY:
+                        len = 4;
+                        break;
+                    case CommandRing.OP_PLATE:
+                        len = 16;
+                        break;
+                    case CommandRing.OP_FILTERS:
+                        len = 12;
+                        break;
+                    case CommandRing.OP_QUADS: {
+                        int fmt = arg & 7;
+                        int stride = fmt == 5 ? 24 : 12 + (fmt << 2);
+                        int count = arg >>> 3;
+                        len = stride * count;
+                        break;
+                    }
+                    default:
+                        throw new AssertionError("Unknown opcode " + op);
+                }
+                require(p + len <= bytes, "Payload fits in submission for op " + op);
+                byte[] copy = new byte[len];
+                for (int i = 0; i < len; ++i) copy[i] = buf.get(p + i);
+                ops.add(new RecordedOp(op, arg, copy));
+                p += len;
+            }
+            same(bytes, p, "Exact decode end");
+        }
+
+        void clear() {
+            flushes = 0;
+            ops.clear();
+        }
+    }
+
+    private static int stateDeltaBytes(int mask) {
+        int n = 0;
+        if ((mask & CommandRing.SD_ENABLE) != 0) n += 4;
+        if ((mask & CommandRing.SD_COLOR) != 0) n += 16;
+        if ((mask & CommandRing.SD_LIGHT_COORD) != 0) n += 8;
+        if ((mask & CommandRing.SD_NORMAL) != 0) n += 12;
+        if ((mask & CommandRing.SD_TEX0) != 0) n += 4;
+        if ((mask & CommandRing.SD_TEX1) != 0) n += 4;
+        if ((mask & CommandRing.SD_ALPHA) != 0) n += 8;
+        if ((mask & CommandRing.SD_DEPTH) != 0) n += 8;
+        if ((mask & CommandRing.SD_CULL) != 0) n += 8;
+        if ((mask & CommandRing.SD_BLEND) != 0) n += 20;
+        if ((mask & CommandRing.SD_COLOR_MASK) != 0) n += 4;
+        if ((mask & CommandRing.SD_TEX_ENV) != 0) n += 24;
+        if ((mask & CommandRing.SD_LIGHTS) != 0) n += 48;
+        if ((mask & CommandRing.SD_FOG) != 0) n += 36;
+        if ((mask & CommandRing.SD_VIEWPORT) != 0) n += 44;
+        if ((mask & CommandRing.SD_PROJECTION) != 0) n += 64;
+        if ((mask & CommandRing.SD_TEX_MAT0) != 0) n += 64;
+        if ((mask & CommandRing.SD_TEX_MAT1) != 0) n += 64;
+        return n;
+    }
+
+    private static ByteBuffer wrap(byte[] data) {
+        return ByteBuffer.wrap(data).order(ByteOrder.nativeOrder());
+    }
+
+    private static void testInitialAndDedup() {
+        Shadow.headless();
+        RecordingSink sink = new RecordingSink();
+        CommandRing.startTest(sink, 64 * 1024);
+        try {
+            // First pose emits full SD_ALL delta + OP_MV_PARENT + OP_POSE.
+            CommandRing.enqueuePose(42, 1.5f, -2.5f, 3.0f, 0.1f, 0.2f, 0.3f);
+            // Second & third sibling poses with unchanged state and MV emit ONLY OP_POSE!
+            CommandRing.enqueuePose(43, 0f, 0f, 0f, 0.4f, 0.5f, 0.6f);
+            CommandRing.enqueuePose(44, 2f, 4f, 6f, 0f, 0f, 0f);
+            same(0, sink.flushes, "No premature flush");
+            CommandRing.flush();
+            same(1, sink.flushes, "Single flush");
+            same(5, sink.ops.size(), "Initial full delta + MV + 3 poses");
+            same(CommandRing.OP_STATE_DELTA, sink.ops.get(0).opcode, "Op 0 is STATE_DELTA");
+            same(CommandRing.SD_ALL, sink.ops.get(0).arg, "Op 0 mask is SD_ALL");
+            same(CommandRing.MAX_STATE_DELTA_BYTES - 4, sink.ops.get(0).payload.length, "Full delta payload length");
+            same(CommandRing.OP_MV_PARENT, sink.ops.get(1).opcode, "Op 1 is MV_PARENT");
+            same(CommandRing.OP_POSE, sink.ops.get(2).opcode, "Op 2 is POSE");
+            same(CommandRing.OP_POSE, sink.ops.get(3).opcode, "Op 3 is POSE (no delta/MV)");
+            same(CommandRing.OP_POSE, sink.ops.get(4).opcode, "Op 4 is POSE (no delta/MV)");
+
+            ByteBuffer p0 = wrap(sink.ops.get(2).payload);
+            same(42, p0.getInt(0), "Pose 0 id");
+            near(1.5f, p0.getFloat(4), "Pose 0 x");
+            near(-2.5f, p0.getFloat(8), "Pose 0 y");
+            near(3.0f, p0.getFloat(12), "Pose 0 z");
+            near(0.1f, p0.getFloat(16), "Pose 0 pitch");
+            near(0.2f, p0.getFloat(20), "Pose 0 yaw");
+            near(0.3f, p0.getFloat(24), "Pose 0 roll");
+        } finally {
+            CommandRing.stopTest();
+        }
+    }
+
+    private static void testFineGrainedDeltasAndMatrices() {
+        Shadow.headless();
+        RecordingSink sink = new RecordingSink();
+        CommandRing.startTest(sink, 64 * 1024);
+        try {
+            // Prime initial state.
+            CommandRing.enqueuePlay(1);
+            CommandRing.flush();
+            sink.clear();
+
+            // 1. Color only.
+            Shadow.glColor4f(0.25f, 0.5f, 0.75f, 0.9f);
+            CommandRing.enqueuePlay(2);
+            // 2. Bind texture 77, then re-bind same texture 77 (no-op on second draw).
+            Shadow.glBindTexture(0x0de1, 77);
+            CommandRing.enqueuePlay(3);
+            Shadow.glBindTexture(0x0de1, 77);
+            CommandRing.enqueuePlay(4);
+            // 3. Enable GL_BLEND (change), then enable GL_BLEND again (no-op).
+            Shadow.glEnable(0x0be2);
+            CommandRing.enqueuePlay(5);
+            Shadow.glEnable(0x0be2);
+            CommandRing.enqueuePlay(6);
+            // 4. Translate modelview -> emits OP_MV_PARENT only (no STATE_DELTA).
+            Matrices.glTranslatef(10f, 20f, 30f);
+            CommandRing.enqueuePlay(7);
+            // 5. Modify projection matrix -> emits SD_PROJECTION only.
+            Matrices.glMatrixMode(Matrices.GL_PROJECTION);
+            Matrices.glScalef(2f, 3f, 4f);
+            Matrices.glMatrixMode(Matrices.GL_MODELVIEW);
+            CommandRing.enqueuePlay(8);
+            // 6. Modify texture matrix 0 and 1.
+            Matrices.glMatrixMode(Matrices.GL_TEXTURE);
+            Matrices.glTranslatef(0.5f, 0.25f, 0f);
+            Matrices.glActiveTexture(0x84c1);
+            Matrices.glScalef(0.5f, 0.5f, 1f);
+            Matrices.glActiveTexture(0x84c0);
+            Matrices.glMatrixMode(Matrices.GL_MODELVIEW);
+            CommandRing.enqueuePlay(9);
+
+            CommandRing.flush();
+            same(1, sink.flushes, "All batched in 1 flush");
+
+            int idx = 0;
+            // Color delta + play(2)
+            same(CommandRing.OP_STATE_DELTA, sink.ops.get(idx).opcode, "Color delta op");
+            same(CommandRing.SD_COLOR, sink.ops.get(idx).arg, "Only SD_COLOR set");
+            ByteBuffer col = wrap(sink.ops.get(idx++).payload);
+            near(0.25f, col.getFloat(0), "r");
+            near(0.5f, col.getFloat(4), "g");
+            near(0.75f, col.getFloat(8), "b");
+            near(0.9f, col.getFloat(12), "a");
+            same(CommandRing.OP_PLAY, sink.ops.get(idx).opcode, "Play 2");
+            same(2, wrap(sink.ops.get(idx++).payload).getInt(0), "Play 2 id");
+
+            // Tex0 delta + play(3)
+            same(CommandRing.OP_STATE_DELTA, sink.ops.get(idx).opcode, "Tex0 delta op");
+            same(CommandRing.SD_TEX0, sink.ops.get(idx).arg, "Only SD_TEX0 set");
+            same(77, wrap(sink.ops.get(idx++).payload).getInt(0), "Tex0 id 77");
+            same(CommandRing.OP_PLAY, sink.ops.get(idx++).opcode, "Play 3");
+            // Redundant bind 77 emitted NO delta -> directly play(4)!
+            same(CommandRing.OP_PLAY, sink.ops.get(idx).opcode, "Play 4 without delta");
+            same(4, wrap(sink.ops.get(idx++).payload).getInt(0), "Play 4 id");
+
+            // Enable delta + play(5)
+            same(CommandRing.OP_STATE_DELTA, sink.ops.get(idx).opcode, "Enable delta op");
+            same(CommandRing.SD_ENABLE, sink.ops.get(idx++).arg, "Only SD_ENABLE set");
+            same(CommandRing.OP_PLAY, sink.ops.get(idx++).opcode, "Play 5");
+            // Redundant enable emitted NO delta -> directly play(6)!
+            same(CommandRing.OP_PLAY, sink.ops.get(idx++).opcode, "Play 6 without delta");
+
+            // MV_PARENT + play(7)
+            same(CommandRing.OP_MV_PARENT, sink.ops.get(idx).opcode, "MV_PARENT after translate");
+            ByteBuffer mv = wrap(sink.ops.get(idx++).payload);
+            near(10f, mv.getFloat(12 * 4), "mv tx");
+            near(20f, mv.getFloat(13 * 4), "mv ty");
+            near(30f, mv.getFloat(14 * 4), "mv tz");
+            same(CommandRing.OP_PLAY, sink.ops.get(idx++).opcode, "Play 7");
+
+            // Projection delta + play(8)
+            same(CommandRing.OP_STATE_DELTA, sink.ops.get(idx).opcode, "Proj delta");
+            same(CommandRing.SD_PROJECTION, sink.ops.get(idx).arg, "Only SD_PROJECTION");
+            ByteBuffer proj = wrap(sink.ops.get(idx++).payload);
+            near(2f, proj.getFloat(0), "proj sx");
+            near(3f, proj.getFloat(5 * 4), "proj sy");
+            near(4f, proj.getFloat(10 * 4), "proj sz");
+            same(CommandRing.OP_PLAY, sink.ops.get(idx++).opcode, "Play 8");
+
+            // TexMat0 + TexMat1 delta + play(9)
+            same(CommandRing.OP_STATE_DELTA, sink.ops.get(idx).opcode, "TexMat delta");
+            same(CommandRing.SD_TEX_MAT0 | CommandRing.SD_TEX_MAT1, sink.ops.get(idx++).arg, "SD_TEX_MAT0|1");
+            same(CommandRing.OP_PLAY, sink.ops.get(idx++).opcode, "Play 9");
+            same(sink.ops.size(), idx, "All ops consumed");
+        } finally {
+            CommandRing.stopTest();
+        }
+    }
+
+    private static void testAllStateGroupsAndOpcodes() {
+        Shadow.headless();
+        RecordingSink sink = new RecordingSink();
+        CommandRing.startTest(sink, 64 * 1024);
+        try {
+            CommandRing.enqueuePlay(1);
+            CommandRing.flush();
+            sink.clear();
+
+            // Touch every remaining state group.
+            Shadow.glMultiTexCoord2f(0x84c1, 240f, 16f);
+            Shadow.glNormal3f(0f, 1f, 0f);
+            Shadow.glAlphaFunc(0x0204, 0.5f);
+            Shadow.glDepthFunc(0x0203);
+            Shadow.glDepthMask(false);
+            Shadow.glCullFace(0x0404);
+            Shadow.glFrontFace(0x0900);
+            Shadow.glBlendFuncSeparate(0x0302, 0x0303, 1, 0);
+            Shadow.glLogicOp(0x1506);
+            Shadow.glColorMask(true, false, true, false);
+            Matrices.glActiveTexture(0x84c1);
+            Shadow.glBindTexture(0x0de1, 99);
+            Shadow.glTexEnvi(0x2300, 0x2200, 0x8570);
+            Shadow.glTexEnvi(0x2300, 0x8571, 0x8575);
+            FloatBuffer fb = ByteBuffer.allocateDirect(16).order(ByteOrder.nativeOrder()).asFloatBuffer();
+            fb.put(new float[] {1f, 0f, 0f, 0.3f}).flip();
+            Shadow.glTexEnv(0x2300, 0x2201, fb);
+            Matrices.glActiveTexture(0x84c0);
+            Shadow.glLightModel(0x0b53, fb);
+            Shadow.glFogi(0x0b65, 0x2601);
+            Shadow.glFogf(0x0b63, 10f);
+            Shadow.glViewport(0, 0, 1920, 1080);
+            Shadow.glScissor(10, 20, 300, 400);
+            Shadow.glLineWidth(2.5f);
+            Shadow.glPolygonOffset(-1f, -2f);
+
+            // OP_PLATE with negative y = -10.
+            CommandRing.enqueuePlate(100, 101, 55, 320, -10);
+            // OP_FILTERS.
+            CommandRing.enqueueFilters(55, 0x2600, 0x2601);
+            // OP_QUADS (stride 28, 4 verts = 112 bytes).
+            ByteBuffer qsrc = ByteBuffer.allocateDirect(256).order(ByteOrder.nativeOrder());
+            for (int i = 0; i < 112; i += 4) qsrc.putInt(i, 0x10203000 + i);
+            qsrc.position(12).limit(200);
+            CommandRing.enqueueQuads(qsrc, 28, 4);
+            same(12, qsrc.position(), "OP_QUADS preserves src position");
+            same(200, qsrc.limit(), "OP_QUADS preserves src limit");
+
+            CommandRing.flush();
+            same(1, sink.flushes, "1 flush");
+            same(4, sink.ops.size(), "STATE_DELTA + PLATE + FILTERS + QUADS");
+
+            int expectedMask = CommandRing.SD_LIGHT_COORD | CommandRing.SD_NORMAL | CommandRing.SD_TEX1
+                    | CommandRing.SD_ALPHA | CommandRing.SD_DEPTH | CommandRing.SD_CULL | CommandRing.SD_BLEND
+                    | CommandRing.SD_COLOR_MASK | CommandRing.SD_TEX_ENV | CommandRing.SD_LIGHTS
+                    | CommandRing.SD_FOG | CommandRing.SD_VIEWPORT;
+            same(expectedMask, sink.ops.get(0).arg, "All touched delta bits present");
+
+            same(CommandRing.OP_PLATE, sink.ops.get(1).opcode, "OP_PLATE");
+            ByteBuffer plate = wrap(sink.ops.get(1).payload);
+            same(100, plate.getInt(0), "plate dim");
+            same(101, plate.getInt(4), "plate bright");
+            same(55, plate.getInt(8), "plate tex");
+            int packed = plate.getInt(12);
+            same(320, (short) (packed & 0xFFFF), "plate half");
+            same(-10, (short) (packed >> 16), "plate y (-10)");
+
+            same(CommandRing.OP_FILTERS, sink.ops.get(2).opcode, "OP_FILTERS");
+            ByteBuffer flt = wrap(sink.ops.get(2).payload);
+            same(55, flt.getInt(0), "filters tex");
+            same(0x2600, flt.getInt(4), "filters min");
+            same(0x2601, flt.getInt(8), "filters mag");
+
+            same(CommandRing.OP_QUADS, sink.ops.get(3).opcode, "OP_QUADS");
+            same(4, sink.ops.get(3).arg & 7, "quads stride=28 fmt=4");
+            same(4, sink.ops.get(3).arg >>> 3, "quads count=4");
+            ByteBuffer qdst = wrap(sink.ops.get(3).payload);
+            same(112, sink.ops.get(3).payload.length, "quads payload bytes");
+            for (int i = 0; i < 112; i += 4) same(0x10203000 + i, qdst.getInt(i), "quad word " + i);
+            // Also verify stride=12 (POSITION), stride=20 (POSITION_TEX), and font strip (fmt=5).
+            sink.clear();
+            CommandRing.enqueueQuads(qsrc, 12, 4);
+            CommandRing.enqueueQuads(qsrc, 20, 4);
+            CommandRing.enqueueFontQuads(qsrc, 4);
+            CommandRing.flush();
+            same(3, sink.ops.size(), "3 quad ops");
+            same(0, sink.ops.get(0).arg & 7, "stride=12 fmt=0");
+            same(48, sink.ops.get(0).payload.length, "stride=12 len=48");
+            same(2, sink.ops.get(1).arg & 7, "stride=20 fmt=2");
+            same(80, sink.ops.get(1).payload.length, "stride=20 len=80");
+            same(5, sink.ops.get(2).arg & 7, "font strip fmt=5");
+            same(96, sink.ops.get(2).payload.length, "font strip len=96");
+        } finally {
+            CommandRing.stopTest();
+        }
+    }
+
+    private static void testOverflowAndOrdering() {
+        Shadow.headless();
+        RecordingSink sink = new RecordingSink();
+        // Tiny capacity forces frequent automatic flushes mid-sequence.
+        CommandRing.startTest(sink, 1024);
+        try {
+            int totalPoses = 150;
+            for (int i = 0; i < totalPoses; ++i) {
+                if ((i % 7) == 0) Shadow.glColor4f(i * 0.005f, 1f, 0f, 1f);
+                if ((i % 11) == 0) Matrices.glTranslatef(1f, 0f, 0f);
+                CommandRing.enqueuePose(1000 + i, i, -i, 0.5f, 0f, 0f, 0f);
+            }
+            CommandRing.flush();
+            require(sink.flushes >= 4, "Overflow triggered multiple automatic flushes: " + sink.flushes);
+
+            int seenPoses = 0;
+            for (RecordedOp op : sink.ops) {
+                if (op.opcode == CommandRing.OP_POSE) {
+                    int id = wrap(op.payload).getInt(0);
+                    same(1000 + seenPoses, id, "Strict pose ordering across flushes");
+                    ++seenPoses;
+                }
+            }
+            same(totalPoses, seenPoses, "Every pose delivered across overflow flushes");
+        } finally {
+            CommandRing.stopTest();
+        }
+    }
+
+    private static void testWarmPlates() {
+        CommandRing.clearPlates();
+        require(!CommandRing.isPlateWarm(10, 11, 5, 40, 0), "Initially cold");
+        CommandRing.markPlateWarm(10, 11, 5, 40, 0);
+        CommandRing.markPlateWarm(20, 21, 5, 60, -10);
+        CommandRing.markPlateWarm(30, 31, 9, 80, 0);
+        require(CommandRing.isPlateWarm(10, 11, 5, 40, 0), "Warm hit 1");
+        require(!CommandRing.isPlateWarm(10, 11, 5, 41, 0), "Mismatch half");
+        require(!CommandRing.isPlateWarm(10, 11, 5, 40, -10), "Mismatch y");
+        require(CommandRing.isPlateWarm(20, 21, 5, 60, -10), "Warm hit 2");
+
+        CommandRing.invalidatePlateList(11);
+        require(!CommandRing.isPlateWarm(10, 11, 5, 40, 0), "Invalidated by bright list");
+        require(CommandRing.isPlateWarm(20, 21, 5, 60, -10), "Unaffected plate survives");
+
+        CommandRing.invalidatePlateTexture(5);
+        require(!CommandRing.isPlateWarm(20, 21, 5, 60, -10), "Invalidated by texture");
+        require(CommandRing.isPlateWarm(30, 31, 9, 80, 0), "Other texture survives");
+
+        CommandRing.invalidatePlateRange(28, 5);
+        require(!CommandRing.isPlateWarm(30, 31, 9, 80, 0), "Invalidated by range delete");
+
+        // Verify 400 dense sequential plates (like Hub) suffer zero collisions.
+        CommandRing.clearPlates();
+        for (int i = 0; i < 400; ++i) {
+            int dim = 0x40000000 + i * 4;
+            CommandRing.markPlateWarm(dim, dim + 2, 7, 30 + (i & 31), (i & 1) == 0 ? 0 : -10);
+        }
+        for (int i = 0; i < 400; ++i) {
+            int dim = 0x40000000 + i * 4;
+            require(CommandRing.isPlateWarm(dim, dim + 2, 7, 30 + (i & 31), (i & 1) == 0 ? 0 : -10),
+                    "Dense plate " + i + " remains warm without collision");
+        }
+    }
+
+    public static void main(String[] args) {
+        testInitialAndDedup();
+        testFineGrainedDeltasAndMatrices();
+        testAllStateGroupsAndOpcodes();
+        testOverflowAndOrdering();
+        testWarmPlates();
+        System.out.println("CommandRingTest: " + checks + " checks passed");
+    }
+}

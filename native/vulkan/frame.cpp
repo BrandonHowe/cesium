@@ -59,12 +59,13 @@ void Renderer::beginCommands() {
     cb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     VK(vkBeginCommandBuffer(frame->cmd, &cb));
     validState = false;
+    ringBatchValid = ringParentValid = ringTemplateValid = false;
     resetBindings();
     rendering = false;
 }
 
 void Renderer::resetBindings() {
-    tableBound = boundIndices = dynamicReady = boundDynamicValid = viewportBound = false;
+    tableBound = boundIndices = dynamicReady = boundDynamicValid = viewportBound = ringBatchValid = false;
     bound = VK_NULL_HANDLE;
     boundLayout = VK_NULL_HANDLE;
     boundSet0 = VK_NULL_HANDLE;
@@ -118,6 +119,8 @@ void Renderer::begin() {
     }
     release(*frame);
     frame->multiUsed = frame->jobCount = frame->viewCount = 0;
+    frame->poseTaskCount = frame->poseParentCount = frame->poseTemplateCount = 0;
+    unpublishedPoses = 0;
     frame->passCount = frame->instanceCount = frame->lightCount = frame->texMatCount = 0;
     frame->hasLastPass = frame->hasLastLight = frame->hasLastTexMat = false;
     frame->cursor = 0;
@@ -338,6 +341,8 @@ void Renderer::flush(bool resume) {
     if (resume) {
         frame->cursor = 0;
         frame->multiUsed = frame->jobCount = frame->viewCount = 0;
+        frame->poseTaskCount = frame->poseParentCount = frame->poseTemplateCount = 0;
+        unpublishedPoses = 0;
         frame->passCount = frame->instanceCount = frame->lightCount = frame->texMatCount = 0;
         frame->hasLastPass = frame->hasLastLight = frame->hasLastTexMat = false;
         beginCommands();

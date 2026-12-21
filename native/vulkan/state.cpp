@@ -105,6 +105,10 @@ void Renderer::initShadow(const uint8_t *buf, bool audit) {
 }
 
 void Renderer::readModelView(float *dst) const {
+    if (inRing) {
+        std::memcpy(dst, ringState.parentModel, 16 * sizeof(float));
+        return;
+    }
     if (shadowLive()) {
         shadowCopy(dst, shadow::MODEL_VIEW, 16 * sizeof(float));
         if (shadowAudit) {
@@ -195,6 +199,7 @@ uint32_t Renderer::resolveMaterial(GLuint id) {
 }
 
 void Renderer::state(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *sets, int changes) {
+    ringOwnsCached = false;
     if (shadowLive()) {
         stateFromShadow(u, p, d, sets, changes);
         if (shadowAudit && !program) verifyShadowState(u, p, d);
@@ -705,6 +710,16 @@ void Renderer::effectState(Uniform &u, VkDescriptorSet *sets) {
 VkRect2D Renderer::scissor(bool allowShadow) const {
     const auto extent = size();
     VkRect2D clip{{0, 0}, extent};
+    if (inRing) {
+        if (ringState.enable & shadow::ENABLE_SCISSOR_TEST) {
+            const int32_t *box = ringState.scissor;
+            clip.offset.x = std::clamp(box[0], 0, int(extent.width));
+            clip.offset.y = std::clamp(target ? box[1] : int(extent.height) - box[1] - box[3], 0, int(extent.height));
+            clip.extent.width = std::max(0, std::min(box[0] + box[2], int(extent.width)) - clip.offset.x);
+            clip.extent.height = std::max(0, std::min(target ? box[1] + box[3] : int(extent.height) - box[1], int(extent.height)) - clip.offset.y);
+        }
+        return clip;
+    }
     const bool useShadow = allowShadow && shadowLive();
     const bool enabled = useShadow ? (shadowInt(shadow::ENABLE) & shadow::ENABLE_SCISSOR_TEST) != 0
                                    : glIsEnabled(GL_SCISSOR_TEST) != 0;
@@ -731,6 +746,10 @@ VkRect2D Renderer::scissor(bool allowShadow) const {
 }
 
 void Renderer::loadState() {
+    if (inRing) {
+        if (!validState || !ringOwnsCached) rebuildCachedFromRing();
+        return;
+    }
     if (validState && dirty) {
         if (program) {
             validState = false;
@@ -822,11 +841,28 @@ uint32_t Renderer::writeTexMatrix() {
 }
 
 void Renderer::flushEntityBatch() {
+    ringBatchValid = false;
     if (!entityBatch.active) return;
     entityBatch.active = false;
     uint32_t count = entityBatch.count;
+    uint32_t poseStart = entityBatch.poseStart;
+    uint32_t poseCount = entityBatch.poseCount;
+    entityBatch.poseCount = 0;
     if (!count) return;
     DrawCall call = entityBatch.header;
+    bool publishNow = false;
+    if (poseCount) {
+        call.poseDst = frame->entityBuffer.data + frame->instanceOffset;
+        call.poseTasks = frame->poseTasks.data() + poseStart;
+        call.poseParents = frame->poseParents.data();
+        call.poseTemplates = frame->poseTemplates.data();
+        call.poseCount = poseCount;
+        unpublishedPoses += poseCount;
+        if (unpublishedPoses >= 64) {
+            publishNow = true;
+            unpublishedPoses = 0;
+        }
+    }
     const auto *info = frame->multi.data() + entityBatch.multiStart;
     uint32_t baseSlot = entityBatch.baseSlot;
 
@@ -835,7 +871,7 @@ void Renderer::flushEntityBatch() {
         call.count = info[0].indexCount;
         call.base = info[0].vertexOffset;
         call.firstInstance = baseSlot;
-        recorder.push(call);
+        recorder.push(call, publishNow);
         ++draws;
         ++entityMultiDraws;
     } else if (multiCommand) {
@@ -846,7 +882,8 @@ void Renderer::flushEntityBatch() {
             call.host = info + done;
             call.count = chunk;
             call.base = int32_t(baseSlot + done);
-            recorder.push(call);
+            recorder.push(call, publishNow);
+            publishNow = false;
             ++draws;
             ++entityMultiDraws;
             done += chunk;
@@ -866,7 +903,8 @@ void Renderer::flushEntityBatch() {
                     call.count = info[i].indexCount;
                     call.base = info[i].vertexOffset;
                     call.firstInstance = baseSlot + i;
-                    recorder.push(call);
+                    recorder.push(call, publishNow);
+                    publishNow = false;
                     ++draws;
                     ++entityMultiDraws;
                     call = {};
@@ -882,7 +920,8 @@ void Renderer::flushEntityBatch() {
             call.indirect = frame->stream.handle;
             call.indirectOffset = offset;
             call.count = chunk;
-            recorder.push(call);
+            recorder.push(call, publishNow);
+            publishNow = false;
             ++draws;
             ++entityMultiDraws;
             done += chunk;
@@ -896,7 +935,8 @@ void Renderer::flushEntityBatch() {
             call.count = info[i].indexCount;
             call.base = info[i].vertexOffset;
             call.firstInstance = baseSlot + i;
-            recorder.push(call);
+            recorder.push(call, publishNow);
+            publishNow = false;
             ++draws;
             ++entityMultiDraws;
             call = {};
@@ -908,7 +948,7 @@ void Renderer::flushEntityBatch() {
 
 bool Renderer::drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t vertexCount,
                           GLenum mode, bool vColor, bool vLight, bool vNormal,
-                          bool isLabelPlate, const float *model) {
+                          bool isLabelPlate, const float *model, const AsyncPoseSpec *asyncSpec) {
     if (!entityReady || program || skyPass() || !vertexBuf || !vertexCount) return false;
     const bool indexed = (mode == GL_QUADS);
     if (indexed && vertexCount < 4) return true;
@@ -920,9 +960,20 @@ bool Renderer::drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t ver
     if (hasLightmap && !vLight && (cachedData.constantLight[2] != 0.f || cachedData.constantLight[3] != 1.f))
         return false;
 
+    const bool deferPose = asyncSpec != nullptr && inRing && asyncPose && recorder.threaded()
+        && frame && indexed && vertexCount <= 65536u
+        && frame->poseTaskCount + 1 <= frame->poseTasks.size()
+        && (ringParentValid || frame->poseParentCount + 1 <= frame->poseParents.size())
+        && frame->poseTemplateCount + 1 <= frame->poseTemplates.size();
+
     float localModel[16];
-    if (!model) {
-        readModelView(localModel);
+    if (!deferPose && !model) {
+        if (asyncSpec && asyncSpec->hasPose) {
+            ring::computePoseMatrix(localModel, ringState.parentModel,
+                asyncSpec->x, asyncSpec->y, asyncSpec->z, asyncSpec->pitch, asyncSpec->yaw, asyncSpec->roll);
+        } else {
+            readModelView(localModel);
+        }
         model = localModel;
     }
 
@@ -972,9 +1023,11 @@ bool Renderer::drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t ver
     if (!dynamicReady) {
         dynamicReady = true;
         const auto ext = size();
-        const bool useShadow = shadowLive();
+        const bool useShadow = !inRing && shadowLive();
         GLint view[4]{};
-        if (useShadow) {
+        if (inRing) {
+            std::memcpy(view, ringState.viewport, sizeof(view));
+        } else if (useShadow) {
             shadowCopy(view, shadow::VIEWPORT, sizeof(view));
             if (shadowAudit) {
                 GLint glView[4]{};
@@ -993,14 +1046,17 @@ bool Renderer::drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t ver
                 vp.minDepth == 0 && vp.maxDepth == 1 &&
                 !clip.offset.x && !clip.offset.y &&
                 clip.extent.width == ext.width && clip.extent.height == ext.height;
-        float rawWidth = useShadow ? shadowFloat(shadow::LINE_WIDTH) : value(GL_LINE_WIDTH);
+        float rawWidth = inRing ? ringState.lineWidth
+                                : (useShadow ? shadowFloat(shadow::LINE_WIDTH) : value(GL_LINE_WIDTH));
         if (useShadow && shadowAudit)
             require(nearFloat(rawWidth, value(GL_LINE_WIDTH)), "Shadow lineWidth differs from OpenGL");
         width = wideLines ? std::clamp(rawWidth, properties.limits.lineWidthRange[0],
                                        properties.limits.lineWidthRange[1]) : 1.f;
         if (dyn.depthBias) {
-            units = useShadow ? shadowFloat(shadow::POLYGON_OFFSET_UNITS) : value(GL_POLYGON_OFFSET_UNITS);
-            factor = useShadow ? shadowFloat(shadow::POLYGON_OFFSET_FACTOR) : value(GL_POLYGON_OFFSET_FACTOR);
+            units = inRing ? ringState.polyUnits
+                           : (useShadow ? shadowFloat(shadow::POLYGON_OFFSET_UNITS) : value(GL_POLYGON_OFFSET_UNITS));
+            factor = inRing ? ringState.polyFactor
+                            : (useShadow ? shadowFloat(shadow::POLYGON_OFFSET_FACTOR) : value(GL_POLYGON_OFFSET_FACTOR));
             if (useShadow && shadowAudit) {
                 require(nearFloat(units, value(GL_POLYGON_OFFSET_UNITS)), "Shadow polygonOffsetUnits differs from OpenGL");
                 require(nearFloat(factor, value(GL_POLYGON_OFFSET_FACTOR)), "Shadow polygonOffsetFactor differs from OpenGL");
@@ -1042,20 +1098,27 @@ bool Renderer::drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t ver
     }
 
     uint16_t normX = 0, normY = 0, normZ = 0;
-    if (hasLighting && !vNormal) {
-        float nx = cachedData.normal[0], ny = cachedData.normal[1], nz = cachedData.normal[2];
-        float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-        if (len > 0.f) { nx /= len; ny /= len; nz /= len; }
-        auto pack16 = [](float v) -> uint16_t {
-            return uint16_t(int16_t(std::lround(std::clamp(v, -1.f, 1.f) * 32767.f)));
-        };
-        normX = pack16(nx);
-        normY = pack16(ny);
-        normZ = pack16(nz);
+    if (hasLighting && (deferPose || !vNormal)) {
+        if (inRing) {
+            if (ringNormDirty) updateCachedNormal();
+            normX = cachedNormX;
+            normY = cachedNormY;
+            normZ = cachedNormZ;
+        } else {
+            float nx = cachedData.normal[0], ny = cachedData.normal[1], nz = cachedData.normal[2];
+            float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+            if (len > 0.f) { nx /= len; ny /= len; nz /= len; }
+            auto pack16 = [](float v) -> uint16_t {
+                return uint16_t(int16_t(std::lround(std::clamp(v, -1.f, 1.f) * 32767.f)));
+            };
+            normX = pack16(nx);
+            normY = pack16(ny);
+            normZ = pack16(nz);
+        }
     }
 
     InstanceData inst{};
-    std::memcpy(inst.model, model, sizeof(inst.model));
+    if (!deferPose) std::memcpy(inst.model, model, sizeof(inst.model));
     std::memcpy(inst.color, cachedData.color, sizeof(inst.color));
     std::memcpy(inst.tint, cachedData.tint, sizeof(inst.tint));
     inst.meta[0] = uint32_t(instFlags) | (uint32_t(hasTex0 ? sourceMaterial : 0u) << 16);
@@ -1153,7 +1216,41 @@ bool Renderer::drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t ver
         entityBatch.baseSlot = frame->instanceCount;
         entityBatch.multiStart = frame->multiUsed;
         entityBatch.count = 0;
+        entityBatch.poseStart = frame->poseTaskCount;
+        entityBatch.poseCount = 0;
         entityBatch.header = hdr;
+    }
+
+    if (deferPose) {
+        uint32_t q = vertexCount / 4u;
+        if (!q) return true;
+        // Cache base template (without per-mesh vColor/vLight/vNormal bits) for sibling parts.
+        const uint16_t meshFlags = uint16_t((vColor ? uint32_t(INST_VCOLOR) : 0u)
+                                 | (vLight ? uint32_t(INST_VLIGHT) : 0u)
+                                 | (vNormal ? uint32_t(INST_VNORMAL) : 0u));
+        ring::PoseTemplate tpl{};
+        std::memcpy(&tpl, inst.color, sizeof(tpl));
+        tpl.meta[0] &= ~uint32_t(INST_VCOLOR | INST_VLIGHT | INST_VNORMAL);
+        cachedRingTemplate = tpl;
+        ringTemplateIdx = frame->poseTemplateCount++;
+        frame->poseTemplates[ringTemplateIdx] = tpl;
+        ringTemplateValid = true;
+        if (!ringParentValid) {
+            ringParentIdx = frame->poseParentCount++;
+            std::memcpy(frame->poseParents[ringParentIdx].m, ringState.parentModel, 64);
+            ringParentValid = true;
+        }
+        uint32_t slot = frame->instanceCount++;
+        frame->poseTasks[frame->poseTaskCount++] = {
+            slot, ringParentIdx, ringTemplateIdx, meshFlags, uint16_t(asyncSpec->hasPose),
+            asyncSpec->x, asyncSpec->y, asyncSpec->z, asyncSpec->pitch, asyncSpec->yaw, asyncSpec->roll
+        };
+        frame->multi[frame->multiUsed++] = {0, q * 6u, int32_t(firstVertex)};
+        ++entityBatch.poseCount;
+        ++entityBatch.count;
+        ++entityInstances;
+        ++ringPoseOffloads;
+        return true;
     }
 
     auto *instDst = reinterpret_cast<InstanceData *>(frame->entityBuffer.data + frame->instanceOffset);
@@ -1239,9 +1336,11 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
     if (!dynamicReady) {
         dynamicReady = true;
         const auto extent = size();
-        const bool useShadow = shadowLive();
+        const bool useShadow = !inRing && shadowLive();
         GLint view[4]{};
-        if (useShadow) {
+        if (inRing) {
+            std::memcpy(view, ringState.viewport, sizeof(view));
+        } else if (useShadow) {
             shadowCopy(view, shadow::VIEWPORT, sizeof(view));
             if (shadowAudit) {
                 GLint glView[4]{};
@@ -1263,14 +1362,17 @@ void Renderer::bind(const Mesh &mesh, bool isTerrain, VkBuffer vertices, VkDevic
                 vp.minDepth == 0 && vp.maxDepth == 1 &&
                 !packet.scissor.offset.x && !packet.scissor.offset.y &&
                 packet.scissor.extent.width == extent.width && packet.scissor.extent.height == extent.height;
-        float rawWidth = useShadow ? shadowFloat(shadow::LINE_WIDTH) : value(GL_LINE_WIDTH);
+        float rawWidth = inRing ? ringState.lineWidth
+                                : (useShadow ? shadowFloat(shadow::LINE_WIDTH) : value(GL_LINE_WIDTH));
         if (useShadow && shadowAudit)
             require(nearFloat(rawWidth, value(GL_LINE_WIDTH)), "Shadow lineWidth differs from OpenGL");
         packet.width = boundWidth = wideLines ? std::clamp(rawWidth, properties.limits.lineWidthRange[0],
                                                properties.limits.lineWidthRange[1]) : 1;
         if (dyn.depthBias) {
-            packet.units = boundUnits = useShadow ? shadowFloat(shadow::POLYGON_OFFSET_UNITS) : value(GL_POLYGON_OFFSET_UNITS);
-            packet.factor = boundFactor = useShadow ? shadowFloat(shadow::POLYGON_OFFSET_FACTOR) : value(GL_POLYGON_OFFSET_FACTOR);
+            packet.units = boundUnits = inRing ? ringState.polyUnits
+                    : (useShadow ? shadowFloat(shadow::POLYGON_OFFSET_UNITS) : value(GL_POLYGON_OFFSET_UNITS));
+            packet.factor = boundFactor = inRing ? ringState.polyFactor
+                    : (useShadow ? shadowFloat(shadow::POLYGON_OFFSET_FACTOR) : value(GL_POLYGON_OFFSET_FACTOR));
             if (useShadow && shadowAudit) {
                 require(nearFloat(packet.units, value(GL_POLYGON_OFFSET_UNITS)), "Shadow polygonOffsetUnits differs from OpenGL");
                 require(nearFloat(packet.factor, value(GL_POLYGON_OFFSET_FACTOR)), "Shadow polygonOffsetFactor differs from OpenGL");

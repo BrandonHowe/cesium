@@ -3,6 +3,7 @@
 #define GL_GLEXT_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include "recorder.hpp"
+#include "ring.hpp"
 #include "packing.hpp"
 #include "occlusion.hpp"
 #include "timing.hpp"
@@ -309,6 +310,10 @@ struct Frame {
     uint32_t multiUsed{}, jobCount{}, viewCount{};
     std::vector<occlusion::View> views;
     std::vector<occlusion::Job> jobs;
+    std::vector<ring::PoseTask> poseTasks;
+    std::vector<ring::PoseParent> poseParents;
+    std::vector<ring::PoseTemplate> poseTemplates;
+    uint32_t poseTaskCount{}, poseParentCount{}, poseTemplateCount{};
     size_t cursor{};
     Image color, depth, snapshot, offscreen;
     uint32_t index{};
@@ -494,6 +499,8 @@ class Renderer {
         uint32_t baseSlot{};
         uint32_t multiStart{};
         uint32_t count{};
+        uint32_t poseStart{};
+        uint32_t poseCount{};
         DrawCall header{};
     } entityBatch;
     uint64_t entityInstances{}, entityMultiDraws{}, entityDescBinds{};
@@ -501,9 +508,13 @@ class Renderer {
     uint32_t writePassGlobals();
     uint32_t writeLightSet();
     uint32_t writeTexMatrix();
+    struct AsyncPoseSpec {
+        bool hasPose;
+        float x, y, z, pitch, yaw, roll;
+    };
     bool drawEntity(VkBuffer vertexBuf, uint32_t firstVertex, uint32_t vertexCount,
                     GLenum mode, bool vColor, bool vLight, bool vNormal,
-                    bool isLabelPlate, const float *model);
+                    bool isLabelPlate, const float *model, const AsyncPoseSpec *asyncSpec = nullptr);
     std::unordered_map<int, std::vector<Mesh>> lists;
     // Fast direct-mapped cache for single-mesh compiled display lists.
     // The vector stays immutable after listEnd. A map rehash preserves
@@ -531,6 +542,16 @@ class Renderer {
     bool parentKnown{};
     const uint8_t *shadowBuf{};
     bool shadowAudit{};
+    const uint8_t *ringBuf{};
+    size_t ringCapacity{};
+    ring::RingState ringState{};
+    ring::PoseTemplate cachedRingTemplate{};
+    bool inRing{}, ringHasState{}, ringOwnsCached{}, asyncPose{true};
+    bool ringBatchValid{}, ringParentValid{}, ringTemplateValid{}, ringNormDirty{true};
+    uint32_t ringParentIdx{}, ringTemplateIdx{};
+    uint16_t cachedNormX{}, cachedNormY{}, cachedNormZ{};
+    uint32_t unpublishedPoses{};
+    uint64_t ringFlushes{}, ringCommands{}, ringPoseOffloads{};
     int32_t parentStamp{}, shadowProjStamp{}, shadowTex0Stamp{}, shadowTex1Stamp{};
     bool shadowStampsValid{};
     mutable uint64_t shadowReads{}, shadowAuditChecks{};
@@ -600,6 +621,12 @@ class Renderer {
     void stateFromShadow(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *bindings, int changes);
     void stateFromGL(Uniform &u, Pipeline &p, DynamicState &d, VkDescriptorSet *bindings, int changes);
     void verifyShadowState(const Uniform &u, const Pipeline &p, const DynamicState &d) const;
+    void rebuildCachedFromRing();
+    void applyRingStateDelta(uint32_t mask, const uint8_t *&ptr, const uint8_t *end);
+    void applyRingFilters(GLuint id, int min, int mag);
+    void ringDrawMesh(const Mesh &mesh, bool hasPose, float x, float y, float z, float pitch, float yaw, float roll);
+    void ringDrawQuads(const uint8_t *data, int stride, int count);
+    void updateCachedNormal();
     void bind(const Mesh &mesh, bool terrain, VkBuffer vertices, VkDeviceSize offset,
               const float *model = nullptr, uint32_t layerCommands = 0);
     void draw(const Mesh &mesh, const float *model = nullptr);
@@ -621,6 +648,8 @@ public:
         else dirty |= mask & ~ModelMatrix;
     }
     void initShadow(const uint8_t *buf, bool audit);
+    void initRing(const uint8_t *buf, size_t capacity, bool allowAsyncPose);
+    void submitRing(size_t bytes);
     void compiler(const char *path);
     void compile(GLuint id, const char *vertex, const char *fragment, const GLint *uniforms, const GLint *samplers);
     void resetSampler(GLuint id);

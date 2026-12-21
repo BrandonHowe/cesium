@@ -48,10 +48,67 @@ struct Source {
 } // namespace
 
 bool Renderer::quads(const uint8_t *data, int stride, int count, int mask) {
+    // stride == -24 denotes FontRenderer immediate strips: 24B (pos, rgba, uv) with (i & 2) ? i ^ 1 remap.
+    const bool fontStrip = stride == -24;
     if (program || compiling || count < 4 || count > 65536 || (count % 4) ||
-            (stride != 24 && stride != 28)) return false;
-    changes(mask);
+            (!fontStrip && stride != 12 && stride != 16 && stride != 20 && stride != 24 && stride != 28)) return false;
+    if (!inRing) changes(mask);
     begin();
+    const bool hasUv = fontStrip || stride >= 20;
+    const bool hasColor = fontStrip || stride == 16 || stride >= 24;
+    const bool hasLight = stride == 28;
+    auto unpackVertices = [&](Vertex *dst) {
+        if (fontStrip) {
+            static_assert(offsetof(Vertex, light) == 24);
+            for (int i = 0; i < count; ++i) {
+                Vertex &v = dst[(i & 2) ? (i ^ 1) : i];
+                v = {};
+                std::memcpy(&v, data + size_t(i) * 24, 24);
+            }
+        } else if (stride == 24) {
+            for (int i = 0; i < count; ++i) {
+                const uint8_t *src = data + size_t(i) * 24;
+                Vertex v{};
+                std::memcpy(v.position, src, 12);
+                std::memcpy(v.uv, src + 12, 8);
+                std::memcpy(v.color, src + 20, 4);
+                dst[i] = v;
+            }
+        } else if (stride == 28) {
+            for (int i = 0; i < count; ++i) {
+                const uint8_t *src = data + size_t(i) * 28;
+                Vertex v{};
+                std::memcpy(v.position, src, 12);
+                std::memcpy(v.uv, src + 12, 8);
+                std::memcpy(v.color, src + 20, 4);
+                std::memcpy(v.light, src + 24, 4);
+                dst[i] = v;
+            }
+        } else if (stride == 20) {
+            for (int i = 0; i < count; ++i) {
+                const uint8_t *src = data + size_t(i) * 20;
+                Vertex v{};
+                std::memcpy(v.position, src, 12);
+                std::memcpy(v.uv, src + 12, 8);
+                dst[i] = v;
+            }
+        } else if (stride == 16) {
+            for (int i = 0; i < count; ++i) {
+                const uint8_t *src = data + size_t(i) * 16;
+                Vertex v{};
+                std::memcpy(v.position, src, 12);
+                std::memcpy(v.color, src + 12, 4);
+                dst[i] = v;
+            }
+        } else { // stride == 12
+            for (int i = 0; i < count; ++i) {
+                const uint8_t *src = data + size_t(i) * 12;
+                Vertex v{};
+                std::memcpy(v.position, src, 12);
+                dst[i] = v;
+            }
+        }
+    };
     if (entityReady && !skyPass()) {
         loadState();
         bool hasTex0 = (cachedData.flags[0] & 1) != 0;
@@ -66,28 +123,24 @@ bool Renderer::quads(const uint8_t *data, int stride, int count, int mask) {
             }
             size_t bytes = size_t(count) * sizeof(Vertex);
             size_t offset = reserve(bytes, sizeof(Vertex));
-            auto *dst = reinterpret_cast<Vertex *>(frame->stream.data + offset);
-            const bool hasLight = stride == 28;
-            for (int i = 0; i < count; ++i) {
-                const uint8_t *src = data + size_t(i) * stride;
-                Vertex v{};
-                std::memcpy(v.position, src, 12);
-                std::memcpy(v.uv, src + 12, 8);
-                std::memcpy(v.color, src + 20, 4);
-                if (hasLight) std::memcpy(v.light, src + 24, 4);
-                dst[i] = v;
-            }
+            unpackVertices(reinterpret_cast<Vertex *>(frame->stream.data + offset));
             if (drawEntity(frame->stream.handle, uint32_t(offset / sizeof(Vertex)), uint32_t(count),
-                           GL_QUADS, true, hasLight, false, false, nullptr))
+                           GL_QUADS, hasColor, hasLight, false, false, nullptr))
                 return true;
         }
     }
     Mesh mesh;
     mesh.mode = GL_QUADS;
-    mesh.color = true;
-    mesh.light = stride == 28;
-    mesh.raw = data;
-    mesh.length = uint32_t(stride * count);
+    mesh.color = hasColor;
+    mesh.light = hasLight;
+    if (stride == 24 || stride == 28) {
+        mesh.raw = data;
+        mesh.length = uint32_t(stride * count);
+    } else {
+        (void)hasUv;
+        mesh.vertices.resize(size_t(count));
+        unpackVertices(mesh.vertices.data());
+    }
     bind(mesh, false, VK_NULL_HANDLE, 0);
     issue(uint32_t(count / 4 * 6));
     return true;
@@ -335,13 +388,31 @@ bool Renderer::replayPlate(int dim, int bright, int texture, int half, int y) {
 
     if (!(knownParameters & Depth)) {
         GLint depth = GL_LEQUAL;
-        if (shadowLive()) depth = shadowInt(shadow::DEPTH_FUNC);
+        if (inRing) depth = ringState.depthFunc;
+        else if (shadowLive()) depth = shadowInt(shadow::DEPTH_FUNC);
         else glGetIntegerv(GL_DEPTH_FUNC, &depth);
         fixedDyn.depthOp = uint8_t(depth - GL_NEVER);
     }
 
     float model[16];
     readModelView(model);
+
+    const int32_t savedFlags0 = cachedData.flags[0];
+    const GLuint savedSource0 = sourceID[0];
+    const uint32_t savedMat = sourceMaterial;
+    const VkDescriptorSet savedSet0 = cachedSets[0];
+    const DynamicState savedDyn = cachedDyn;
+    auto restoreRing = [&] {
+        if (inRing) {
+            cachedData.flags[0] = savedFlags0;
+            sourceID[0] = savedSource0;
+            sourceMaterial = savedMat;
+            cachedSets[0] = savedSet0;
+            cachedDyn = savedDyn;
+            ringBatchValid = false;
+            ringTemplateValid = false;
+        }
+    };
 
     cachedData.flags[0] |= 1;
     sourceID[0] = texture;
@@ -350,14 +421,17 @@ bool Renderer::replayPlate(int dim, int bright, int texture, int half, int y) {
 
     // Draw 1: backdrop box + dim text (depthTest = 0, depthWrite = 0, isLabelPlate = true).
     if (!drawEntity(meshPool.buffer.handle, label.slice.firstVertex, uint32_t(first),
-                    GL_QUADS, true, false, false, true, model))
+                    GL_QUADS, true, false, false, true, model)) {
+        restoreRing();
         return false;
+    }
 
     // Draw 2: bright text (dynamic depth toggle only — 0 pipeline switches, 0 descriptor binds).
     cachedDyn.depthTest = cachedDyn.depthWrite = 1;
     cachedDyn.depthOp = fixedDyn.depthOp;
     drawEntity(meshPool.buffer.handle, label.slice.firstVertex + uint32_t(first),
                uint32_t(front.vertices.size()), GL_QUADS, true, false, false, false, model);
+    restoreRing();
     return true;
 }
 

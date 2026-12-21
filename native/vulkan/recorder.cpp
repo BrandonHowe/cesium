@@ -59,6 +59,8 @@ void DrawCall::record() const {
     }
     if (vertex) vkCmdBindVertexBuffers(cmd, 0, 1, &vertex, &vertexOffset);
     if (indices) vkCmdBindIndexBuffer(cmd, indices, 0, VK_INDEX_TYPE_UINT16);
+    if (poseCount)
+        ring::executePoseTasks(poseDst, poseTasks, poseCount, poseParents, poseTemplates);
     if (occlusion)
         occlusion->draw(cmd, multi, host, count, uint32_t(base));
     else if (multi)
@@ -243,7 +245,7 @@ void Recorder::start() {
     thread = std::thread(&Recorder::run, this);
 }
 
-void Recorder::push(const DrawCall &call) {
+void Recorder::push(const DrawCall &call, bool publishNow) {
     if (!thread.joinable()) {
         call.record();
         return;
@@ -251,7 +253,7 @@ void Recorder::push(const DrawCall &call) {
     if (localHead - cachedTail == CAPACITY) waitForSpace();
     ring[localHead & MASK] = call;
     ++localHead;
-    if (localHead - publishedHead == PUBLISH_BATCH) publish();
+    if (publishNow || localHead - publishedHead == PUBLISH_BATCH) publish();
 }
 
 void Recorder::run() {
