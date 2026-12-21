@@ -40,6 +40,7 @@ import org.lwjgl.input.Keyboard;
 import org.lwjgl.opengl.Display;
 import org.lwjgl.opengl.GL11;
 import terrain.client.NativeBridge;
+import terrain.client.SpikeProf;
 
 /**
  * The normal game still maintains OpenGL-compatible resource and fixed-function
@@ -55,6 +56,21 @@ public final class Vulkan {
     private static int frames, dirty = -1;
     private static final boolean CACHE = !Boolean.getBoolean("nativeterrain.noStateCache");
     private static final boolean DIRECT_TEX_INIT = !Boolean.getBoolean("nativeterrain.noDirectTexInit");
+    private static final boolean FLUSH_BEFORE_CULL = Boolean.getBoolean("nativeterrain.flushBeforeCull");
+    private static final CommandRing.Sink TIMED_RING_SINK = new CommandRing.Sink() {
+        @Override public void submit(ByteBuffer buffer, int bytes) {
+            if (!SpikeProf.enabled) {
+                submitRing(bytes);
+                return;
+            }
+            long t0 = System.nanoTime();
+            try {
+                submitRing(bytes);
+            } finally {
+                SpikeProf.recordFlush(System.nanoTime() - t0);
+            }
+        }
+    };
     // These bits correspond to the inexpensive per-model updates in state.cpp.
     // All other changes invalidate the complete snapshot.
     private static final boolean HINTS = !Boolean.getBoolean("nativeterrain.noStateHints");
@@ -297,6 +313,7 @@ public final class Vulkan {
             if (Shadow.live()) {
                 initShadow(Shadow.buffer(), AUDIT);
                 CommandRing.start();
+                if (CommandRing.isReady()) CommandRing.startTest(TIMED_RING_SINK, CommandRing.CAPACITY);
             }
             Events.beginFrame();
             System.out.println("[Native Terrain] Vulkan active " + device + (AUDIT ? " (audit)" : ""));
@@ -993,62 +1010,82 @@ public final class Vulkan {
     public static void glTexImage2D(int target, int level, int internal, int width, int height, int border,
                                     int format, int type, IntBuffer data) {
         if (active()) CommandRing.flush();
-        Shadow.syncTextureToGL();
-        GL11.glTexImage2D(target, level, internal, width, height, border, format, type, data);
-        if (active() && target == GL11.GL_TEXTURE_2D) {
-            int id = Shadow.boundTexture();
-            CommandRing.invalidatePlateTexture(id);
-            if (DIRECT_TEX_INIT && (data == null || data.isDirect())) {
-                int byteOffset = data == null ? 0 : data.position() * 4;
-                int availBytes = data == null ? 0 : data.remaining() * 4;
-                texImage2D(id, level, internal, width, height, border, format, type, data, byteOffset, availBytes, 4);
-            } else {
-                forget(id);
+        long t0 = SpikeProf.enabled ? System.nanoTime() : 0L;
+        try {
+            Shadow.syncTextureToGL();
+            GL11.glTexImage2D(target, level, internal, width, height, border, format, type, data);
+            if (active() && target == GL11.GL_TEXTURE_2D) {
+                int id = Shadow.boundTexture();
+                CommandRing.invalidatePlateTexture(id);
+                if (DIRECT_TEX_INIT && (data == null || data.isDirect())) {
+                    int byteOffset = data == null ? 0 : data.position() * 4;
+                    int availBytes = data == null ? 0 : data.remaining() * 4;
+                    texImage2D(id, level, internal, width, height, border, format, type, data, byteOffset, availBytes, 4);
+                } else {
+                    forget(id);
+                }
             }
+        } finally {
+            if (t0 != 0L) SpikeProf.recordTex(System.nanoTime() - t0);
         }
     }
 
     public static void glTexImage2D(int target, int level, int internal, int width, int height, int border,
                                     int format, int type, ByteBuffer data) {
         if (active()) CommandRing.flush();
-        Shadow.syncTextureToGL();
-        GL11.glTexImage2D(target, level, internal, width, height, border, format, type, data);
-        if (active() && target == GL11.GL_TEXTURE_2D) {
-            int id = Shadow.boundTexture();
-            CommandRing.invalidatePlateTexture(id);
-            if (DIRECT_TEX_INIT && (data == null || data.isDirect())) {
-                int byteOffset = data == null ? 0 : data.position();
-                int availBytes = data == null ? 0 : data.remaining();
-                texImage2D(id, level, internal, width, height, border, format, type, data, byteOffset, availBytes, 1);
-            } else {
-                forget(id);
+        long t0 = SpikeProf.enabled ? System.nanoTime() : 0L;
+        try {
+            Shadow.syncTextureToGL();
+            GL11.glTexImage2D(target, level, internal, width, height, border, format, type, data);
+            if (active() && target == GL11.GL_TEXTURE_2D) {
+                int id = Shadow.boundTexture();
+                CommandRing.invalidatePlateTexture(id);
+                if (DIRECT_TEX_INIT && (data == null || data.isDirect())) {
+                    int byteOffset = data == null ? 0 : data.position();
+                    int availBytes = data == null ? 0 : data.remaining();
+                    texImage2D(id, level, internal, width, height, border, format, type, data, byteOffset, availBytes, 1);
+                } else {
+                    forget(id);
+                }
             }
+        } finally {
+            if (t0 != 0L) SpikeProf.recordTex(System.nanoTime() - t0);
         }
     }
 
     public static void glTexSubImage2D(int target, int level, int x, int y, int width, int height,
                                        int format, int type, IntBuffer data) {
         if (active()) CommandRing.flush();
-        Shadow.syncTextureToGL();
-        GL11.glTexSubImage2D(target, level, x, y, width, height, format, type, data);
-        if (active() && target == GL11.GL_TEXTURE_2D) {
-            int id = Shadow.boundTexture();
-            if (data != null && data.isDirect()) {
-                subImage(id, level, x, y, width, height, format, type, data, data.position());
-            } else {
-                forget(id);
+        long t0 = SpikeProf.enabled ? System.nanoTime() : 0L;
+        try {
+            Shadow.syncTextureToGL();
+            GL11.glTexSubImage2D(target, level, x, y, width, height, format, type, data);
+            if (active() && target == GL11.GL_TEXTURE_2D) {
+                int id = Shadow.boundTexture();
+                if (data != null && data.isDirect()) {
+                    subImage(id, level, x, y, width, height, format, type, data, data.position());
+                } else {
+                    forget(id);
+                }
             }
+        } finally {
+            if (t0 != 0L) SpikeProf.recordTex(System.nanoTime() - t0);
         }
     }
 
     public static void glCopyTexSubImage2D(int target, int level, int xOffset, int yOffset,
                                            int x, int y, int width, int height) {
-        if (active()) {
-            CommandRing.flush();
-            Shadow.syncTextureToGL();
-            copyImage(Shadow.boundTexture(), level, xOffset, yOffset, x, y, width, height);
+        if (active()) CommandRing.flush();
+        long t0 = SpikeProf.enabled ? System.nanoTime() : 0L;
+        try {
+            if (active()) {
+                Shadow.syncTextureToGL();
+                copyImage(Shadow.boundTexture(), level, xOffset, yOffset, x, y, width, height);
+            }
+            if (!active() || AUDIT) GL11.glCopyTexSubImage2D(target, level, xOffset, yOffset, x, y, width, height);
+        } finally {
+            if (t0 != 0L) SpikeProf.recordTex(System.nanoTime() - t0);
         }
-        if (!active() || AUDIT) GL11.glCopyTexSubImage2D(target, level, xOffset, yOffset, x, y, width, height);
     }
 
     public static void glGetTexImage(int target, int level, int format, int type, IntBuffer out) {
@@ -1176,7 +1213,7 @@ public final class Vulkan {
     private static native void drawPage(int id, int[] ranges, int count, int changes);
     public static void cullBoxes(FloatBuffer boxes, ByteBuffer flags, ByteBuffer outVis,
                                  int count, float[] viewProj16) {
-        CommandRing.flush();
+        if (FLUSH_BEFORE_CULL) CommandRing.flush();
         nativeCullBoxes(boxes, flags, outVis, count, viewProj16);
     }
     private static native void nativeCullBoxes(FloatBuffer boxes, ByteBuffer flags, ByteBuffer outVis,

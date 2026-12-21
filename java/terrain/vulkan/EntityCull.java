@@ -44,6 +44,7 @@ import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.EmptyChunk;
 import terrain.client.M5Queue;
 import terrain.client.SectionEntry;
+import terrain.client.SpikeProf;
 
 /**
  * Bulk native SSE2 frustum + analytical occlusion::Shadows wall culling for
@@ -574,6 +575,19 @@ public final class EntityCull {
      */
     public static List<?> prepareEntities(List<?> sections, WorldClient world, ICamera camera,
                                           Entity viewEntity, float partialTicks) {
+        if (!SpikeProf.enabled) {
+            return prepareEntitiesInner(sections, world, camera, viewEntity, partialTicks);
+        }
+        long t0 = System.nanoTime();
+        try {
+            return prepareEntitiesInner(sections, world, camera, viewEntity, partialTicks);
+        } finally {
+            SpikeProf.recordEntityCull(System.nanoTime() - t0);
+        }
+    }
+
+    private static List<?> prepareEntitiesInner(List<?> sections, WorldClient world, ICamera camera,
+                                                Entity viewEntity, float partialTicks) {
         resetEntityPass();
         if (DISABLED || (!Vulkan.active() && testBackend == null) || sections == null || sections.isEmpty()
                 || world == null || camera == null || camera.getClass() != Frustum.class) {
@@ -1024,6 +1038,18 @@ public final class EntityCull {
      * before the block-entities loop in RenderGlobal.func_180446_a.
      */
     public static List<?> prepareTiles(List<?> sections, ICamera camera, Entity viewEntity, float partialTicks) {
+        if (!SpikeProf.enabled) {
+            return prepareTilesInner(sections, camera, viewEntity, partialTicks);
+        }
+        long t0 = System.nanoTime();
+        try {
+            return prepareTilesInner(sections, camera, viewEntity, partialTicks);
+        } finally {
+            SpikeProf.recordEntityCull(System.nanoTime() - t0);
+        }
+    }
+
+    private static List<?> prepareTilesInner(List<?> sections, ICamera camera, Entity viewEntity, float partialTicks) {
         resetTilePass();
         if (DISABLED || (!Vulkan.active() && testBackend == null) || sections == null || sections.isEmpty()
                 || camera == null || camera.getClass() != Frustum.class) {

@@ -6,6 +6,11 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 /**
  * Unit tests for Wave 7C SpikeProf and SpikeCommand:
@@ -55,6 +60,10 @@ public final class SpikeProfTest {
             SpikeProf.endHud();
             SpikeProf.beginPresent();
             SpikeProf.endPresent();
+            SpikeProf.recordEntityCull(123_456L);
+            SpikeProf.recordFlush(234_567L);
+            SpikeProf.recordTex(345_678L);
+            SpikeProf.recordScheduledTask(5_000_000L, null, null);
             long ret = SpikeProf.frameEnd(1_234_567L);
             require(ret == 1_234_567L, "frameEnd must return exact frameNs");
         }
@@ -221,6 +230,22 @@ public final class SpikeProfTest {
         SpikeProf.endHud();
         SpikeProf.beginPresent();
         SpikeProf.endPresent();
+        SpikeProf.recordEntityCull(410_000L);
+        SpikeProf.recordFlush(600_000L);
+        SpikeProf.recordFlush(600_000L);
+        SpikeProf.recordTex(50_000L);
+        SpikeProf.recordScheduledTask(300_000L, null, null);
+        SpikeProf.recordScheduledTask(8_200_000L, Executors.callable(new FakeSlowPacketTask()), null);
+
+        // Also exercise live runScheduledTask wrapper with a real FutureTask.
+        Logger logger = LogManager.getLogger(SpikeProfTest.class);
+        FutureTask<String> ft = new FutureTask<>(new Callable<String>() {
+            @Override public String call() {
+                return "ok";
+            }
+        });
+        Object ftRes = SpikeProf.runScheduledTask(ft, logger);
+        require("ok".equals(ftRes), "runScheduledTask failed to execute FutureTask");
 
         long out = SpikeProf.frameEnd(2_500_000L);
         require(out == 2_500_000L, "frameEnd mutated duration");
@@ -228,7 +253,14 @@ public final class SpikeProfTest {
         String joined = join(summary);
         require(SpikeProf.totalFramesForTest() == 1L, "expected 1 recorded frame");
         require(joined.contains("(2)") && joined.contains("2.50ms"), "missing tick count or frame ms: " + joined);
+        require(joined.contains("cull=0.41") && joined.contains("fl=1.20(2)")
+                && joined.contains("tex=0.05") && joined.contains("pkts=3/max=8.20ms[SpikeProfTest$FakeSlowPacketTask]"),
+                "missing sub-phase attribution in summary:\n" + joined);
         SpikeProf.awaitFlush();
+    }
+
+    private static final class FakeSlowPacketTask implements Runnable {
+        @Override public void run() {}
     }
 
     private static void testFormattingAndHistogram() {

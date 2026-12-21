@@ -163,6 +163,10 @@ public final class SpikeHooksTest implements Opcodes {
         if (countCall(runLoop, PROF, "beginPackets") != 1 || countCall(runLoop, PROF, "endPackets") != 2)
             throw new AssertionError("Unexpected packets hooks in Minecraft.func_71411_J: begin="
                     + countCall(runLoop, PROF, "beginPackets") + " end=" + countCall(runLoop, PROF, "endPackets"));
+        if (countCall(runLoop, PROF, "runScheduledTask") != 1)
+            throw new AssertionError("Missing runScheduledTask hook in Minecraft.func_71411_J");
+        if (countCall(runLoop, "net/minecraft/util/Util", "func_181617_a") != 0)
+            throw new AssertionError("Unrouted Util.func_181617_a remained in Minecraft.func_71411_J");
         if (countCall(runLoop, PROF, "beginTick") != 1 || countCall(runLoop, PROF, "endTick") != 1)
             throw new AssertionError("Missing tick hooks in Minecraft.func_71411_J");
         if (countCall(runLoop, PROF, "beginPresent") != 1 || countCall(runLoop, PROF, "endPresent") != 1)
