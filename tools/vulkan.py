@@ -1,4 +1,5 @@
 """Build the optional Linux Vulkan backend and compile shaders offline."""
+import functools
 import os
 from pathlib import Path
 import shlex
@@ -7,6 +8,7 @@ import subprocess
 import zipfile
 
 
+@functools.cache  # The build and the tests both need these, and each Nix lookup takes seconds.
 def packages():
     attrs = ("vulkan-headers", "vulkan-loader", "libglvnd.dev", "libglvnd", "libx11.dev",
              "libx11", "xorgproto", "glslang")
