@@ -120,7 +120,7 @@ The build runs on Linux and cross-compiles the Windows libraries. Requirements: 
 ./build.sh --meter --test      # frame-meter-….jar
 ```
 
-Jars land in `build/libs/`. Dependencies are pinned by SHA-256 in `tools/*.lock` and cached in `~/.cache/cesium`. The full test harness covers image comparisons between OpenGL and Vulkan, Vulkan validation, OptiFine and paired benchmarks, all in isolated namespaces. It's documented in [docs/TESTING.md](docs/TESTING.md).
+Jars land in `build/libs/`. Dependencies are pinned by SHA-256 in `tools/*.lock` and cached in `~/.cache/cesium`, along with compiled C++ objects whose source has not changed. The full test harness covers image comparisons between OpenGL and Vulkan, Vulkan validation, OptiFine and paired benchmarks, all in isolated namespaces. It's documented in [docs/TESTING.md](docs/TESTING.md).
 
 ## Documentation
 

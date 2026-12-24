@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import zipfile
 
+from native import build_library
+
 TRIPLE = "x86_64-w64-mingw32"
 # Matches the OpenJDK Windows header. A Linux jni_md.h would neither export
 # the JNI functions nor keep jint 32-bit, as Windows long is.
@@ -76,9 +78,10 @@ def headers(root, jdk):
 
 def compile_library(cxx, flags, sources, target, headers_dir, *options):
     # PE exports only the dllexport JNI entry points, not every global as with -fvisibility.
-    subprocess.run([cxx, "-std=c++17", "-O3", "-Wall", "-Wextra", "-shared", *options,
-                    "-I" + str(headers_dir / "win32"), "-I" + str(headers_dir),
-                    *map(str, sources), *flags, *STATIC, "-o", str(target)], check=True)
+    includes = [flag for flag in flags if flag.startswith("-I")]
+    build_library(cxx, ["-std=c++17", "-O3", "-Wall", "-Wextra", *options,
+                        "-I" + str(headers_dir / "win32"), "-I" + str(headers_dir), *includes],
+                  sources, target, *flags, *STATIC)
 
 
 def verify(cxx, target, header):

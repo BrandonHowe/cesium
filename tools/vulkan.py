@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import zipfile
 
+from native import build_library
+
 
 def packages():
     attrs = ("vulkan-headers", "vulkan-loader", "libglvnd.dev", "libglvnd", "libx11.dev",
@@ -60,12 +62,13 @@ def compile_backend(root, headers, jdk, target):
         assert len(words) % 4 == 0
         code = ",".join(hex(int.from_bytes(words[i:i+4], "little")) for i in range(0, len(words), 4))
         (headers / (stage + ".inc")).write_text("static const uint32_t " + stage + "Code[] = {" + code + "};\n")
-    subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O3", "-fPIC", "-pthread",
-                    "-fvisibility=hidden", "-fvisibility-inlines-hidden", "-fno-rtti",
-                    "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-shared",
-                    "-I" + str(headers), "-I" + str(jdk / "include"), "-I" + str(jdk / "include/linux"),
-                    *sorted(map(str, folder.glob("*.cpp"))), "-Wl,-z,defs", "-Wl,--as-needed",
-                    *flags, "-ldl", "-o", str(target)], check=True)
+    includes = [flag for flag in flags if flag.startswith("-I")]
+    build_library(os.environ.get("CXX", "g++"),
+                  ["-std=c++17", "-O3", "-fPIC", "-pthread",
+                   "-fvisibility=hidden", "-fvisibility-inlines-hidden", "-fno-rtti",
+                   "-Wall", "-Wextra", "-Wno-missing-field-initializers",
+                   "-I" + str(headers), "-I" + str(jdk / "include"), "-I" + str(jdk / "include/linux"), *includes],
+                  sorted(folder.glob("*.cpp")), target, "-Wl,-z,defs", "-Wl,--as-needed", *flags, "-ldl")
     if Path("/nix/store").is_dir():
         patch = shutil.which("patchelf") or next(Path("/nix/store").glob("*-patchelf-*/bin/patchelf"), None)
         if patch:

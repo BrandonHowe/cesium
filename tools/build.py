@@ -105,12 +105,12 @@ def build(cp, native, vulkan=False):
                 raise SystemExit("Native builds require Linux x86_64. Use ./build.sh --java-only.")
             lib = classes / "natives/linux-x86_64/libcesium.so"
             lib.parent.mkdir(parents=True)
-            subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O3",
-                            "-fPIC", "-fvisibility=hidden", "-fno-exceptions", "-fno-rtti",
-                            "-Wall", "-Wextra", "-shared", "-I" + str(headers),
-                            "-I" + str(JDK / "include"), "-I" + str(JDK / "include/linux"),
-                            str(ROOT / "native/terrain.cpp"), str(ROOT / "native/walk.cpp"), "-Wl,--as-needed", "-ldl",
-                            "-o", str(lib)], check=True)
+            from native import build_library
+            build_library(os.environ.get("CXX", "g++"),
+                          ["-std=c++17", "-O3", "-fPIC", "-fvisibility=hidden", "-fno-exceptions", "-fno-rtti",
+                           "-Wall", "-Wextra", "-I" + str(headers),
+                           "-I" + str(JDK / "include"), "-I" + str(JDK / "include/linux")],
+                          [ROOT / "native/terrain.cpp", ROOT / "native/walk.cpp"], lib, "-Wl,--as-needed", "-ldl")
             # Nix's compiler wrapper embeds local library directories. glibc is
             # the only runtime dependency, so no private runpath is needed.
             if Path("/nix/store").is_dir():
